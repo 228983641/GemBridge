@@ -289,6 +289,7 @@ SECRET_PATTERNS = [
     re.compile(r"\b[sr]k_(?:live|test)_[A-Za-z0-9]{16,}\b"),
     re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
     re.compile(r"\bxox[baprs]-[0-9A-Za-z\-]{10,}\b"),
+    re.compile(r"\blagk_(?:at|rt)_[0-9a-f]{40,}\b"),
     re.compile(r"LOCAL_SHELL_MCP_[A-Z0-9_]+=\S+"),
     re.compile(r"TASK_GATEWAY_TOKEN=\S+"),
 ]

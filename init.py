@@ -636,6 +636,7 @@ def main(argv: list[str] | None = None) -> None:
     real_rg = cfg.find_real_rg(home_dir / "bin")
     quick_trial_cmd = f"cloudflared tunnel --url http://127.0.0.1:{port} --protocol http2"
     permanent_funnel_cmd = f"tailscale funnel --bg {port}"
+    mcp_endpoint = f"{funnel_url}/mcp"
     summary = {
         "ok": True,
         "home_dir": str(home_dir),
@@ -646,6 +647,7 @@ def main(argv: list[str] | None = None) -> None:
         "token_copied_to_clipboard": _copy_to_clipboard(token) if args.copy_token else False,
         "workspace_root": str(workspace_root),
         "public_url": funnel_url,
+        "mcp_url": mcp_endpoint,
         "funnel_url": funnel_url,
         "port": port,
         "real_rg_detected": real_rg or "NOT_FOUND (optional; /v1/files/search uses built-in Python fallback)",
@@ -667,7 +669,9 @@ def main(argv: list[str] | None = None) -> None:
     print("  3. Expose HTTPS (pick one):")
     print(f"     - Quick trial (no account needed) : {quick_trial_cmd}")
     print(f"     - Permanent HTTPS (recommended)   : {permanent_funnel_cmd}")
-    print(f"  4. Paste Skill     : {generated['gemini_skill']}")
+    print(f"  4. Connect Custom MCP (recommended)  : {mcp_endpoint}")
+    print("     (Supports OAuth 2.1 PKCE consent in Gemini/Claude Web AND static Bearer header in Cursor/Claude Code/Antigravity)")
+    print(f"  5. Or Gemini Task Skill (HTTP REST)  : {generated['gemini_skill']}")
 
 
 if __name__ == "__main__":

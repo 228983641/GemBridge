@@ -197,9 +197,10 @@ jobs:
               m = re.search(r"SUMMARY:\s*(\d+)/(\d+)\s+PASSED", ver.stdout)
               assert m, f"Missing SUMMARY in verify.py output:\n{ver.stdout}"
               passed, total = int(m.group(1)), int(m.group(2))
-              assert passed == total and total >= 28, f"Unexpected verify.py result {passed}/{total}:\n{ver.stdout}"
+              assert passed == total and total >= 29, f"Unexpected verify.py result {passed}/{total}:\n{ver.stdout}"
               assert "[PASS] files_search_positive_hit_200" in ver.stdout
               assert "[PASS] files_search_python_fallback_e2e" in ver.stdout
+              assert "[PASS] mcp_streamable_http_and_oauth_pkce_e2e" in ver.stdout
               if sys.platform == "win32":
                   assert "[PASS] native_rg_shim_120kb_json_guard" in ver.stdout
 

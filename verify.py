@@ -24,9 +24,11 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import socket
@@ -35,6 +37,7 @@ import sys
 import tempfile
 import time
 import urllib.error
+from urllib.parse import parse_qs, urlencode, urlparse
 import urllib.request
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -311,6 +314,340 @@ def _check_python_search_fallback(workspace_root: Path) -> tuple[bool, str]:
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait(timeout=3)
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _http_raw(
+    base: str,
+    method: str,
+    path: str,
+    *,
+    body_bytes: bytes | None = None,
+    headers: dict[str, str] | None = None,
+    timeout: float = 10.0,
+) -> tuple[int, dict[str, str], str]:
+    req_headers = dict(headers or {})
+    req = urllib.request.Request(base + path, data=body_bytes, headers=req_headers, method=method)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+    try:
+        with opener.open(req, timeout=timeout) as r:
+            hdrs = {k.lower(): v for k, v in r.headers.items()}
+            return r.status, hdrs, r.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as e:
+        hdrs = {k.lower(): v for k, v in e.headers.items()}
+        return e.code, hdrs, e.read().decode("utf-8", errors="replace")
+
+
+def _check_mcp_and_oauth(base: str, api_token: str, workspace_root: Path) -> tuple[bool, str]:
+    """End-to-end test of RFC 9728 / RFC 8414 / DCR / OAuth 2.1 PKCE + Streamable HTTP /mcp."""
+    # 1. Unauth /mcp returns 401 with RFC 9728 resource_metadata
+    st401, hdr401, _ = _http_raw(
+        base,
+        "POST",
+        "/mcp",
+        body_bytes=b'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}',
+        headers={"Content-Type": "application/json"},
+    )
+    www = hdr401.get("www-authenticate", "")
+    if st401 != 401 or "resource_metadata=" not in www or "/.well-known/oauth-protected-resource" not in www:
+        return False, f"unauth_mcp={st401} www={www}"
+
+    # 2. Well-known metadata
+    st_pr, _, raw_pr = _http_raw(base, "GET", "/.well-known/oauth-protected-resource")
+    st_as, _, raw_as = _http_raw(base, "GET", "/.well-known/oauth-authorization-server")
+    if st_pr != 200 or st_as != 200:
+        return False, f"well_known pr={st_pr} as={st_as}"
+    pr = json.loads(raw_pr)
+    asm = json.loads(raw_as)
+    if not str(pr.get("resource", "")).endswith("/mcp") or "S256" not in asm.get("code_challenge_methods_supported", []):
+        return False, f"bad_meta pr={pr} as={asm}"
+
+    # 3. DCR rejects unsafe redirect_uri, accepts valid https redirect_uri
+    st_bad_dcr, _, _ = _http_raw(
+        base,
+        "POST",
+        "/oauth/register",
+        body_bytes=json.dumps({"client_name": "evil", "redirect_uris": ["javascript:alert(1)"]}).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    if st_bad_dcr != 400:
+        return False, f"bad_dcr={st_bad_dcr}"
+
+    cb_uri = "https://client.example/oauth/callback"
+    st_dcr, _, raw_dcr = _http_raw(
+        base,
+        "POST",
+        "/oauth/register",
+        body_bytes=json.dumps({"client_name": "Verify MCP Client", "redirect_uris": [cb_uri]}).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    if st_dcr != 201:
+        return False, f"dcr={st_dcr} {raw_dcr[:120]}"
+    client_id = json.loads(raw_dcr)["client_id"]
+
+    # 4. OAuth 2.1 PKCE consent + code exchange + refresh rotation
+    def _do_authorize(code_challenge: str, state: str, tok_val: str) -> tuple[int, dict[str, str], str]:
+        q = urlencode(
+            {
+                "response_type": "code",
+                "client_id": client_id,
+                "redirect_uri": cb_uri,
+                "code_challenge": code_challenge,
+                "code_challenge_method": "S256",
+                "state": state,
+                "scope": "mcp:tools",
+            }
+        )
+        st_g, hdr_g, html_g = _http_raw(base, "GET", f"/oauth/authorize?{q}")
+        if st_g != 200 or hdr_g.get("x-frame-options", "").upper() != "DENY":
+            return st_g, hdr_g, f"get_consent_failed:{st_g}"
+        m_csrf = re.search(r'name="csrf"\s+value="([^"]+)"', html_g)
+        if not m_csrf:
+            return 500, {}, "missing_csrf"
+        form_bytes = urlencode(
+            {
+                "csrf": m_csrf.group(1),
+                "response_type": "code",
+                "client_id": client_id,
+                "redirect_uri": cb_uri,
+                "code_challenge": code_challenge,
+                "code_challenge_method": "S256",
+                "state": state,
+                "scope": "mcp:tools",
+                "resource": f"{base}/mcp",
+                "gateway_token": tok_val,
+                "decision": "approve",
+            }
+        ).encode("utf-8")
+        return _http_raw(
+            base,
+            "POST",
+            "/oauth/authorize",
+            body_bytes=form_bytes,
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+
+    verifier = secrets.token_urlsafe(48)
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).rstrip(b"=").decode("ascii")
+
+    st_wrong_tok, _, _ = _do_authorize(challenge, "st_bad", "wrong_token_000000000000000000000000")
+    if st_wrong_tok != 401:
+        return False, f"wrong_consent_tok={st_wrong_tok}"
+
+    st_auth1, hdr_auth1, _ = _do_authorize(challenge, "st_pkce_fail", api_token)
+    if st_auth1 != 302:
+        return False, f"auth1={st_auth1}"
+    code1 = parse_qs(urlparse(hdr_auth1.get("location", "")).query).get("code", [""])[0]
+    if not code1:
+        return False, "missing_code1"
+
+    st_bad_v, _, _ = _http_raw(
+        base,
+        "POST",
+        "/oauth/token",
+        body_bytes=urlencode(
+            {
+                "grant_type": "authorization_code",
+                "code": code1,
+                "client_id": client_id,
+                "redirect_uri": cb_uri,
+                "code_verifier": "wrong_" + secrets.token_urlsafe(40),
+            }
+        ).encode("utf-8"),
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+    )
+    if st_bad_v != 400:
+        return False, f"bad_pkce={st_bad_v}"
+
+    st_auth2, hdr_auth2, _ = _do_authorize(challenge, "st_ok", api_token)
+    if st_auth2 != 302:
+        return False, f"auth2={st_auth2}"
+    loc2 = urlparse(hdr_auth2.get("location", ""))
+    code2 = parse_qs(loc2.query).get("code", [""])[0]
+    state2 = parse_qs(loc2.query).get("state", [""])[0]
+    if not code2 or state2 != "st_ok":
+        return False, f"bad_redirect2={hdr_auth2.get('location')}"
+
+    st_tok, _, raw_tok = _http_raw(
+        base,
+        "POST",
+        "/oauth/token",
+        body_bytes=urlencode(
+            {
+                "grant_type": "authorization_code",
+                "code": code2,
+                "client_id": client_id,
+                "redirect_uri": cb_uri,
+                "code_verifier": verifier,
+            }
+        ).encode("utf-8"),
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+    )
+    if st_tok != 200:
+        return False, f"token_exchange={st_tok} {raw_tok[:120]}"
+    tok_obj = json.loads(raw_tok)
+    access_tok = tok_obj.get("access_token", "")
+    refresh_tok = tok_obj.get("refresh_token", "")
+    if not access_tok.startswith("lagk_at_") or not refresh_tok.startswith("lagk_rt_"):
+        return False, f"bad_token_shape={tok_obj}"
+
+    st_ref, _, raw_ref = _http_raw(
+        base,
+        "POST",
+        "/oauth/token",
+        body_bytes=urlencode(
+            {"grant_type": "refresh_token", "refresh_token": refresh_tok, "client_id": client_id}
+        ).encode("utf-8"),
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+    )
+    if st_ref != 200:
+        return False, f"refresh={st_ref}"
+    new_access = json.loads(raw_ref).get("access_token", "")
+    st_replay, _, _ = _http_raw(
+        base,
+        "POST",
+        "/oauth/token",
+        body_bytes=urlencode(
+            {"grant_type": "refresh_token", "refresh_token": refresh_tok, "client_id": client_id}
+        ).encode("utf-8"),
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+    )
+    if st_replay != 400:
+        return False, f"refresh_replay={st_replay}"
+
+    # 5. Streamable HTTP MCP calls using rotated OAuth access token + static Bearer token
+    def _mcp(payload: dict, *, bearer: str = new_access, sid: str = "") -> tuple[int, dict[str, str], dict]:
+        hdrs = {"Content-Type": "application/json", "Authorization": f"Bearer {bearer}"}
+        if sid:
+            hdrs["Mcp-Session-Id"] = sid
+        st, h, r = _http_raw(base, "POST", "/mcp", body_bytes=json.dumps(payload).encode("utf-8"), headers=hdrs)
+        try:
+            parsed = json.loads(r) if r.strip() else {}
+        except Exception:
+            parsed = {"raw": r}
+        return st, h, parsed
+
+    st_i, hdr_i, b_i = _mcp({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}})
+    sid = hdr_i.get("mcp-session-id", "")
+    if st_i != 200 or not sid or b_i.get("result", {}).get("protocolVersion") != "2025-03-26":
+        return False, f"init={st_i} sid={sid} body={b_i}"
+
+    st_n, _, _ = _mcp({"jsonrpc": "2.0", "method": "notifications/initialized"}, sid=sid)
+    if st_n != 202:
+        return False, f"notif={st_n}"
+
+    # Stale session ID tolerance (never drops with 'session not found' after restart)
+    st_l, _, b_l = _mcp({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}, sid="lagk_mcp_stale_session_id")
+    tools = b_l.get("result", {}).get("tools", [])
+    tool_names = {t.get("name") for t in tools}
+    if st_l != 200 or len(tools) < 11 or "files_patch" not in tool_names or "job_submit" not in tool_names:
+        return False, f"tools_list={st_l} count={len(tools)}"
+
+    st_s, _, b_s = _mcp(
+        {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "files_search", "arguments": {"pattern": "http://example.com", "path": "."}},
+        },
+        sid=sid,
+    )
+    res_s = b_s.get("result", {})
+    if st_s != 200 or res_s.get("isError") is True or "http://example.com" not in json.dumps(res_s):
+        return False, f"mcp_search={st_s} {res_s}"
+
+    # Write -> Patch -> Read via MCP + verify OAuth token redaction
+    mcp_probe = "_lagk_mcp_probe.txt"
+    try:
+        st_w, _, b_w = _mcp(
+            {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {"name": "files_write", "arguments": {"path": mcp_probe, "content": f"hello=before\noauth={new_access}\n", "overwrite": True}},
+            },
+            sid=sid,
+        )
+        if st_w != 200 or b_w.get("result", {}).get("isError") is True:
+            return False, f"mcp_write={st_w} {b_w}"
+        st_p, _, b_p = _mcp(
+            {
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {"name": "files_patch", "arguments": {"path": mcp_probe, "edits": [{"target": "hello=before", "replacement": "hello=after"}]}},
+            },
+            sid=sid,
+        )
+        if st_p != 200 or b_p.get("result", {}).get("isError") is True:
+            return False, f"mcp_patch={st_p} {b_p}"
+        st_r, _, b_r = _mcp(
+            {
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {"name": "files_read", "arguments": {"path": mcp_probe, "start_line": 1, "end_line": 10}},
+            },
+            sid=sid,
+        )
+        read_dump = json.dumps(b_r)
+        if st_r != 200 or "hello=after" not in read_dump or new_access in read_dump or "[REDACTED_SECRET]" not in read_dump:
+            return False, f"mcp_read_redact={st_r} {read_dump[:180]}"
+    finally:
+        (workspace_root / mcp_probe).unlink(missing_ok=True)
+
+    # Workspace jail enforced via MCP
+    st_esc, _, b_esc = _mcp(
+        {
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {"name": "files_read", "arguments": {"path": "../home/gateway.env"}},
+        },
+        sid=sid,
+    )
+    if st_esc != 200 or b_esc.get("result", {}).get("isError") is not True:
+        return False, f"mcp_escape_not_blocked={st_esc} {b_esc}"
+
+    # Static Bearer token also works directly on /mcp
+    st_st, _, b_st = _mcp(
+        {"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "workspace_spec", "arguments": {}}},
+        bearer=api_token,
+    )
+    if st_st != 200 or b_st.get("result", {}).get("isError") is True:
+        return False, f"mcp_static_bearer={st_st} {b_st}"
+
+    # Async job roundtrip through MCP (job_submit -> job_status)
+    st_j, _, b_j = _mcp(
+        {
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": {"name": "job_submit", "arguments": {"tool": "session_sync", "args": ["list", "--json"]}},
+        },
+        sid=sid,
+    )
+    jid = (b_j.get("result", {}).get("structuredContent") or {}).get("job_id", "")
+    if st_j != 200 or not jid:
+        return False, f"mcp_job_submit={st_j} {b_j}"
+    jstate = ""
+    for _ in range(30):
+        st_js, _, b_js = _mcp(
+            {"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "job_status", "arguments": {"job_id": jid}}},
+            sid=sid,
+        )
+        jstate = ((b_js.get("result", {}).get("structuredContent") or {}).get("job") or {}).get("status", "")
+        if jstate in ("succeeded", "failed", "timed_out", "cancelled"):
+            break
+        time.sleep(0.2)
+    if jstate != "succeeded":
+        return False, f"mcp_job_status={jstate}"
+
+    return True, f"401+meta+dcr+pkce+refresh+11tools+write_patch_redact+jail+static+job({jid})"
 
 
 def _check_rg_shim(shim_exe: Path) -> tuple[bool, str]:
@@ -666,6 +1003,11 @@ def main(argv: list[str] | None = None) -> None:
         # --- 7. Placeholder token startup gate ---
         ok_ph, detail_ph = _check_placeholder_token_rejected()
         check("placeholder_token_rejected", ok_ph, detail_ph)
+
+        # --- 7b. Native MCP Streamable HTTP + OAuth 2.1 PKCE / DCR E2E ---
+        if is_temp:
+            ok_mcp, detail_mcp = _check_mcp_and_oauth(base, token, workspace_root)
+            check("mcp_streamable_http_and_oauth_pkce_e2e", ok_mcp, detail_mcp)
 
         # --- 8. Rightmost XFF spoof 429 + throttled valid-token recovery ---
         test_client_ip = "203.0.113.9"

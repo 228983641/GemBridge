@@ -7,9 +7,9 @@
 
 **English** | [简体中文](README_zh.md)
 
-> A lean, hardened local workspace gateway connecting cloud AI agents (Gemini Web / Gemini Task / Scheduled Tasks) and local coding agents (Antigravity, Claude Code, Codex, Cursor) over **HTTPS** (**Tailscale Funnel** or zero-account **Cloudflare Quick Tunnel**) with **allowlisted structured tools (no arbitrary shell endpoint)**, **async `/jobs` polling**, and **atomic SQLite cross-agent handoff**.
+> A lean, hardened **native Remote MCP Server (`/mcp`, OAuth 2.1 PKCE + Bearer)** and **Async REST Gateway (`/v1/*`, `/jobs`)** connecting cloud AI agents (Gemini Web, Claude Web, Gemini Task / Scheduled Tasks) and local coding agents (Antigravity, Claude Code, Codex, Cursor) over **HTTPS** (**Tailscale Funnel** or zero-account **Cloudflare Quick Tunnel**) with **workspace-jailed file tools**, **10 allowlisted dev tools (no arbitrary shell)**, and **atomic SQLite cross-agent handoff**.
 
-No domain purchase required. Two Python runtime dependencies (`starlette`, `uvicorn`). 5-minute setup.
+No domain purchase required. No third-party MCP server needed. Two Python runtime dependencies (`starlette`, `uvicorn`). 5-minute setup.
 
 ---
 
@@ -22,6 +22,7 @@ No domain purchase required. Two Python runtime dependencies (`starlette`, `uvic
 ## Core Components
 
 - **`gateway/task_gateway.py`**: Loopback-only ASGI gateway with strong 64-hex constant-time Bearer auth, rightmost trusted-proxy IP rate limiting (`10 fails / 5m -> 429` with throttled valid-token recovery & audited `/health` auth checks), workspace path guardrails (blocks `..`, escaping symlinks/junctions, hardlinks, trailing-dot/ADS tricks, `.git` internals, `.env*`/`*.key`/`*secret*`, and root `AGENTS.md`/`ACTIVE_SESSIONS.md`/`CLAUDE.md`), built-in pure-Python fallback search when `ripgrep` (`rg`) is not installed, 10 allowlisted tools (`git` with safe `-C`/`--no-pager`, `rg`, `pytest`, `python_check`, `npm_test`, `bun_test`, `go_test`, `cargo_check`, `session_sync`, `wt`) with hardened flag filters & OS/toolchain env allowlist, state-tracked secret redaction, streaming 1 MiB body cap, split sync/async concurrency semaphores, and SQLite WAL `/jobs`.
+- **`gateway/mcp_server.py`**: Built-in **MCP Streamable HTTP (`/mcp`)** + **OAuth 2.1 (PKCE S256 + RFC 7591 DCR + RFC 9728/8414 metadata)** with zero extra dependencies. Exposes 11 workspace-jailed MCP tools (`workspace_spec`, `files_list`, `files_search`, `files_read`, `files_patch`, `files_write`, `exec_tool`, `job_submit`, `job_status`, `job_list`, `job_cancel`) with `readOnlyHint` annotations, stateless-tolerant sessions (no `session not found` drops after restarts), and SQLite-persisted hashed tokens auto-revoked whenever `TASK_GATEWAY_TOKEN` rotates.
 - **`gateway/task_gateway_ctl.py`**: Cross-platform supervisor with crash stderr logging (`logs/task_gateway_stderr.log`, surfaced automatically by `status`), loopback proxy bypass (`ProxyHandler({})`), Win32 `CREATE_SUSPENDED` + Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) + Named Mutex on Windows, and `fcntl` lock + clean `SIGTERM`/`SIGINT` process-group teardown on Linux/macOS.
 - **`gateway/session_sync.py` & `gateway/wt.py`**: Atomic SQLite WAL session store rendering read-only `ACTIVE_SESSIONS.md` plus collision-safe Git worktrees (`wt/<task>` — placed in `<repo>-worktrees/<task>` for multi-repo workspaces or `.worktrees/<task>` with auto `info/exclude` when `repo == workspace_root`).
 - **`native/rg_shim.c`**: Native Windows Unicode C `rg.exe` guard with O(1)-RAM head+tail streaming and file-ID self-skip, solving upstream `ripgrep --json` ignoring `--max-columns` (prevents Python `asyncio.StreamReader.readline()` 64 KiB crashes on minified `.json`/`.min.js`/`.jsonl` files across `match`/`context`/`bytes` records).
@@ -81,9 +82,15 @@ python verify.py --public-url https://YOUR-PUBLIC-URL
 ```
 *(Tip: When switching from a temporary `trycloudflare.com` URL to permanent Tailscale Funnel, just re-run `python init.py --workspace /path/to/your/code --public-url https://YOUR-HOST.YOUR-TAILNET.ts.net` to refresh the generated Skill while keeping your existing token.)*
 
-#### 4. Connect Gemini Task / Scheduled Tasks
-1. Open Gemini `/customize/skills` and create a pure-English Skill named **`local-architect`** using `~/.local-agent-gateway/generated/local-architect-skill.md`.
-2. Copy `TASK_GATEWAY_TOKEN` privately from `~/.local-agent-gateway/gateway.env` (or via `python init.py --workspace ... --copy-token`), paste it once in your first Gemini Task chat (never store it in Skill text), and call `GET /health` + `POST /jobs`.
+#### 4. Connect Your Cloud AI (Custom MCP Recommended)
+- **Option 1 — Custom MCP (Recommended, works right inside normal cloud chat like desktop Antigravity)**:
+  1. Add `https://YOUR-PUBLIC-URL/mcp` in your AI client's **Custom MCP** settings (Gemini Web, Claude Web, Cursor, Claude Code, Antigravity, VS Code).
+  2. For **OAuth 2.1 clients** (Gemini Web / Claude Web): when the local authorization page opens, paste `TASK_GATEWAY_TOKEN` from `~/.local-agent-gateway/gateway.env` once and click **Approve Access**.
+  3. For **Bearer-header MCP clients** (Cursor / Claude Code / Antigravity): pass `Authorization: Bearer <TASK_GATEWAY_TOKEN>`.
+  4. Your cloud chat immediately gets 11 native workspace tools (`files_list`, `files_search`, `files_read`, `files_patch`, `files_write`, `exec_tool`, `job_submit`, `job_status`, `job_list`, `job_cancel`, `workspace_spec`).
+- **Option 2 — Gemini Task / Scheduled Tasks (HTTP REST Skill)**:
+  1. Open Gemini `/customize/skills` and create a pure-English Skill named **`local-architect`** using `~/.local-agent-gateway/generated/local-architect-skill.md`.
+  2. Copy `TASK_GATEWAY_TOKEN` privately from `~/.local-agent-gateway/gateway.env` (or via `python init.py --workspace ... --copy-token`), paste it once in your first Gemini Task chat (never store it in Skill text), and call `GET /health` + `POST /jobs`.
 
 *(Scope note: this gateway only touches files and 10 allowlisted dev tools inside your chosen `--workspace` folder — it has zero desktop GUI, screen, mouse, or keyboard control.)*
 

@@ -37,7 +37,8 @@ Once the user gives you `<USER_WORKSPACE>`:
 ## 3. Secret Hygiene (Hard Line)
 
 - **NEVER** read, print, or echo `TASK_GATEWAY_TOKEN` from `~/.local-agent-gateway/gateway.env` into chat logs.
-- Tell the user to copy the token privately from `~/.local-agent-gateway/gateway.env` (or run `python init.py --workspace "<USER_WORKSPACE>" --copy-token` to place it directly in their clipboard) and paste `~/.local-agent-gateway/generated/local-architect-skill.md` into Gemini `/customize/skills` as `local-architect`.
+- Tell the user their **Custom MCP URL** (`<PUBLIC_HTTPS_URL>/mcp`) — works directly with Gemini Web / Claude Web (OAuth 2.1 consent page: paste `TASK_GATEWAY_TOKEN` once) AND Cursor / Claude Code / Antigravity (Bearer header) without installing any third-party MCP server.
+- Remind the user to copy `TASK_GATEWAY_TOKEN` privately from `~/.local-agent-gateway/gateway.env` (or run `python init.py --workspace "<USER_WORKSPACE>" --copy-token` to place it directly in their clipboard). For Gemini Scheduled Tasks, they can also paste `~/.local-agent-gateway/generated/local-architect-skill.md` into Gemini `/customize/skills` as `local-architect`.
 
 ## 4. Switching Target Folder Later
 

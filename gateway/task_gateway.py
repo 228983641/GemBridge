@@ -48,6 +48,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import config as cfg  # noqa: E402
+import mcp_server  # noqa: E402
 
 HOME_DIR = cfg.resolve_home()
 ENV_FILE = cfg.resolve_env_file(HOME_DIR)
@@ -55,6 +56,7 @@ STATE_DIR = HOME_DIR / "state"
 LOG_DIR = HOME_DIR / "logs"
 BIN_DIR = HOME_DIR / "bin"
 JOBS_DB = STATE_DIR / "task_jobs.db"
+OAUTH_DB = STATE_DIR / "oauth.db"
 AUDIT_LOG = LOG_DIR / "task_gateway_audit.jsonl"
 
 STATE_DIR.mkdir(parents=True, exist_ok=True)
@@ -63,6 +65,7 @@ LOG_DIR.mkdir(parents=True, exist_ok=True)
 BIND_HOST = "127.0.0.1"
 BIND_PORT = cfg.get_bind_port(HOME_DIR)
 WORKSPACE_ROOT = cfg.get_workspace_root(HOME_DIR)
+PUBLIC_URL_CONFIGURED = cfg.get_setting("TASK_GATEWAY_PUBLIC_URL", "", home=HOME_DIR).strip()
 
 
 def _get_int_setting(key: str, default: int, lo: int, hi: int) -> int:
@@ -171,6 +174,7 @@ def _load_token() -> str:
 
 
 API_TOKEN = _load_token()
+OAUTH_STORE = mcp_server.OAuthStore(OAUTH_DB, API_TOKEN)
 
 DENIED_DIR_NAMES = {
     ".git",
@@ -307,11 +311,39 @@ def _prune_auth_locked(now: float, ip: str) -> collections.deque[float] | None:
     return dq
 
 
+def _is_valid_bearer(tok: str) -> bool:
+    if not tok:
+        return False
+    if hmac.compare_digest(tok, API_TOKEN):
+        return True
+    return OAUTH_STORE.verify_access_token(tok)
+
+
+def _record_auth_failure(ip: str) -> None:
+    now = time.monotonic()
+    with _AUTH_LOCK:
+        dq = _AUTH_FAILS.get(ip)
+        if dq is None:
+            dq = collections.deque()
+            _AUTH_FAILS[ip] = dq
+        dq.append(now)
+        _AUTH_FAILS.move_to_end(ip)
+        _prune_auth_locked(now, ip)
+
+
+def _is_ip_rate_limited(ip: str) -> bool:
+    now = time.monotonic()
+    with _AUTH_LOCK:
+        dq = _prune_auth_locked(now, ip)
+        return dq is not None and len(dq) >= AUTH_MAX_FAILS
+
+
 def _check_auth(request: Request) -> tuple[bool, JSONResponse | None]:
     ip = _client_ip(request)
     now = time.monotonic()
     auth = request.headers.get("authorization", "")
-    has_bearer = auth.startswith("Bearer ") and bool(auth[7:].strip())
+    bearer_tok = auth[7:].strip() if auth.startswith("Bearer ") else ""
+    has_bearer = bool(bearer_tok)
 
     with _AUTH_LOCK:
         dq = _prune_auth_locked(now, ip)
@@ -326,7 +358,7 @@ def _check_auth(request: Request) -> tuple[bool, JSONResponse | None]:
                 can_recover = True
 
     if is_limited:
-        if can_recover and hmac.compare_digest(auth[7:].strip(), API_TOKEN):
+        if can_recover and _is_valid_bearer(bearer_tok):
             with _AUTH_LOCK:
                 _AUTH_FAILS.pop(ip, None)
                 _AUTH_RECOVERY_LAST.pop(ip, None)
@@ -339,17 +371,10 @@ def _check_auth(request: Request) -> tuple[bool, JSONResponse | None]:
             headers={"Retry-After": "2"},
         )
 
-    if has_bearer and hmac.compare_digest(auth[7:].strip(), API_TOKEN):
+    if has_bearer and _is_valid_bearer(bearer_tok):
         return True, None
 
-    with _AUTH_LOCK:
-        dq = _AUTH_FAILS.get(ip)
-        if dq is None:
-            dq = collections.deque()
-            _AUTH_FAILS[ip] = dq
-        dq.append(now)
-        _AUTH_FAILS.move_to_end(ip)
-        _prune_auth_locked(now, ip)
+    _record_auth_failure(ip)
     audit_event(ip, request.method, request.url.path, 401, {"reason": "unauthorized"})
     return False, _error_json(
         401,
@@ -2230,6 +2255,9 @@ async def handle_spec(request: Request) -> JSONResponse:
             "ok": True,
             "workspace_root": str(WORKSPACE_ROOT),
             "search_engine": active_search_engine,
+            "mcp_endpoint": "/mcp",
+            "oauth_metadata": "/.well-known/oauth-protected-resource",
+            "mcp_tools": [t["name"] for t in mcp_server.MCP_TOOL_DEFINITIONS],
             "endpoints": {
                 "GET /health": "Minimal liveness check (unauthenticated when Authorization header is omitted; audited & throttled when present)",
                 "GET /v1/spec": "Authenticated API specification & limits",
@@ -2744,6 +2772,36 @@ routes = [
     Route("/jobs/{job_id}", handle_jobs_get, methods=["GET"]),
     Route("/jobs/{job_id}/cancel", handle_jobs_cancel, methods=["POST"]),
 ]
+
+routes.extend(
+    mcp_server.build_mcp_and_oauth_routes(
+        oauth_store=OAUTH_STORE,
+        workspace_root=WORKSPACE_ROOT,
+        public_url_configured=PUBLIC_URL_CONFIGURED,
+        bind_port=BIND_PORT,
+        trusted_proxy_hops=TRUSTED_PROXY_HOPS,
+        api_token=API_TOKEN,
+        check_auth=_check_auth,
+        record_auth_failure=_record_auth_failure,
+        is_ip_rate_limited=_is_ip_rate_limited,
+        client_ip=_client_ip,
+        audit_event=audit_event,
+        max_body_bytes=MAX_REQUEST_BODY_BYTES,
+        handlers={
+            "spec": handle_spec,
+            "files_list": handle_files_list,
+            "files_search": handle_files_search,
+            "files_read": handle_files_read,
+            "files_patch": handle_files_patch,
+            "files_write": handle_files_write,
+            "exec": handle_exec,
+            "jobs_create": handle_jobs_create,
+            "jobs_list": handle_jobs_list,
+            "jobs_get": handle_jobs_get,
+            "jobs_cancel": handle_jobs_cancel,
+        },
+    )
+)
 
 app = Starlette(debug=False, routes=routes)
 
