@@ -42,7 +42,7 @@ from starlette.routing import Route
 SUPPORTED_MCP_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 DEFAULT_MCP_VERSION = "2025-03-26"
 MCP_SERVER_NAME = "gembridge"
-MCP_SERVER_VERSION = "0.3.2"
+MCP_SERVER_VERSION = "0.4.0"
 
 OAUTH_ACCESS_TTL_S = 86400  # 24 hours
 OAUTH_REFRESH_TTL_S = 30 * 86400  # 30 days
@@ -506,6 +506,19 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "annotations": {"title": "Read File Slice", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
     },
     {
+        "name": "files_read_image",
+        "description": "Read a PNG, JPEG, WebP, or GIF image inside the workspace (<=4 MiB, magic-byte verified) and return it as native multimodal MCP image content so vision models can inspect UI screenshots, diagrams, and rendered frames.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Relative image file path inside workspace (.png, .jpg, .jpeg, .webp, .gif)."},
+            },
+            "required": ["path"],
+            "additionalProperties": False,
+        },
+        "annotations": {"title": "Read Workspace Image", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+    },
+    {
         "name": "files_patch",
         "description": "Apply exact surgical text replacements to an existing file inside the workspace (up to 2 MiB, atomic write). Prefer this over files_write for existing files.",
         "inputSchema": {
@@ -546,6 +559,35 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
         "annotations": {"title": "Write Workspace File", "readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": False},
+    },
+    {
+        "name": "files_move",
+        "description": "Rename or move a file or directory strictly inside the workspace (both src and dst are jailed; refuses overwriting directories or protected files).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "src": {"type": "string", "description": "Existing relative source path inside workspace."},
+                "dst": {"type": "string", "description": "Destination relative path inside workspace."},
+                "overwrite": {"type": "boolean", "default": False, "description": "Set true to overwrite an existing regular file at dst."},
+            },
+            "required": ["src", "dst"],
+            "additionalProperties": False,
+        },
+        "annotations": {"title": "Move/Rename Workspace File", "readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False},
+    },
+    {
+        "name": "files_delete",
+        "description": "Delete a regular file (or empty directory if allow_empty_dir=true) strictly inside the workspace. Recursive directory deletion and protected/sensitive files are blocked.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Relative file (or empty dir) path inside workspace."},
+                "allow_empty_dir": {"type": "boolean", "default": False, "description": "Set true to remove an empty directory."},
+            },
+            "required": ["path"],
+            "additionalProperties": False,
+        },
+        "annotations": {"title": "Delete Workspace File", "readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False},
     },
     {
         "name": "exec_tool",
@@ -625,6 +667,27 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
 ]
 
+MCP_SHELL_TOOL_DEFINITION: dict[str, Any] = {
+    "name": "shell_exec",
+    "description": (
+        "Run a short workspace-jailed shell command synchronously (<=30s; PowerShell on Windows, bash/sh on macOS/Linux) "
+        "when TASK_GATEWAY_ALLOW_SHELL=1 is explicitly enabled on this gateway. "
+        "Runs with a sanitized environment (no gateway tokens) and redacted output. "
+        "For commands >15s (e.g. installs, builds, long scripts), use job_submit with tool='shell' and args=['<command>']."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "command": {"type": "string", "description": "Shell command string to execute inside cwd."},
+            "cwd": {"type": "string", "default": ".", "description": "Relative working directory inside workspace."},
+            "timeout_sec": {"type": "integer", "minimum": 1, "maximum": 30, "default": 20},
+        },
+        "required": ["command"],
+        "additionalProperties": False,
+    },
+    "annotations": {"title": "Run Shell Command (Opt-In)", "readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": True},
+}
+
 
 def _render_consent_html(
     *,
@@ -633,12 +696,19 @@ def _render_consent_html(
     workspace_root: str,
     hidden_fields: dict[str, str],
     error_msg: str = "",
+    allow_shell: bool = False,
 ) -> str:
     hidden_html = "\n".join(
         f'<input type="hidden" name="{html.escape(k, quote=True)}" value="{html.escape(v, quote=True)}">'
         for k, v in hidden_fields.items()
     )
     err_html = f'<div class="err">{html.escape(error_msg)}</div>' if error_msg else ""
+    shell_bullet = (
+        '<li style="color:#f0b72f;"><strong>Opt-in Power Mode enabled (TASK_GATEWAY_ALLOW_SHELL=1):</strong> '
+        "can run workspace-jailed shell commands (sync &lt;=30s &amp; async jobs &lt;=600s) with sanitized env &amp; secret redaction</li>"
+        if allow_shell
+        else "<li>No arbitrary shell, no desktop GUI control, and automatic .env/.git blocking</li>"
+    )
     return f"""<!DOCTYPE html>
 <html lang="en" translate="no">
 <head>
@@ -675,9 +745,9 @@ def _render_consent_html(
       <div><span class="k">Workspace:</span> <span class="v">{html.escape(workspace_root)}</span></div>
     </div>
     <ul>
-      <li>Read, search, patch, and write code files strictly inside the workspace above</li>
-      <li>Run 10 allowlisted dev tools (git, tests, build checks, worktrees) &amp; async jobs</li>
-      <li>No arbitrary shell, no desktop GUI control, and automatic .env/.git blocking</li>
+      <li>Read, search, inspect images, patch, write, move, and delete files strictly inside the workspace above</li>
+      <li>Run allowlisted dev tools (git, tests, build checks, worktrees) &amp; async jobs</li>
+      {shell_bullet}
     </ul>
     {err_html}
     <form method="post" action="/oauth/authorize">
@@ -732,6 +802,7 @@ def build_mcp_and_oauth_routes(
     max_body_bytes: int,
     handlers: dict[str, Callable[[Request], Awaitable[Response]]],
     allowed_tools: tuple[str, ...] | None = None,
+    allow_shell: bool = False,
 ) -> list[Route]:
     """Build Starlette routes for RFC 9728 / RFC 8414 / OAuth 2.1 PKCE / DCR + MCP Streamable HTTP."""
     tool_defs = [json.loads(json.dumps(t)) for t in MCP_TOOL_DEFINITIONS]
@@ -739,7 +810,14 @@ def build_mcp_and_oauth_routes(
         tool_list = list(allowed_tools)
         for td in tool_defs:
             if td["name"] in ("exec_tool", "job_submit"):
-                td["inputSchema"]["properties"]["tool"]["enum"] = tool_list
+                td["inputSchema"]["properties"]["tool"]["enum"] = list(tool_list)
+    if allow_shell:
+        for td in tool_defs:
+            if td["name"] in ("exec_tool", "job_submit"):
+                enum_list = td["inputSchema"]["properties"]["tool"]["enum"]
+                if "shell" not in enum_list:
+                    enum_list.append("shell")
+        tool_defs.append(json.loads(json.dumps(MCP_SHELL_TOOL_DEFINITION)))
 
     def _public_base_url(request: Request) -> str:
         peer = request.client.host if request.client else ""
@@ -886,6 +964,7 @@ def build_mcp_and_oauth_routes(
             redirect_host=rhost,
             workspace_root=_workspace_display_label(),
             hidden_fields=hidden,
+            allow_shell=allow_shell,
         )
         audit_event(ip, "GET", "/oauth/authorize", 200, {"client_id": client["client_id"], "redirect_host": rhost})
         return HTMLResponse(page, status_code=200, headers=_consent_headers())
@@ -941,6 +1020,7 @@ def build_mcp_and_oauth_routes(
                 workspace_root=_workspace_display_label(),
                 hidden_fields=hidden,
                 error_msg="Authorization session was expired or refreshed. Please paste TASK_GATEWAY_TOKEN and click Approve Access again.",
+                allow_shell=allow_shell,
             )
             return HTMLResponse(page, status_code=400, headers=_consent_headers())
 
@@ -985,6 +1065,7 @@ def build_mcp_and_oauth_routes(
                 workspace_root=_workspace_display_label(),
                 hidden_fields=hidden,
                 error_msg="Invalid TASK_GATEWAY_TOKEN. Copy the 64-hex token from ~/.local-agent-gateway/gateway.env.",
+                allow_shell=allow_shell,
             )
             return HTMLResponse(page, status_code=401, headers=_consent_headers())
 
@@ -1115,10 +1196,67 @@ def build_mcp_and_oauth_routes(
             st, data = await _dispatch_internal(orig_request, "files_search", "POST", "/v1/files/search", json_body=arguments)
         elif name == "files_read":
             st, data = await _dispatch_internal(orig_request, "files_read", "POST", "/v1/files/read", json_body=arguments)
+        elif name == "files_read_image":
+            if "files_read_image" not in handlers:
+                return {
+                    "content": [{"type": "text", "text": json.dumps({"ok": False, "error": "files_read_image handler not registered"}, ensure_ascii=False)}],
+                    "isError": True,
+                }
+            st, data = await _dispatch_internal(orig_request, "files_read_image", "POST", "/v1/files/read_image", json_body=arguments)
+            is_err = st >= 400 or (data.get("ok") is False)
+            if not is_err and isinstance(data.get("data_base64"), str):
+                b64 = data["data_base64"]
+                mime = str(data.get("mime_type") or "image/png")
+                meta = {
+                    "ok": True,
+                    "path": data.get("path"),
+                    "mime_type": mime,
+                    "bytes": data.get("bytes"),
+                }
+                return {
+                    "content": [
+                        {"type": "text", "text": json.dumps(meta, ensure_ascii=False)},
+                        {"type": "image", "data": b64, "mimeType": mime},
+                    ],
+                    "isError": False,
+                }
         elif name == "files_patch":
             st, data = await _dispatch_internal(orig_request, "files_patch", "POST", "/v1/files/patch", json_body=arguments)
         elif name == "files_write":
             st, data = await _dispatch_internal(orig_request, "files_write", "POST", "/v1/files/write", json_body=arguments)
+        elif name == "files_move":
+            if "files_move" not in handlers:
+                return {
+                    "content": [{"type": "text", "text": json.dumps({"ok": False, "error": "files_move handler not registered"}, ensure_ascii=False)}],
+                    "isError": True,
+                }
+            st, data = await _dispatch_internal(orig_request, "files_move", "POST", "/v1/files/move", json_body=arguments)
+        elif name == "files_delete":
+            if "files_delete" not in handlers:
+                return {
+                    "content": [{"type": "text", "text": json.dumps({"ok": False, "error": "files_delete handler not registered"}, ensure_ascii=False)}],
+                    "isError": True,
+                }
+            st, data = await _dispatch_internal(orig_request, "files_delete", "POST", "/v1/files/delete", json_body=arguments)
+        elif name == "shell_exec":
+            if not allow_shell or "shell" not in handlers:
+                return {
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": json.dumps(
+                                {
+                                    "ok": False,
+                                    "error": "Shell execution is disabled (TASK_GATEWAY_ALLOW_SHELL=0)",
+                                    "hint": "Set TASK_GATEWAY_ALLOW_SHELL=1 in gateway.env and restart the gateway ONLY on a trusted personal machine.",
+                                },
+                                ensure_ascii=False,
+                            ),
+                        }
+                    ],
+                    "isError": True,
+                }
+            st, data = await _dispatch_internal(orig_request, "shell", "POST", "/v1/shell", json_body=arguments)
         elif name == "exec_tool":
             st, data = await _dispatch_internal(orig_request, "exec", "POST", "/v1/exec", json_body=arguments)
         elif name == "job_submit":
@@ -1183,8 +1321,14 @@ def build_mcp_and_oauth_routes(
                 "serverInfo": {"name": MCP_SERVER_NAME, "version": MCP_SERVER_VERSION},
                 "instructions": (
                     f"Jailed local workspace MCP gateway for {workspace_root}. "
-                    "Use files_list / files_search / files_read to inspect code, files_patch for surgical edits, "
+                    "Use files_list / files_search / files_read / files_read_image to inspect code and screenshots, "
+                    "files_patch / files_write / files_move / files_delete to edit and organize files, "
                     "exec_tool for short allowlisted commands (<=30s), and job_submit + job_status for long builds/tests (<=600s)."
+                    + (
+                        " Opt-in shell mode is enabled: use shell_exec (<=30s) or job_submit(tool='shell', args=['<cmd>']) (<=600s) for general workspace CLI commands."
+                        if allow_shell
+                        else ""
+                    )
                 ),
             }
             return ({"jsonrpc": "2.0", "id": req_id, "result": result} if has_id else None), session_id

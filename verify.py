@@ -593,8 +593,21 @@ def _check_mcp_and_oauth(base: str, api_token: str, workspace_root: Path) -> tup
     st_l, _, b_l = _mcp({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}, sid="lagk_mcp_stale_session_id")
     tools = b_l.get("result", {}).get("tools", [])
     tool_names = {t.get("name") for t in tools}
-    if st_l != 200 or len(tools) < 11 or "files_patch" not in tool_names or "job_submit" not in tool_names:
-        return False, f"tools_list={st_l} count={len(tools)}"
+    required_default_tools = {
+        "workspace_spec", "files_list", "files_search", "files_read", "files_read_image",
+        "files_patch", "files_write", "files_move", "files_delete",
+        "exec_tool", "job_submit", "job_status", "job_list", "job_cancel",
+    }
+    if st_l != 200 or not required_default_tools.issubset(tool_names) or "shell_exec" in tool_names:
+        return False, f"tools_list={st_l} count={len(tools)} names={sorted(tool_names)}"
+
+    # Opt-in shell_exec must be rejected by default (ALLOW_SHELL=0)
+    st_sh0, _, b_sh0 = _mcp(
+        {"jsonrpc": "2.0", "id": 21, "method": "tools/call", "params": {"name": "shell_exec", "arguments": {"command": "echo nope"}}},
+        sid=sid,
+    )
+    if st_sh0 != 200 or b_sh0.get("result", {}).get("isError") is not True:
+        return False, f"default_shell_not_blocked={st_sh0} {b_sh0}"
 
     st_s, _, b_s = _mcp(
         {
@@ -649,6 +662,97 @@ def _check_mcp_and_oauth(base: str, api_token: str, workspace_root: Path) -> tup
     finally:
         (workspace_root / mcp_probe).unlink(missing_ok=True)
 
+    # Multimodal files_read_image (valid PNG + fake PNG rejection + escape block)
+    png_bytes = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
+    img_ok_name = "_lagk_mcp_img_ok.png"
+    img_bad_name = "_lagk_mcp_img_fake.png"
+    try:
+        (workspace_root / img_ok_name).write_bytes(png_bytes)
+        (workspace_root / img_bad_name).write_text("not a real png", encoding="utf-8")
+        st_img, _, b_img = _mcp(
+            {"jsonrpc": "2.0", "id": 61, "method": "tools/call", "params": {"name": "files_read_image", "arguments": {"path": img_ok_name}}},
+            sid=sid,
+        )
+        img_res = b_img.get("result", {})
+        img_content = img_res.get("content") or []
+        img_blocks = [c for c in img_content if isinstance(c, dict) and c.get("type") == "image"]
+        txt_blocks = [c for c in img_content if isinstance(c, dict) and c.get("type") == "text"]
+        if (
+            st_img != 200
+            or img_res.get("isError") is True
+            or len(img_blocks) != 1
+            or img_blocks[0].get("mimeType") != "image/png"
+            or base64.b64decode(img_blocks[0].get("data", "")) != png_bytes
+            or not txt_blocks
+            or "data_base64" in txt_blocks[0].get("text", "")
+        ):
+            return False, f"mcp_read_image_ok={st_img} {img_res}"
+
+        st_fimg, _, b_fimg = _mcp(
+            {"jsonrpc": "2.0", "id": 62, "method": "tools/call", "params": {"name": "files_read_image", "arguments": {"path": img_bad_name}}},
+            sid=sid,
+        )
+        if st_fimg != 200 or b_fimg.get("result", {}).get("isError") is not True:
+            return False, f"mcp_fake_image_not_blocked={st_fimg} {b_fimg}"
+
+        st_eimg, _, b_eimg = _mcp(
+            {"jsonrpc": "2.0", "id": 63, "method": "tools/call", "params": {"name": "files_read_image", "arguments": {"path": "../home/gateway.env"}}},
+            sid=sid,
+        )
+        if st_eimg != 200 or b_eimg.get("result", {}).get("isError") is not True:
+            return False, f"mcp_image_escape_not_blocked={st_eimg} {b_eimg}"
+    finally:
+        (workspace_root / img_ok_name).unlink(missing_ok=True)
+        (workspace_root / img_bad_name).unlink(missing_ok=True)
+
+    # files_move & files_delete (move -> refuse non-empty dir delete -> delete file -> delete empty dir -> protect AGENTS.md/.env)
+    mv_src = "_lagk_mcp_move_src.txt"
+    mv_dir = "_lagk_mcp_move_dir"
+    mv_dst = f"{mv_dir}/moved.txt"
+    try:
+        (workspace_root / mv_src).write_text("move_probe\n", encoding="utf-8")
+        st_mv, _, b_mv = _mcp(
+            {"jsonrpc": "2.0", "id": 64, "method": "tools/call", "params": {"name": "files_move", "arguments": {"src": mv_src, "dst": mv_dst}}},
+            sid=sid,
+        )
+        if st_mv != 200 or b_mv.get("result", {}).get("isError") is True or (workspace_root / mv_src).exists() or not (workspace_root / mv_dst).is_file():
+            return False, f"mcp_move={st_mv} {b_mv}"
+
+        st_dne, _, b_dne = _mcp(
+            {"jsonrpc": "2.0", "id": 65, "method": "tools/call", "params": {"name": "files_delete", "arguments": {"path": mv_dir, "allow_empty_dir": True}}},
+            sid=sid,
+        )
+        if st_dne != 200 or b_dne.get("result", {}).get("isError") is not True:
+            return False, f"mcp_delete_nonempty_dir_not_blocked={st_dne} {b_dne}"
+
+        st_df, _, b_df = _mcp(
+            {"jsonrpc": "2.0", "id": 66, "method": "tools/call", "params": {"name": "files_delete", "arguments": {"path": mv_dst}}},
+            sid=sid,
+        )
+        if st_df != 200 or b_df.get("result", {}).get("isError") is True or (workspace_root / mv_dst).exists():
+            return False, f"mcp_delete_file={st_df} {b_df}"
+
+        st_de, _, b_de = _mcp(
+            {"jsonrpc": "2.0", "id": 67, "method": "tools/call", "params": {"name": "files_delete", "arguments": {"path": mv_dir, "allow_empty_dir": True}}},
+            sid=sid,
+        )
+        if st_de != 200 or b_de.get("result", {}).get("isError") is True or (workspace_root / mv_dir).exists():
+            return False, f"mcp_delete_empty_dir={st_de} {b_de}"
+
+        st_da, _, b_da = _mcp(
+            {"jsonrpc": "2.0", "id": 68, "method": "tools/call", "params": {"name": "files_delete", "arguments": {"path": "AGENTS.md"}}},
+            sid=sid,
+        )
+        st_denv, _, b_denv = _mcp(
+            {"jsonrpc": "2.0", "id": 69, "method": "tools/call", "params": {"name": "files_delete", "arguments": {"path": "sample-repo/.env"}}},
+            sid=sid,
+        )
+        if b_da.get("result", {}).get("isError") is not True or b_denv.get("result", {}).get("isError") is not True:
+            return False, f"mcp_delete_protected_not_blocked agents={b_da} env={b_denv}"
+    finally:
+        (workspace_root / mv_src).unlink(missing_ok=True)
+        shutil.rmtree(workspace_root / mv_dir, ignore_errors=True)
+
     # Workspace jail enforced via MCP
     st_esc, _, b_esc = _mcp(
         {
@@ -696,7 +800,168 @@ def _check_mcp_and_oauth(base: str, api_token: str, workspace_root: Path) -> tup
     if jstate != "succeeded":
         return False, f"mcp_job_status={jstate}"
 
-    return True, f"401+meta+dcr+pkce+refresh+11tools+write_patch_redact+jail+static+job({jid})"
+    return True, f"401+meta+dcr+pkce+refresh+14tools+image+move_del+write_patch_redact+jail+static+job({jid})"
+
+
+def _check_opt_in_shell_mode(workspace_root: Path) -> tuple[bool, str]:
+    """Verify opt-in TASK_GATEWAY_ALLOW_SHELL=1 mode (sync shell_exec + async job_submit(tool='shell') + env isolation + redaction + cwd jail)."""
+    with tempfile.TemporaryDirectory(prefix="lagk_shell_optin_") as td:
+        home = Path(td) / "home"
+        (home / "state").mkdir(parents=True, exist_ok=True)
+        (home / "logs").mkdir(parents=True, exist_ok=True)
+        tok = secrets.token_hex(32)
+        port = _free_port()
+        env_file = home / "gateway.env"
+        env_file.write_text(
+            f"TASK_GATEWAY_TOKEN={tok}\n"
+            f"TASK_GATEWAY_PORT={port}\n"
+            f"TASK_GATEWAY_WORKSPACE_ROOT={workspace_root}\n"
+            f"TASK_GATEWAY_ALLOW_SHELL=1\n"
+            f"LAGK_HOME={home}\n",
+            encoding="utf-8",
+        )
+        sub_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k.upper()
+            not in (
+                "TASK_GATEWAY_TOKEN",
+                "TASK_GATEWAY_WORKSPACE_ROOT",
+                "TASK_GATEWAY_PORT",
+                "TASK_GATEWAY_ALLOW_SHELL",
+                "LAGK_HOME",
+                "LAGK_ENV_FILE",
+                "TASK_GATEWAY_TRUSTED_PROXY_HOPS",
+            )
+        }
+        sub_env["LAGK_HOME"] = str(home)
+        sub_env["LAGK_ENV_FILE"] = str(env_file)
+        sub_env["TASK_GATEWAY_PORT"] = str(port)
+        sub_env["TASK_GATEWAY_WORKSPACE_ROOT"] = str(workspace_root)
+        sub_env["TASK_GATEWAY_ALLOW_SHELL"] = "1"
+
+        proc: subprocess.Popen[bytes] | None = None
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, str(GATEWAY_DIR / "task_gateway.py")],
+                cwd=str(home),
+                env=sub_env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=CREATE_NO_WINDOW,
+            )
+            base = f"http://127.0.0.1:{port}"
+            if not _wait_health(base):
+                return False, "opt-in shell gateway failed to start"
+
+            st_spec, spec_b, _ = _req(base, tok, "GET", "/v1/spec")
+            if (
+                st_spec != 200
+                or spec_b.get("allow_shell") is not True
+                or "shell" not in (spec_b.get("allowed_tools") or [])
+                or "shell_exec" not in (spec_b.get("mcp_tools") or [])
+            ):
+                return False, f"spec={st_spec}/{spec_b.get('allow_shell')}"
+
+            # OAuth consent page must explicitly disclose Opt-in Power Mode when enabled
+            cb_uri = "https://client.example/shell/cb"
+            st_dcr, _, raw_dcr = _http_raw(
+                base,
+                "POST",
+                "/oauth/register",
+                body_bytes=json.dumps({"client_name": "Shell Consent Test", "redirect_uris": [cb_uri]}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            if st_dcr != 201:
+                return False, f"dcr={st_dcr}"
+            cid = json.loads(raw_dcr)["client_id"]
+            challenge = base64.urlsafe_b64encode(hashlib.sha256(b"shell_verifier_000000000000000000000000000000000").digest()).rstrip(b"=").decode("ascii")
+            q = urlencode(
+                {
+                    "response_type": "code",
+                    "client_id": cid,
+                    "redirect_uri": cb_uri,
+                    "code_challenge": challenge,
+                    "code_challenge_method": "S256",
+                    "state": "sh_state",
+                    "scope": "mcp:tools",
+                }
+            )
+            st_cg, _, html_cg = _http_raw(base, "GET", f"/oauth/authorize?{q}")
+            if st_cg != 200 or "TASK_GATEWAY_ALLOW_SHELL=1" not in html_cg:
+                return False, f"consent_missing_shell_disclosure={st_cg}"
+
+            def _mcp(payload: dict) -> tuple[int, dict]:
+                st, _, raw = _http_raw(
+                    base,
+                    "POST",
+                    "/mcp",
+                    body_bytes=json.dumps(payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "Authorization": f"Bearer {tok}"},
+                )
+                return st, (json.loads(raw) if raw.strip() else {})
+
+            st_l, b_l = _mcp({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
+            tools = b_l.get("result", {}).get("tools", [])
+            tmap = {t.get("name"): t for t in tools}
+            job_enum = ((tmap.get("job_submit") or {}).get("inputSchema") or {}).get("properties", {}).get("tool", {}).get("enum", [])
+            if st_l != 200 or len(tools) != 15 or "shell_exec" not in tmap or "shell" not in job_enum:
+                return False, f"tools_list={st_l} count={len(tools)} job_enum={job_enum}"
+
+            # Sync shell_exec + env isolation + secret redaction
+            py_snippet = "import os; print('SHELL_OK_42', 'ENV_CLEAN' if 'TASK_GATEWAY_TOKEN' not in os.environ else 'ENV_LEAK', 'sk-proj-abcdefghijklmnopqrstuvwxyz123456')"
+            cmd = f'& "{sys.executable}" -c "{py_snippet}"' if os.name == "nt" else f'"{sys.executable}" -c "{py_snippet}"'
+            st_sh, b_sh = _mcp(
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "shell_exec", "arguments": {"command": cmd, "cwd": "sample-repo"}}}
+            )
+            sh_res = b_sh.get("result", {})
+            sh_sc = sh_res.get("structuredContent") or {}
+            sh_out = sh_sc.get("stdout", "")
+            if (
+                st_sh != 200
+                or sh_res.get("isError") is True
+                or sh_sc.get("exit_code") != 0
+                or "SHELL_OK_42" not in sh_out
+                or "ENV_CLEAN" not in sh_out
+                or "ENV_LEAK" in sh_out
+                or "sk-proj-abcdefghijklmnopqrstuvwxyz123456" in sh_out
+                or "[REDACTED_SECRET]" not in sh_out
+            ):
+                return False, f"shell_exec_failed={st_sh} {sh_res}"
+
+            # cwd escape must still be blocked even with ALLOW_SHELL=1
+            st_esc, b_esc = _mcp(
+                {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "shell_exec", "arguments": {"command": "echo hi", "cwd": ".."}}}
+            )
+            if st_esc != 200 or b_esc.get("result", {}).get("isError") is not True:
+                return False, f"shell_cwd_escape_not_blocked={st_esc} {b_esc}"
+
+            # Async job_submit(tool='shell') roundtrip
+            st_j, b_j = _mcp(
+                {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "job_submit", "arguments": {"tool": "shell", "args": ["echo ASYNC_SHELL_OK_99"], "cwd": "."}}}
+            )
+            jid = (b_j.get("result", {}).get("structuredContent") or {}).get("job_id", "")
+            if st_j != 200 or not jid:
+                return False, f"async_shell_submit={st_j} {b_j}"
+            jobj: dict = {}
+            for _ in range(40):
+                _, b_js = _mcp({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "job_status", "arguments": {"job_id": jid}}})
+                jobj = (b_js.get("result", {}).get("structuredContent") or {}).get("job") or {}
+                if jobj.get("status") in ("succeeded", "failed", "timed_out", "cancelled"):
+                    break
+                time.sleep(0.2)
+            if jobj.get("status") != "succeeded" or "ASYNC_SHELL_OK_99" not in (jobj.get("stdout") or ""):
+                return False, f"async_shell_status={jobj}"
+
+            return True, f"spec+consent_disclosure+15tools+env_clean+redact+cwd_jail+async_job({jid})"
+        finally:
+            if proc is not None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=3)
 
 
 def _check_rg_shim(shim_exe: Path) -> tuple[bool, str]:
@@ -843,6 +1108,7 @@ def main(argv: list[str] | None = None) -> None:
                     "TASK_GATEWAY_TOKEN",
                     "TASK_GATEWAY_WORKSPACE_ROOT",
                     "TASK_GATEWAY_PORT",
+                    "TASK_GATEWAY_ALLOW_SHELL",
                     "LAGK_HOME",
                     "LAGK_ENV_FILE",
                     "TASK_GATEWAY_TRUSTED_PROXY_HOPS",
@@ -904,10 +1170,11 @@ def main(argv: list[str] | None = None) -> None:
         st, _, _ = _req(base, token, "GET", "/v1/spec", auth=False)
         check("spec_unauth_401", st == 401, f"status={st}")
         st, body, raw = _req(base, token, "GET", "/v1/spec", auth=True)
+        expected_tools = 11 if body.get("allow_shell") else 10
         check(
             "spec_auth_200",
-            st == 200 and len(body.get("allowed_tools") or []) == 10 and token not in raw,
-            f"tools={len(body.get('allowed_tools') or [])}",
+            st == 200 and len(body.get("allowed_tools") or []) == expected_tools and token not in raw and (not is_temp or body.get("allow_shell") is False),
+            f"tools={len(body.get('allowed_tools') or [])} allow_shell={body.get('allow_shell')}",
         )
 
         # --- 2. Workspace jail & path protection ---
@@ -927,6 +1194,10 @@ def main(argv: list[str] | None = None) -> None:
         # --- 3. Allowlist & git / rg / runner hardening ---
         st, _, _ = _req(base, token, "POST", "/v1/exec", {"tool": "powershell", "args": ["whoami"]})
         check("exec_forbidden_shell_403", st == 403, f"status={st}")
+        if is_temp:
+            st_sh_rest, _, _ = _req(base, token, "POST", "/v1/shell", {"command": "echo no"})
+            st_sh_job, _, _ = _req(base, token, "POST", "/jobs", {"tool": "shell", "args": ["echo no"]})
+            check("shell_disabled_by_default_403", st_sh_rest == 403 and st_sh_job == 403, f"rest={st_sh_rest} job={st_sh_job}")
         st, _, _ = _req(base, token, "POST", "/v1/exec", {"tool": "git", "args": ["push", "--force"]})
         check("exec_forbidden_git_push_403", st == 403, f"status={st}")
         st, _, _ = _req(base, token, "POST", "/v1/exec", {"tool": "git", "args": ["-C", "..", "status"]})
@@ -1057,6 +1328,8 @@ def main(argv: list[str] | None = None) -> None:
         if is_temp:
             ok_mcp, detail_mcp = _check_mcp_and_oauth(base, token, workspace_root)
             check("mcp_streamable_http_and_oauth_pkce_e2e", ok_mcp, detail_mcp)
+            ok_sh, detail_sh = _check_opt_in_shell_mode(workspace_root)
+            check("opt_in_shell_mode_e2e", ok_sh, detail_sh)
 
         # --- 8. Rightmost XFF spoof 429 + throttled valid-token recovery ---
         test_client_ip = "203.0.113.9"

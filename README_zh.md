@@ -23,8 +23,8 @@
 
 ## 核心组件
 
-- **`gateway/task_gateway.py`**：仅监听 `127.0.0.1:8787` 的本地 ASGI 网关。内置强熵 64-hex 常量时间 Bearer 鉴权、基于可信代理最右侧 IP 的防爆破限流（`10 次失败 / 5 分钟 -> 429`，支持限速合法 Token 自愈与 `/health` 鉴权审计）；工作区路径护栏拦截 `..`、越界符号链接/联接点、硬链接、Windows 尾点/ADS、`.git` 内部文件、`.env*`/`*.key`/`*secret*` 与根目录治理文件（`AGENTS.md`/`ACTIVE_SESSIONS.md`/`CLAUDE.md`）；内置无 `ripgrep` (`rg`) 自动降级纯 Python 搜索；放行 10 个结构化白名单工具（支持安全 `git -C`/`--no-pager`、`rg`、`pytest`、`python_check`、`npm_test`、`bun_test`、`go_test`、`cargo_check`、`session_sync`、`wt`）并内置危险参数拦截与 OS/工具链环境变量白名单、跨行状态密钥脱敏、流式 1 MiB 请求体上限、同步/异步双并发信号量及 SQLite WAL `/jobs` 队列。
-- **`gateway/mcp_server.py`**：零额外依赖内置 **MCP Streamable HTTP（`/mcp`）** 与 **OAuth 2.1（PKCE S256 + RFC 7591 动态注册 + RFC 9728/8414 自动发现）**。将工作区浏览、搜索、切片读取、精准补丁、写入、10 个白名单工具与异步 `/jobs` 封装为 11 个原生 MCP 工具（附带 `readOnlyHint` 标注）；采用无状态容错会话（重启后不报 `session not found` 断线）与 SQLite 持久化哈希 Token（轮换 `TASK_GATEWAY_TOKEN` 时所有已签发 OAuth Token 立即自动失效）。
+- **`gateway/task_gateway.py`**：仅监听 `127.0.0.1:8787` 的本地 ASGI 网关。内置强熵 64-hex 常量时间 Bearer 鉴权、基于可信代理最右侧 IP 的防爆破限流（`10 次失败 / 5 分钟 -> 429`，支持限速合法 Token 自愈与 `/health` 鉴权审计）；工作区路径护栏拦截 `..`、越界符号链接/联接点、硬链接、Windows 尾点/ADS、`.git` 内部文件、`.env*`/`*.key`/`*secret*` 与根目录治理文件（`AGENTS.md`/`ACTIVE_SESSIONS.md`/`CLAUDE.md`）；内置无 `ripgrep` (`rg`) 自动降级纯 Python 搜索、魔数校验的本地图片读取（`/v1/files/read_image`）、安全工作区移动/删除（`/v1/files/move`、`/v1/files/delete`）；默认放行 10 个结构化白名单工具（支持安全 `git -C`/`--no-pager`、`rg`、`pytest`、`python_check`、`npm_test`、`bun_test`、`go_test`、`cargo_check`、`session_sync`、`wt`），并支持可选开启的 Power Mode（`TASK_GATEWAY_ALLOW_SHELL=1`，**默认关闭**）；内置跨行状态密钥脱敏、流式 1 MiB 请求体上限、同步/异步双并发信号量及 SQLite WAL `/jobs` 队列。
+- **`gateway/mcp_server.py`**：零额外依赖内置 **MCP Streamable HTTP（`/mcp`）** 与 **OAuth 2.1（PKCE S256 + RFC 7591 动态注册 + RFC 9728/8414 自动发现）**。默认暴露 **14 个工作区原生 MCP 工具**（`workspace_spec`、`files_list`、`files_search`、`files_read`、返回原生多模态图片块的 **`files_read_image`**、`files_patch`、`files_write`、**`files_move`**、**`files_delete`**、`exec_tool`、`job_submit`、`job_status`、`job_list`、`job_cancel`）；仅当显式开启 `TASK_GATEWAY_ALLOW_SHELL=1` 时额外解锁第 15 个 **`shell_exec`** 工具与 `job_submit(tool="shell")`；采用无状态容错会话（重启后不报 `session not found` 断线）与 SQLite 持久化哈希 Token（轮换 `TASK_GATEWAY_TOKEN` 时所有已签发 OAuth Token 立即自动失效）。
 - **`gateway/task_gateway_ctl.py`**：跨平台守护进程。内置启动崩溃日志留痕（`logs/task_gateway_stderr.log`，`status` 异常时自动回显）、回环健康检查直连绕过系统代理（`ProxyHandler({})`）；Windows 侧采用 `CREATE_SUSPENDED` + Win32 Job Object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）+ 命名互斥锁，Linux/macOS 侧采用 `fcntl` 锁与 `SIGTERM`/`SIGINT` 进程组干净回收。
 - **`gateway/session_sync.py` 与 `gateway/wt.py`**：基于 SQLite WAL 的跨端会话唯一真相源，自动原子渲染只读 `ACTIVE_SESSIONS.md`；配合防冲突 Git Worktree（`wt/<task>`：多仓工作区置于 `<repo>-worktrees/<task>`，单仓根工作区自动置于 `.worktrees/<task>` 并写入 `info/exclude`）。
 - **`native/rg_shim.c`**：原生 Windows Unicode C 编写的 `rg.exe` 防护层（O(1) 内存首尾滚动缓冲 + 文件 ID 防自递归），解决上游 `ripgrep --json` 忽略 `--max-columns` 导致 Python `asyncio.StreamReader.readline()` 报 64 KiB 管道崩溃的问题，完整兼容 `match`/`context`/`bytes` JSON 记录。
@@ -89,12 +89,13 @@ python verify.py --public-url https://YOUR-PUBLIC-URL
   1. 在云端或 IDE 客户端的「自定义 MCP」设置里填入：`https://YOUR-PUBLIC-URL/mcp`（支持 Gemini 网页端、Claude 网页端、Cursor、Claude Code、Antigravity、VS Code）。
   2. **OAuth 2.1 客户端（Gemini / Claude 网页端）**：弹出本地授权页时，粘贴 `~/.local-agent-gateway/gateway.env` 里的 `TASK_GATEWAY_TOKEN` 点一次 **Approve Access** 即可完成授权。
   3. **静态 Bearer 客户端（Cursor / Claude Code / Antigravity）**：直接配置请求头 `Authorization: Bearer <TASK_GATEWAY_TOKEN>`。
-  4. 连接成功后，对话里会直接出现 11 个原生工作区工具（`files_list`、`files_search`、`files_read`、`files_patch`、`files_write`、`exec_tool`、`job_submit`、`job_status`、`job_list`、`job_cancel`、`workspace_spec`）。
+  4. 连接成功后，对话里会直接出现 **14 个原生工作区工具**（`files_list`、`files_search`、`files_read`、`files_read_image`、`files_patch`、`files_write`、`files_move`、`files_delete`、`exec_tool`、`job_submit`、`job_status`、`job_list`、`job_cancel`、`workspace_spec`），支持多模态识图（Gemini 网页端可直接查看工作区内的 UI 截图与渲染图）。
+  5. *（可选 Power Mode，仅建议个人私有机开启）*：任意 Shell 执行**默认关闭**（`TASK_GATEWAY_ALLOW_SHELL=0`）。如果你需要在本机工作区内获得完整终端自由度（例如 `pip`/`npm install`、`ffmpeg`、Docker、自定义构建脚本），只需在 `~/.local-agent-gateway/gateway.env` 追加一行 `TASK_GATEWAY_ALLOW_SHELL=1` 并重启网关，即可额外解锁同步 `shell_exec`（`<=30s`）与异步 `job_submit(tool="shell")`（`<=600s`），同时继续保留工作区 `cwd` 沙箱、子进程环境变量净化（零网关 Token 暴露）、进程树超时强杀与输出密钥脱敏。
 - **方式二：Gemini Task / 定时任务（HTTP REST Skill）**
   1. 打开 Gemini `/customize/skills`，用生成的 `~/.local-agent-gateway/generated/local-architect-skill.md` 新建纯英文名称 Skill **`local-architect`**。
   2. 从 `~/.local-agent-gateway/gateway.env` 复制 `TASK_GATEWAY_TOKEN`（或用 `python init.py --workspace ... --copy-token`），首次在云端会话中发送一次（切勿写进 Skill 正文），随后即可直接调用 `GET /health` 与 `POST /jobs`。
 
-*（作用范围说明：本网关只操作你选定的 `--workspace` 目录内的代码文件与 10 个白名单开发工具，不含任何桌面 GUI、截屏或键鼠控制能力。）*
+*（作用范围说明：默认模式下本网关只操作你选定的 `--workspace` 目录内的代码文件/图片与 10 个白名单开发工具，无任意 Shell 且不含任何桌面 GUI、截屏或键鼠控制能力。）*
 
 ---
 

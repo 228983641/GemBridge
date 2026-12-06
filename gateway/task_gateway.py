@@ -19,6 +19,7 @@ Security & UX guarantees:
 from __future__ import annotations
 
 import asyncio
+import base64
 import collections
 import fnmatch
 import hmac
@@ -30,6 +31,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shutil
 import signal
 import sqlite3
 import subprocess
@@ -84,9 +86,11 @@ def _get_bool_setting(key: str, default: bool = False) -> bool:
 MAX_REQUEST_BODY_BYTES = 1024 * 1024  # 1 MiB streaming cap
 MAX_READ_LINES = 400
 MAX_READ_FILE_BYTES = 10 * 1024 * 1024  # 10 MiB pre-check cap
+MAX_IMAGE_READ_BYTES = 4 * 1024 * 1024  # 4 MiB image vision cap
 MAX_FILE_WRITE_BYTES = _get_int_setting("TASK_GATEWAY_MAX_WRITE_BYTES", 512 * 1024, 1024, 2 * 1024 * 1024)
 MAX_FILE_PATCH_BYTES = 2 * 1024 * 1024  # 2 MiB surgical patch cap
 MAX_SESSION_FILE_BYTES = 32 * 1024  # 32 KiB cap for session_sync --file
+MAX_SHELL_COMMAND_CHARS = 8192
 MAX_OUTPUT_CHARS = 32000
 MAX_SYNC_TIMEOUT = 30
 MAX_JOB_TIMEOUT = 600
@@ -98,6 +102,7 @@ JOB_MAX_FINISHED_ROWS = 500
 
 TRUSTED_PROXY_HOPS = _get_int_setting("TASK_GATEWAY_TRUSTED_PROXY_HOPS", 1, 0, 10)
 PROTECT_SUBDIR_GOVERNANCE = _get_bool_setting("TASK_GATEWAY_PROTECT_SUBDIR_GOVERNANCE", False)
+ALLOW_SHELL = _get_bool_setting("TASK_GATEWAY_ALLOW_SHELL", False)
 SEARCH_ENGINE_PREF = cfg.get_setting("TASK_GATEWAY_SEARCH_ENGINE", "auto", home=HOME_DIR).strip().lower()
 if SEARCH_ENGINE_PREF not in ("auto", "rg", "python"):
     SEARCH_ENGINE_PREF = "auto"
@@ -1761,18 +1766,40 @@ def _build_wt_argv(args: list[str], cwd_resolved: Path, py_exe: str) -> list[str
     return [py_exe, str(SCRIPT_DIR / "wt.py"), *args]
 
 
+def _build_shell_argv(command: str) -> list[str]:
+    if not isinstance(command, str) or not command.strip():
+        raise ValueError("command must be a non-empty string")
+    if "\x00" in command or len(command) > MAX_SHELL_COMMAND_CHARS:
+        raise ValueError(f"invalid shell command (max {MAX_SHELL_COMMAND_CHARS} chars, no NUL bytes)")
+    if os.name == "nt":
+        ps_bin = _find_safe_exec(("powershell.exe", "pwsh.exe"), "powershell")
+        utf8_prefix = "$OutputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n"
+        return [ps_bin, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", utf8_prefix + command]
+    sh_bin = _find_safe_exec(("bash", "sh"), "shell")
+    return [sh_bin, "-c", command]
+
+
 def _build_allowlisted_argv(tool: str, args: list[str], cwd_resolved: Path) -> tuple[list[str], Path]:
     if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
         raise ValueError("args must be a list of strings")
     if len(args) > 40:
         raise ValueError("too many arguments (max 40)")
-    max_arg_len = 8192 if tool == "session_sync" else 1000
+    max_arg_len = MAX_SHELL_COMMAND_CHARS if tool in ("session_sync", "shell") else 1000
     for a in args:
         if "\x00" in a or len(a) > max_arg_len:
             raise ValueError(f"invalid argument content or length (max {max_arg_len} chars for {tool})")
 
     py_exe = sys.executable
 
+    if tool == "shell":
+        if not ALLOW_SHELL:
+            raise GatewayPermissionError(
+                "Shell execution is disabled (TASK_GATEWAY_ALLOW_SHELL=0)",
+                hint="Arbitrary shell execution is OFF by default. Set TASK_GATEWAY_ALLOW_SHELL=1 in gateway.env and restart the gateway ONLY on a trusted personal machine.",
+            )
+        if len(args) != 1 or not args[0].strip():
+            raise ValueError("tool='shell' requires args=['<command>'] (a single non-empty command string)")
+        return _build_shell_argv(args[0]), cwd_resolved
     if tool == "git":
         return _build_git_argv(args, cwd_resolved)
     if tool == "rg":
@@ -1792,8 +1819,11 @@ def _build_allowlisted_argv(tool: str, args: list[str], cwd_resolved: Path) -> t
     if tool == "wt":
         return _build_wt_argv(args, cwd_resolved, py_exe), cwd_resolved
 
+    allowed_list = "git, rg, pytest, python_check, npm_test, bun_test, go_test, cargo_check, session_sync, wt"
+    if ALLOW_SHELL:
+        allowed_list += ", shell"
     raise GatewayPermissionError(
-        f"Unsupported tool '{tool}'. Allowed: git, rg, pytest, python_check, npm_test, bun_test, go_test, cargo_check, session_sync, wt",
+        f"Unsupported tool '{tool}'. Allowed: {allowed_list}",
         hint="Check GET /v1/spec for the list of allowlisted tools and parameters.",
     )
 
@@ -2250,38 +2280,50 @@ async def handle_spec(request: Request) -> JSONResponse:
         assert err is not None
         return err
     active_search_engine = "python" if (SEARCH_ENGINE_PREF == "python" or not _find_rg_exec()) else "rg"
+    endpoints: dict[str, str] = {
+        "GET /health": "Minimal liveness check (unauthenticated when Authorization header is omitted; audited & throttled when present)",
+        "GET /v1/spec": "Authenticated API specification & limits",
+        "GET /v1/files/list": "Query params: path (default '.'), depth (1..4)",
+        "POST /v1/files/search": "JSON: {pattern, path='.', glob='', max_results=50} (uses rg when installed; built-in Python fallback otherwise)",
+        "POST /v1/files/read": "JSON: {path, start_line=1, end_line=200} -> returns has_more & next_start_line",
+        "POST /v1/files/read_image": "JSON: {path} -> read PNG/JPEG/WebP/GIF inside workspace (<=4 MiB, magic-byte verified)",
+        "POST /v1/files/patch": "JSON: {path, edits:[{target, replacement, replace_all=false}]} (up to 2 MiB file)",
+        "POST /v1/files/write": "JSON: {path, content, overwrite=false} (up to 512 KiB default)",
+        "POST /v1/files/move": "JSON: {src, dst, overwrite=false} -> rename/move inside workspace",
+        "POST /v1/files/delete": "JSON: {path, allow_empty_dir=false} -> delete regular file or empty dir inside workspace",
+        "POST /v1/exec": "Sync allowlisted tool (<=30s): {tool, args:[], cwd='.', timeout_sec=20}",
+        "POST /jobs": "Async allowlisted job (<=600s): {tool, args:[], cwd='.', timeout_sec=300}",
+        "GET /jobs": "List recent jobs (?limit=20)",
+        "GET /jobs/{job_id}": "Poll async job status & redacted output (fields nested under 'job')",
+        "POST /jobs/{job_id}/cancel": "Terminate running async job",
+    }
+    allowed_tools = [
+        "git", "rg", "pytest", "python_check", "npm_test", "bun_test",
+        "go_test", "cargo_check", "session_sync", "wt",
+    ]
+    mcp_tool_names = [t["name"] for t in mcp_server.MCP_TOOL_DEFINITIONS]
+    if ALLOW_SHELL:
+        endpoints["POST /v1/shell"] = "Opt-in sync workspace-jailed shell command (<=30s): {command, cwd='.', timeout_sec=20}"
+        allowed_tools.append("shell")
+        mcp_tool_names.append(mcp_server.MCP_SHELL_TOOL_DEFINITION["name"])
     return JSONResponse(
         {
             "ok": True,
             "workspace_root": str(WORKSPACE_ROOT),
             "search_engine": active_search_engine,
+            "allow_shell": ALLOW_SHELL,
             "mcp_endpoint": "/mcp",
             "oauth_metadata": "/.well-known/oauth-protected-resource",
-            "mcp_tools": [t["name"] for t in mcp_server.MCP_TOOL_DEFINITIONS],
-            "endpoints": {
-                "GET /health": "Minimal liveness check (unauthenticated when Authorization header is omitted; audited & throttled when present)",
-                "GET /v1/spec": "Authenticated API specification & limits",
-                "GET /v1/files/list": "Query params: path (default '.'), depth (1..4)",
-                "POST /v1/files/search": "JSON: {pattern, path='.', glob='', max_results=50} (uses rg when installed; built-in Python fallback otherwise)",
-                "POST /v1/files/read": "JSON: {path, start_line=1, end_line=200} -> returns has_more & next_start_line",
-                "POST /v1/files/patch": "JSON: {path, edits:[{target, replacement, replace_all=false}]} (up to 2 MiB file)",
-                "POST /v1/files/write": "JSON: {path, content, overwrite=false} (up to 512 KiB default)",
-                "POST /v1/exec": "Sync allowlisted tool (<=30s): {tool, args:[], cwd='.', timeout_sec=20}",
-                "POST /jobs": "Async allowlisted job (<=600s): {tool, args:[], cwd='.', timeout_sec=300}",
-                "GET /jobs": "List recent jobs (?limit=20)",
-                "GET /jobs/{job_id}": "Poll async job status & redacted output (fields nested under 'job')",
-                "POST /jobs/{job_id}/cancel": "Terminate running async job",
-            },
-            "allowed_tools": [
-                "git", "rg", "pytest", "python_check", "npm_test", "bun_test",
-                "go_test", "cargo_check", "session_sync", "wt",
-            ],
+            "mcp_tools": mcp_tool_names,
+            "endpoints": endpoints,
+            "allowed_tools": allowed_tools,
             "git_allowed_subcommands": sorted(GIT_ALLOWED_SUBCOMMANDS),
             "npm_bun_allowed_scripts": sorted(NPM_BUN_ALLOWED_SCRIPTS),
             "limits": {
                 "max_request_body_bytes": MAX_REQUEST_BODY_BYTES,
                 "max_read_lines": MAX_READ_LINES,
                 "max_read_file_bytes": MAX_READ_FILE_BYTES,
+                "max_image_read_bytes": MAX_IMAGE_READ_BYTES,
                 "max_file_write_bytes": MAX_FILE_WRITE_BYTES,
                 "max_file_patch_bytes": MAX_FILE_PATCH_BYTES,
                 "max_output_chars": MAX_OUTPUT_CHARS,
@@ -2577,6 +2619,248 @@ async def handle_files_write(request: Request) -> JSONResponse:
         return _error_json(400, str(e))
 
 
+def _detect_image_mime(path: Path, raw: bytes) -> str | None:
+    ext = path.suffix.lower()
+    if ext == ".png" and raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if ext in (".jpg", ".jpeg") and raw.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if ext == ".gif" and raw.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if ext == ".webp" and len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def _read_bounded_image(path: Path) -> bytes:
+    with open(path, "rb") as fh:
+        raw = fh.read(MAX_IMAGE_READ_BYTES + 1)
+    if len(raw) > MAX_IMAGE_READ_BYTES:
+        raise BodyTooLargeError(f"Image exceeds {MAX_IMAGE_READ_BYTES // (1024 * 1024)} MiB read limit")
+    return raw
+
+
+async def handle_files_read_image(request: Request) -> JSONResponse:
+    ok, err = _check_auth(request)
+    if not ok:
+        assert err is not None
+        return err
+    ip = _client_ip(request)
+    try:
+        body = await _read_json_body(request)
+        resolved, rel = resolve_workspace_path(str(body.get("path", "")), must_exist=True, reject_links=True)
+        if _is_link_or_junction(resolved) or not resolved.is_file():
+            return _error_json(400, "Target path is not a regular file")
+        st_size = resolved.stat().st_size
+        if st_size <= 0:
+            return _error_json(400, "Image file is empty")
+        if st_size > MAX_IMAGE_READ_BYTES:
+            return _error_json(
+                413,
+                f"Image exceeds {MAX_IMAGE_READ_BYTES // (1024 * 1024)} MiB limit ({st_size} bytes)",
+                hint="Resize or compress the image under 4 MiB before reading via files_read_image.",
+            )
+        raw = await asyncio.to_thread(_read_bounded_image, resolved)
+        mime = _detect_image_mime(resolved, raw)
+        if not mime:
+            return _error_json(
+                400,
+                "Unsupported or invalid image file (expected PNG, JPEG, WebP, or GIF matching file signature)",
+                hint="Use files_read for text/SVG files, or pass a valid .png/.jpg/.jpeg/.webp/.gif image.",
+            )
+        b64 = base64.b64encode(raw).decode("ascii")
+        audit_event(ip, "POST", "/v1/files/read_image", 200, {"path": rel, "mime_type": mime, "bytes": len(raw)})
+        return JSONResponse(
+            {
+                "ok": True,
+                "path": rel,
+                "mime_type": mime,
+                "bytes": len(raw),
+                "data_base64": b64,
+            }
+        )
+    except BodyTooLargeError as e:
+        return _error_json(413, str(e), hint=f"Keep image files under {MAX_IMAGE_READ_BYTES // (1024 * 1024)} MiB.")
+    except PermissionError as e:
+        audit_event(ip, "POST", "/v1/files/read_image", 403, {"error": str(e)})
+        return _error_json(403, str(e), hint=getattr(e, "hint", "Target a non-sensitive image inside WORKSPACE_ROOT."))
+    except FileNotFoundError as e:
+        return _error_json(404, str(e))
+    except Exception as e:
+        return _error_json(400, str(e))
+
+
+async def handle_files_move(request: Request) -> JSONResponse:
+    ok, err = _check_auth(request)
+    if not ok:
+        assert err is not None
+        return err
+    ip = _client_ip(request)
+    try:
+        body = await _read_json_body(request)
+        src_raw = str(body.get("src", "")).strip()
+        dst_raw = str(body.get("dst", "")).strip()
+        if not src_raw or not dst_raw:
+            return _error_json(400, "Both 'src' and 'dst' paths are required")
+        overwrite = bool(body.get("overwrite", False))
+        src_res, src_rel = resolve_workspace_path(src_raw, for_write=True, must_exist=True, reject_links=True)
+        dst_res, dst_rel = resolve_workspace_path(dst_raw, for_write=True, must_exist=False, reject_links=True)
+        if _is_link_or_junction(src_res):
+            return _error_json(403, "Refusing to move symlink or junction")
+        if src_rel == dst_rel:
+            return JSONResponse({"ok": True, "src": src_rel, "dst": dst_rel, "note": "source and destination are identical"})
+        if src_res.is_dir():
+            try:
+                dst_res.relative_to(src_res)
+                return _error_json(400, "Cannot move a directory inside itself")
+            except ValueError:
+                pass
+        if dst_res.exists():
+            if dst_res.is_dir():
+                return _error_json(409, "Cannot overwrite an existing directory")
+            if src_res.is_dir():
+                return _error_json(409, "Cannot overwrite an existing file with a directory")
+            if not overwrite:
+                return _error_json(409, "Destination already exists (pass overwrite:true)")
+
+        def _do_move() -> None:
+            dst_res.parent.mkdir(parents=True, exist_ok=True)
+            if src_res.is_file() and dst_res.exists() and overwrite:
+                os.replace(src_res, dst_res)
+            else:
+                shutil.move(str(src_res), str(dst_res))
+
+        await asyncio.to_thread(_do_move)
+        audit_event(ip, "POST", "/v1/files/move", 200, {"src": src_rel, "dst": dst_rel, "overwrite": overwrite})
+        return JSONResponse({"ok": True, "src": src_rel, "dst": dst_rel})
+    except BodyTooLargeError as e:
+        return _error_json(413, str(e), hint="Keep request JSON body under 1 MiB.")
+    except PermissionError as e:
+        audit_event(ip, "POST", "/v1/files/move", 403, {"error": str(e)})
+        return _error_json(403, str(e), hint=getattr(e, "hint", "Both src and dst must be writable paths inside WORKSPACE_ROOT."))
+    except FileNotFoundError as e:
+        return _error_json(404, str(e))
+    except Exception as e:
+        return _error_json(400, str(e))
+
+
+async def handle_files_delete(request: Request) -> JSONResponse:
+    ok, err = _check_auth(request)
+    if not ok:
+        assert err is not None
+        return err
+    ip = _client_ip(request)
+    try:
+        body = await _read_json_body(request)
+        raw_path = str(body.get("path", "")).strip()
+        if not raw_path:
+            return _error_json(400, "'path' is required")
+        allow_empty_dir = bool(body.get("allow_empty_dir", False))
+        resolved, rel = resolve_workspace_path(raw_path, for_write=True, must_exist=True, reject_links=True)
+        if _is_link_or_junction(resolved):
+            return _error_json(403, "Refusing to delete symlink or junction")
+        if resolved.is_dir():
+            if not allow_empty_dir:
+                return _error_json(
+                    400,
+                    "Path is a directory; pass allow_empty_dir:true to remove an empty directory",
+                    hint="Recursive directory deletion is disabled for safety. Delete files explicitly or enable allow_empty_dir for empty directories.",
+                )
+            has_children = await asyncio.to_thread(lambda: any(resolved.iterdir()))
+            if has_children:
+                return _error_json(
+                    400,
+                    "Directory is not empty; recursive delete is disabled",
+                    hint="Remove files inside the directory first before deleting the empty directory.",
+                )
+            await asyncio.to_thread(resolved.rmdir)
+            audit_event(ip, "POST", "/v1/files/delete", 200, {"path": rel, "deleted_type": "dir"})
+            return JSONResponse({"ok": True, "path": rel, "deleted_type": "dir"})
+        if not resolved.is_file():
+            return _error_json(400, "Target path is not a regular file")
+        await asyncio.to_thread(resolved.unlink)
+        audit_event(ip, "POST", "/v1/files/delete", 200, {"path": rel, "deleted_type": "file"})
+        return JSONResponse({"ok": True, "path": rel, "deleted_type": "file"})
+    except BodyTooLargeError as e:
+        return _error_json(413, str(e), hint="Keep request JSON body under 1 MiB.")
+    except PermissionError as e:
+        audit_event(ip, "POST", "/v1/files/delete", 403, {"error": str(e)})
+        return _error_json(403, str(e), hint=getattr(e, "hint", "Check target path is deletable inside WORKSPACE_ROOT."))
+    except FileNotFoundError as e:
+        return _error_json(404, str(e))
+    except Exception as e:
+        return _error_json(400, str(e))
+
+
+async def handle_shell(request: Request) -> JSONResponse:
+    ok, err = _check_auth(request)
+    if not ok:
+        assert err is not None
+        return err
+    ip = _client_ip(request)
+    if not ALLOW_SHELL:
+        audit_event(ip, "POST", "/v1/shell", 403, {"reason": "shell_disabled"})
+        return _error_json(
+            403,
+            "Shell execution is disabled (TASK_GATEWAY_ALLOW_SHELL=0)",
+            hint="Arbitrary shell execution is OFF by default. Set TASK_GATEWAY_ALLOW_SHELL=1 in gateway.env and restart the gateway ONLY on a trusted personal machine.",
+        )
+    try:
+        body = await _read_json_body(request)
+        command = body.get("command")
+        if not isinstance(command, str) or not command.strip():
+            return _error_json(400, "'command' must be a non-empty string")
+        timeout_sec = max(1, min(MAX_SYNC_TIMEOUT, int(body.get("timeout_sec", 20))))
+        cwd_resolved, rel_cwd = resolve_workspace_path(str(body.get("cwd", ".")), must_exist=True, reject_links=True)
+        if not cwd_resolved.is_dir():
+            return _error_json(400, "cwd is not a directory")
+        argv = _build_shell_argv(command)
+
+        t0 = time.monotonic()
+        async with _get_sync_semaphore():
+            rc, out_b, err_b = await asyncio.to_thread(
+                _run_sync_proc,
+                argv,
+                cwd_resolved,
+                _safe_subprocess_env(for_internal_tool=False),
+                timeout_sec,
+            )
+        elapsed = round(time.monotonic() - t0, 2)
+        out_s, tr1 = _truncate(redact(_decode_bytes(out_b)))
+        err_s, tr2 = _truncate(redact(_decode_bytes(err_b)))
+        audit_event(
+            ip,
+            "POST",
+            "/v1/shell",
+            200,
+            {"cwd": rel_cwd, "cmd": _sanitize_args_for_audit([command]), "rc": rc, "elapsed_s": elapsed},
+        )
+        return JSONResponse(
+            {
+                "ok": rc == 0,
+                "cwd": rel_cwd,
+                "exit_code": rc,
+                "elapsed_sec": elapsed,
+                "truncated": bool(tr1 or tr2),
+                "stdout": out_s,
+                "stderr": err_s,
+            }
+        )
+    except BodyTooLargeError as e:
+        return _error_json(413, str(e), hint="Keep request JSON body under 1 MiB.")
+    except subprocess.TimeoutExpired:
+        return _error_json(
+            504,
+            "Sync shell command timed out; use POST /jobs with tool='shell' for long tasks",
+            hint="Submit long-running shell commands (<=600s) to POST /jobs with tool='shell' and args=['<command>'].",
+        )
+    except PermissionError as e:
+        audit_event(ip, "POST", "/v1/shell", 403, {"error": str(e)})
+        return _error_json(403, str(e), hint=getattr(e, "hint", "Check cwd stays inside WORKSPACE_ROOT."))
+    except Exception as e:
+        return _error_json(400, str(e))
+
+
 async def handle_exec(request: Request) -> JSONResponse:
     ok, err = _check_auth(request)
     if not ok:
@@ -2764,8 +3048,12 @@ routes = [
     Route("/v1/files/list", handle_files_list, methods=["GET"]),
     Route("/v1/files/search", handle_files_search, methods=["POST"]),
     Route("/v1/files/read", handle_files_read, methods=["POST"]),
+    Route("/v1/files/read_image", handle_files_read_image, methods=["POST"]),
     Route("/v1/files/patch", handle_files_patch, methods=["POST"]),
     Route("/v1/files/write", handle_files_write, methods=["POST"]),
+    Route("/v1/files/move", handle_files_move, methods=["POST"]),
+    Route("/v1/files/delete", handle_files_delete, methods=["POST"]),
+    Route("/v1/shell", handle_shell, methods=["POST"]),
     Route("/v1/exec", handle_exec, methods=["POST"]),
     Route("/jobs", handle_jobs_create, methods=["POST"]),
     Route("/jobs", handle_jobs_list, methods=["GET"]),
@@ -2787,13 +3075,18 @@ routes.extend(
         client_ip=_client_ip,
         audit_event=audit_event,
         max_body_bytes=MAX_REQUEST_BODY_BYTES,
+        allow_shell=ALLOW_SHELL,
         handlers={
             "spec": handle_spec,
             "files_list": handle_files_list,
             "files_search": handle_files_search,
             "files_read": handle_files_read,
+            "files_read_image": handle_files_read_image,
             "files_patch": handle_files_patch,
             "files_write": handle_files_write,
+            "files_move": handle_files_move,
+            "files_delete": handle_files_delete,
+            "shell": handle_shell,
             "exec": handle_exec,
             "jobs_create": handle_jobs_create,
             "jobs_list": handle_jobs_list,
