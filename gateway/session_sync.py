@@ -5,14 +5,11 @@ Cross-Agent Atomic Session State Store & Handoff Board CLI (session_sync.py)
 Single source of truth: SQLite WAL at `<LAGK_HOME>/state/sessions.db`
 Read-only rendered view: `<WORKSPACE_ROOT>/ACTIVE_SESSIONS.md` (atomic os.replace)
 
-Works completely standalone (SQLite-only) out of the box, and optionally mirrors
-sessions to `local-shell-mcp` when `LSM_EXE_PATH` and `.env` are configured.
-
 Usage:
   python gateway/session_sync.py start "<objective>" [--project DIR] [--branch BR] [--worktree WT] [--actor NAME]
-  python gateway/session_sync.py resume [<session_id> | --latest] [--brief] [--json] [--local-only] [--actor NAME]
+  python gateway/session_sync.py resume [<session_id> | --latest] [--brief] [--json] [--actor NAME]
   python gateway/session_sync.py report <session_id> [summary] [--stdin] [--file PATH] [--next ...] [--blockers ...] [--findings ...]
-  python gateway/session_sync.py finish <session_id> [summary] [--stdin] [--file PATH] [--actor ...] [--no-retro]
+  python gateway/session_sync.py finish <session_id> [summary] [--stdin] [--file PATH] [--actor ...]
   python gateway/session_sync.py list [--status active|completed|all] [--json]
   python gateway/session_sync.py bind-worktree <session_id> --project DIR --branch BR --worktree WT [--actor NAME]
   python gateway/session_sync.py render
@@ -49,9 +46,6 @@ DB_PATH = STATE_DIR / "sessions.db"
 
 WORKSPACE_ROOT = cfg.get_workspace_root(HOME_DIR)
 BOARD_PATH = Path(cfg.get_setting("LSM_BOARD_PATH", str(WORKSPACE_ROOT / "ACTIVE_SESSIONS.md"), home=HOME_DIR)).resolve()
-LSM_URL = cfg.get_setting("LSM_MCP_URL", "http://127.0.0.1:8765/mcp", home=HOME_DIR)
-LSM_ENV_PATH = HOME_DIR / ".env"
-LSM_EXE_PATH = cfg.get_setting("LSM_EXE_PATH", "", home=HOME_DIR)
 
 SESSION_ID_RE = re.compile(r"^s_[a-zA-Z0-9_-]+$")
 AUTO_GENERATED_HEADER = (
@@ -74,82 +68,11 @@ def _new_local_session_id() -> str:
     return f"s_{secrets.token_hex(12)}"
 
 
-def _lsm_available() -> Path | None:
-    candidates: list[Path] = []
-    if LSM_EXE_PATH:
-        candidates.append(Path(LSM_EXE_PATH).expanduser())
-    exe_name = "local-shell-mcp.exe" if os.name == "nt" else "local-shell-mcp"
-    candidates.append(HOME_DIR / exe_name)
-    for c in candidates:
-        if c.is_file() and LSM_ENV_PATH.is_file():
-            return c
-    return None
-
-
-def _load_lsm_cli_env() -> dict[str, str]:
-    env_map = cfg.parse_env_file(LSM_ENV_PATH)
-    cli_token = env_map.get("LOCAL_SHELL_MCP_CLI_LOCAL_TOKEN", "").strip()
-    if not cli_token:
-        raise RuntimeError("LOCAL_SHELL_MCP_CLI_LOCAL_TOKEN missing in isolated .env")
-    blocked = ("LOCAL_SHELL_MCP_OAUTH_", "LOCAL_SHELL_MCP_ADMIN_", "CLOUDFLARE_", "CF_API_", "TASK_GATEWAY_")
-    env = {k: v for k, v in os.environ.items() if not any(k.upper().startswith(p) for p in blocked)}
-    env["PYTHONUTF8"] = "1"
-    env["PYTHONIOENCODING"] = "utf-8"
-    env["LOCAL_SHELL_MCP_CLI_LOCAL_TOKEN"] = cli_token
-    return env
-
-
 def _decode_bytes(b: bytes) -> str:
     try:
         return b.decode("utf-8")
     except UnicodeDecodeError:
         return b.decode("gb18030", errors="replace")
-
-
-def _parse_json_tolerant(text: str) -> Any:
-    s = (text or "").strip()
-    if not s:
-        return {}
-    try:
-        return json.loads(s)
-    except json.JSONDecodeError:
-        pass
-    decoder = json.JSONDecoder()
-    for idx, ch in enumerate(s):
-        if ch in "{[":
-            try:
-                obj, _ = decoder.raw_decode(s[idx:])
-                return obj
-            except json.JSONDecodeError:
-                continue
-    return None
-
-
-def lsm_call(tool: str, payload: dict[str, Any]) -> dict[str, Any]:
-    exe = _lsm_available()
-    if exe is None:
-        raise FileNotFoundError("local-shell-mcp binary or .env not configured")
-    env = _load_lsm_cli_env()
-    tok = env["LOCAL_SHELL_MCP_CLI_LOCAL_TOKEN"]
-    cmd = [str(exe), "call", "--url", LSM_URL, "--read-timeout", "25", tool]
-    proc = subprocess.run(
-        cmd,
-        input=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-        capture_output=True,
-        cwd=str(HOME_DIR),
-        env=env,
-        timeout=30,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-    )
-    out_text = cfg.redact_secrets(_decode_bytes(proc.stdout), (tok,))
-    err_text = cfg.redact_secrets(_decode_bytes(proc.stderr), (tok,))
-    parsed = _parse_json_tolerant(out_text)
-    if proc.returncode != 0:
-        detail = str(parsed.get("message") or parsed.get("data") or parsed) if isinstance(parsed, dict) else (err_text or out_text).strip()
-        raise RuntimeError(f"lsm call {tool} failed ({proc.returncode}): {detail}")
-    if isinstance(parsed, dict):
-        return parsed
-    return {"ok": True, "data": parsed} if parsed is not None else {"ok": True, "raw": out_text.strip()}
 
 
 def get_conn() -> sqlite3.Connection:
@@ -394,19 +317,7 @@ def cmd_start(args: argparse.Namespace) -> None:
     if not objective:
         raise ValueError("Provide a non-empty objective for start")
 
-    lsm_res: dict[str, Any] | None = None
-    lsm_warning: str | None = None
-    sid = ""
-    if not args.local_only and _lsm_available():
-        try:
-            lsm_res = lsm_call("session_manage", {"action": "start", "objective": objective})
-            data = lsm_res.get("data") if isinstance(lsm_res.get("data"), dict) else lsm_res
-            sid = validate_session_id(str(data.get("session_id") or ""))
-        except Exception as exc:
-            lsm_warning = str(exc)
-    if not sid:
-        sid = _new_local_session_id()
-
+    sid = _new_local_session_id()
     ts = now_str()
     project_dir = (args.project or str(WORKSPACE_ROOT)).strip()
     branch = (args.branch or "").strip()
@@ -432,10 +343,7 @@ def cmd_start(args: argparse.Namespace) -> None:
     finally:
         conn.close()
 
-    out: dict[str, Any] = {"ok": True, "session_id": sid, "session": row, "board_path": str(board), "lsm": lsm_res}
-    if lsm_warning:
-        out["lsm_warning"] = lsm_warning
-    print(json.dumps(out, ensure_ascii=False, indent=2))
+    print(json.dumps({"ok": True, "session_id": sid, "session": row, "board_path": str(board)}, ensure_ascii=False, indent=2))
 
 
 def _format_brief(row: dict[str, Any], git_info: dict[str, str]) -> str:
@@ -590,14 +498,6 @@ def cmd_finish(args: argparse.Namespace) -> None:
         conn.close()
 
     out: dict[str, Any] = {"ok": True, "session_id": sid, "session": row, "board_path": str(board)}
-    if not getattr(args, "no_retro", False):
-        try:
-            import retro_export
-
-            retro_res = retro_export.export_session_retro(sid, overwrite=True)
-            out["retro_path"] = retro_res.get("retro_path")
-        except Exception as exc:
-            out["retro_warning"] = str(exc)
     print(json.dumps(out, ensure_ascii=False, indent=2))
 
 
@@ -667,7 +567,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_start.add_argument("--branch", default="")
     p_start.add_argument("--worktree", default="")
     p_start.add_argument("--actor", default="agent")
-    p_start.add_argument("--local-only", action="store_true")
     p_start.set_defaults(func=cmd_start)
 
     p_resume = sub.add_parser("resume", help="Resume a specific or latest active session")
@@ -675,7 +574,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_resume.add_argument("--latest", action="store_true")
     p_resume.add_argument("--brief", action="store_true")
     p_resume.add_argument("--json", action="store_true")
-    p_resume.add_argument("--local-only", action="store_true")
     p_resume.add_argument("--actor", default="")
     p_resume.set_defaults(func=cmd_resume)
 
@@ -691,17 +589,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_report.add_argument("--branch", default=None)
     p_report.add_argument("--worktree", default=None)
     p_report.add_argument("--actor", default="agent")
-    p_report.add_argument("--local-only", action="store_true")
     p_report.set_defaults(func=cmd_report)
 
-    p_finish = sub.add_parser("finish", help="Archive a session and export retrospective note")
+    p_finish = sub.add_parser("finish", help="Archive a session on the handoff board")
     p_finish.add_argument("session_id")
     p_finish.add_argument("summary", nargs="*")
     p_finish.add_argument("--stdin", action="store_true")
     p_finish.add_argument("--file", default=None)
     p_finish.add_argument("--actor", default="agent")
-    p_finish.add_argument("--local-only", action="store_true")
-    p_finish.add_argument("--no-retro", action="store_true")
     p_finish.set_defaults(func=cmd_finish)
 
     p_list = sub.add_parser("list", help="List sessions")

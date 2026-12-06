@@ -8,9 +8,7 @@ Security guarantees:
   (constant-time compare + per-IP brute-force rate limiter).
 - Workspace hard-jailed to TASK_GATEWAY_WORKSPACE_ROOT: blocks `..`, escaping symlinks,
   hardlinks (st_nlink > 1), write-protected governance files, and sensitive filenames/paths.
-- Dedicated Obsidian/Markdown retrospectives endpoints (/v1/retro/*) hard-jailed to
-  TASK_GATEWAY_RETRO_ROOT (.md files only, index write-protected, secret redaction on read & write).
-- Zero arbitrary shell execution: 11 allowlisted structured tools with dangerous-flag blocking
+- Zero arbitrary shell execution: 10 allowlisted structured tools with dangerous-flag blocking
   and stripped subprocess env.
 - SQLite WAL async job queue (<LAGK_HOME>/state/task_jobs.db) with process-tree termination.
 """
@@ -61,13 +59,9 @@ LOG_DIR.mkdir(parents=True, exist_ok=True)
 BIND_HOST = "127.0.0.1"
 BIND_PORT = cfg.get_bind_port(HOME_DIR)
 WORKSPACE_ROOT = cfg.get_workspace_root(HOME_DIR)
-RETRO_ROOT = cfg.get_retro_root(HOME_DIR)
-RETRO_ROOT.mkdir(parents=True, exist_ok=True)
-RETRO_INDEX_LOWER = "retrospectives index.md"
 
 MAX_READ_LINES = 400
 MAX_FILE_WRITE_BYTES = 512 * 1024
-RETRO_MAX_WRITE_BYTES = 256 * 1024
 MAX_OUTPUT_CHARS = 32000
 MAX_SYNC_TIMEOUT = 30
 MAX_JOB_TIMEOUT = 600
@@ -224,49 +218,6 @@ def resolve_workspace_path(raw_path: str, *, for_write: bool = False, must_exist
     return resolved, (rel_posix or ".")
 
 
-def resolve_retro_path(
-    raw_path: str,
-    *,
-    expect_file: bool = False,
-    for_write: bool = False,
-    must_exist: bool = False,
-) -> tuple[Path, str]:
-    if not isinstance(raw_path, str):
-        raise ValueError("path must be a string")
-    cleaned = raw_path.replace("\x00", "").strip()
-    if cleaned in ("", "."):
-        if expect_file:
-            raise ValueError("file path is required")
-        cand = RETRO_ROOT
-    else:
-        p = Path(cleaned)
-        cand = p if p.is_absolute() else (RETRO_ROOT / p)
-
-    resolved = cand.resolve(strict=False)
-    try:
-        rel = resolved.relative_to(RETRO_ROOT)
-    except ValueError as exc:
-        raise PermissionError(f"Path escapes Retrospectives root: {raw_path}") from exc
-
-    rel_posix = rel.as_posix() if str(rel) != "." else ""
-    if any(part.startswith(".") for part in rel.parts if part not in ("", ".")):
-        raise PermissionError(f"Hidden path denied in Retrospectives: {raw_path}")
-    if _is_sensitive_path(resolved, rel_posix):
-        raise PermissionError(f"Access denied for sensitive path: {raw_path}")
-    if expect_file and (not rel_posix or resolved.suffix.lower() != ".md"):
-        raise PermissionError(f"Only .md notes are allowed in Retrospectives: {raw_path}")
-    if for_write:
-        if not rel_posix or rel_posix.lower() == RETRO_INDEX_LOWER:
-            raise PermissionError(f"Write protected Retrospectives path: {raw_path}")
-        if resolved.exists() and resolved.is_symlink():
-            raise PermissionError(f"Refusing to write symlink: {raw_path}")
-    if resolved.exists() and resolved.is_file() and os.stat(resolved).st_nlink > 1:
-        raise PermissionError(f"Refusing hardlinked file: {raw_path}")
-    if must_exist and not resolved.exists():
-        raise FileNotFoundError(f"Retrospective path not found: {raw_path}")
-    return resolved, (rel_posix or ".")
-
-
 BLOCKED_ENV_PREFIXES = (
     "TASK_GATEWAY_TOKEN",
     "LOCAL_SHELL_MCP_",
@@ -288,7 +239,6 @@ def _safe_subprocess_env() -> dict[str, str]:
     env["LAGK_HOME"] = str(HOME_DIR)
     env["LAGK_ENV_FILE"] = str(ENV_FILE)
     env["TASK_GATEWAY_WORKSPACE_ROOT"] = str(WORKSPACE_ROOT)
-    env["TASK_GATEWAY_RETRO_ROOT"] = str(RETRO_ROOT)
 
     real_rg = cfg.find_real_rg(BIN_DIR)
     if real_rg:
@@ -395,16 +345,8 @@ def _build_allowlisted_argv(tool: str, args: list[str], cwd_resolved: Path) -> l
             raise PermissionError("wt subcommand not allowed")
         return [py_exe, str(SCRIPT_DIR / "wt.py"), *args]
 
-    if tool == "retro_export":
-        if not args or args[0] not in ("export-session", "collect", "index", "checked"):
-            raise PermissionError("retro_export subcommand not allowed")
-        for a in args[1:]:
-            if ".." in a.replace("\\", "/").split("/") or ":" in a or a.startswith("\\\\"):
-                raise PermissionError(f"retro_export arg not allowed: {a}")
-        return [py_exe, str(SCRIPT_DIR / "retro_export.py"), *args]
-
     raise PermissionError(
-        f"Unsupported tool '{tool}'. Allowed: git, rg, pytest, python_check, npm_test, bun_test, go_test, cargo_check, session_sync, wt, retro_export"
+        f"Unsupported tool '{tool}'. Allowed: git, rg, pytest, python_check, npm_test, bun_test, go_test, cargo_check, session_sync, wt"
     )
 
 
@@ -570,7 +512,6 @@ async def handle_spec(request: Request) -> JSONResponse:
         {
             "ok": True,
             "workspace_root": str(WORKSPACE_ROOT),
-            "retro_root": str(RETRO_ROOT),
             "endpoints": {
                 "GET /health": "Minimal liveness check",
                 "GET /v1/spec": "Authenticated API specification",
@@ -579,10 +520,6 @@ async def handle_spec(request: Request) -> JSONResponse:
                 "POST /v1/files/read": "JSON: {path, start_line=1, end_line=200}",
                 "POST /v1/files/patch": "JSON: {path, edits:[{target, replacement}]}",
                 "POST /v1/files/write": "JSON: {path, content, overwrite=false}",
-                "GET /v1/retro/list": "List retrospective .md notes (?path=.&depth=3)",
-                "POST /v1/retro/read": "Read a retrospective .md note: {path, start_line=1, end_line=400}",
-                "POST /v1/retro/write": "Write a retrospective .md note (auto-rebuilds index): {path, content, overwrite=true}",
-                "GET /v1/retro/collect": "Collect sanitized digest (sessions/jobs/audit/git/checked rules) (?days=7&limit=30)",
                 "POST /v1/exec": "Sync allowlisted tool (<=30s): {tool, args:[], cwd='.', timeout_sec=20}",
                 "POST /jobs": "Async allowlisted job (<=600s): {tool, args:[], cwd='.', timeout_sec=300}",
                 "GET /jobs": "List recent jobs (?limit=20)",
@@ -591,7 +528,7 @@ async def handle_spec(request: Request) -> JSONResponse:
             },
             "allowed_tools": [
                 "git", "rg", "pytest", "python_check", "npm_test", "bun_test",
-                "go_test", "cargo_check", "session_sync", "wt", "retro_export",
+                "go_test", "cargo_check", "session_sync", "wt",
             ],
         }
     )
@@ -782,121 +719,6 @@ async def handle_files_write(request: Request) -> JSONResponse:
         return JSONResponse({"ok": False, "error": str(e)}, status_code=400)
 
 
-async def handle_retro_list(request: Request) -> JSONResponse:
-    ok, err = _check_auth(request)
-    if not ok:
-        return err
-    ip = _client_ip(request)
-    try:
-        depth = max(1, min(4, int(request.query_params.get("depth", "3"))))
-        resolved, rel = resolve_retro_path(request.query_params.get("path", "."), expect_file=False, must_exist=True)
-        if not resolved.is_dir():
-            return JSONResponse({"ok": False, "error": "Target path is not a directory"}, status_code=400)
-        entries: list[dict[str, Any]] = []
-
-        def _walk(cur: Path, d: int) -> None:
-            if len(entries) >= 300:
-                return
-            for child in sorted(cur.iterdir(), key=lambda x: (not x.is_dir(), x.name.lower())):
-                if len(entries) >= 300 or child.name.startswith("."):
-                    continue
-                c_res = child.resolve(strict=False)
-                try:
-                    c_rel = c_res.relative_to(RETRO_ROOT).as_posix()
-                except ValueError:
-                    continue
-                if child.is_dir() and not child.is_symlink():
-                    entries.append({"path": c_rel, "type": "dir"})
-                    if d < depth:
-                        _walk(child, d + 1)
-                elif child.is_file() and child.suffix.lower() == ".md":
-                    entries.append({"path": c_rel, "type": "file", "size": child.stat().st_size})
-
-        _walk(resolved, 1)
-        audit_event(ip, "GET", "/v1/retro/list", 200, {"path": rel, "count": len(entries)})
-        return JSONResponse({"ok": True, "retro_root": str(RETRO_ROOT), "path": rel, "count": len(entries), "entries": entries})
-    except PermissionError as e:
-        audit_event(ip, "GET", "/v1/retro/list", 403, {"error": str(e)})
-        return JSONResponse({"ok": False, "error": str(e)}, status_code=403)
-    except Exception as e:
-        return JSONResponse({"ok": False, "error": str(e)}, status_code=400)
-
-
-async def handle_retro_read(request: Request) -> JSONResponse:
-    ok, err = _check_auth(request)
-    if not ok:
-        return err
-    ip = _client_ip(request)
-    try:
-        body = await request.json()
-        start_line = max(1, int(body.get("start_line", 1)))
-        end_line = max(start_line, min(start_line + MAX_READ_LINES - 1, int(body.get("end_line", start_line + 399))))
-        resolved, rel = resolve_retro_path(str(body.get("path", "")), expect_file=True, must_exist=True)
-        lines = _decode_bytes(resolved.read_bytes()).splitlines()
-        total = len(lines)
-        content = redact("\n".join(lines[start_line - 1 : end_line]))
-        audit_event(ip, "POST", "/v1/retro/read", 200, {"path": rel, "lines": f"{start_line}-{min(end_line, total)}"})
-        return JSONResponse({"ok": True, "path": rel, "total_lines": total, "start_line": start_line, "end_line": min(end_line, total), "content": content})
-    except PermissionError as e:
-        audit_event(ip, "POST", "/v1/retro/read", 403, {"error": str(e)})
-        return JSONResponse({"ok": False, "error": str(e)}, status_code=403)
-    except FileNotFoundError as e:
-        return JSONResponse({"ok": False, "error": str(e)}, status_code=404)
-    except Exception as e:
-        return JSONResponse({"ok": False, "error": str(e)}, status_code=400)
-
-
-async def handle_retro_write(request: Request) -> JSONResponse:
-    ok, err = _check_auth(request)
-    if not ok:
-        return err
-    ip = _client_ip(request)
-    try:
-        body = await request.json()
-        content = body.get("content")
-        if not isinstance(content, str):
-            return JSONResponse({"ok": False, "error": "content must be a string"}, status_code=400)
-        resolved, rel = resolve_retro_path(str(body.get("path", "")), expect_file=True, for_write=True)
-        if resolved.exists() and not bool(body.get("overwrite", True)):
-            return JSONResponse({"ok": False, "error": "Retrospective note already exists (pass overwrite:true)"}, status_code=409)
-        out_bytes = redact(content).encode("utf-8")
-        if len(out_bytes) > RETRO_MAX_WRITE_BYTES:
-            return JSONResponse({"ok": False, "error": "Retrospective note exceeds 256KB limit"}, status_code=413)
-        resolved.parent.mkdir(parents=True, exist_ok=True)
-        tmp = resolved.with_name(f".{resolved.name}.tmp.{os.getpid()}")
-        tmp.write_bytes(out_bytes)
-        os.replace(tmp, resolved)
-
-        import retro_export
-
-        idx_path = await asyncio.to_thread(retro_export.rebuild_index)
-        audit_event(ip, "POST", "/v1/retro/write", 200, {"path": rel, "bytes": len(out_bytes)})
-        return JSONResponse({"ok": True, "path": rel, "bytes": len(out_bytes), "index_updated": idx_path.name})
-    except PermissionError as e:
-        audit_event(ip, "POST", "/v1/retro/write", 403, {"error": str(e)})
-        return JSONResponse({"ok": False, "error": str(e)}, status_code=403)
-    except Exception as e:
-        return JSONResponse({"ok": False, "error": str(e)}, status_code=400)
-
-
-async def handle_retro_collect(request: Request) -> JSONResponse:
-    ok, err = _check_auth(request)
-    if not ok:
-        return err
-    ip = _client_ip(request)
-    try:
-        days = max(1, min(90, int(request.query_params.get("days", "7"))))
-        limit = max(1, min(100, int(request.query_params.get("limit", "30"))))
-        import retro_export
-
-        digest = await asyncio.to_thread(retro_export.collect_retro_data, days=days, limit=limit)
-        safe_digest = json.loads(redact(json.dumps(digest, ensure_ascii=False)))
-        audit_event(ip, "GET", "/v1/retro/collect", 200, {"days": days, "sessions": len(safe_digest.get("sessions", []))})
-        return JSONResponse(safe_digest)
-    except Exception as e:
-        return JSONResponse({"ok": False, "error": str(e)}, status_code=400)
-
-
 async def handle_exec(request: Request) -> JSONResponse:
     ok, err = _check_auth(request)
     if not ok:
@@ -1022,10 +844,6 @@ routes = [
     Route("/v1/files/read", handle_files_read, methods=["POST"]),
     Route("/v1/files/patch", handle_files_patch, methods=["POST"]),
     Route("/v1/files/write", handle_files_write, methods=["POST"]),
-    Route("/v1/retro/list", handle_retro_list, methods=["GET"]),
-    Route("/v1/retro/read", handle_retro_read, methods=["POST"]),
-    Route("/v1/retro/write", handle_retro_write, methods=["POST"]),
-    Route("/v1/retro/collect", handle_retro_collect, methods=["GET"]),
     Route("/v1/exec", handle_exec, methods=["POST"]),
     Route("/jobs", handle_jobs_create, methods=["POST"]),
     Route("/jobs", handle_jobs_list, methods=["GET"]),
@@ -1039,7 +857,7 @@ app = Starlette(debug=False, routes=routes)
 def main() -> None:
     import uvicorn
 
-    log.info("Starting Task Gateway on http://%s:%d (workspace=%s, retro=%s)", BIND_HOST, BIND_PORT, WORKSPACE_ROOT, RETRO_ROOT)
+    log.info("Starting Task Gateway on http://%s:%d (workspace=%s)", BIND_HOST, BIND_PORT, WORKSPACE_ROOT)
     uvicorn.run(app, host=BIND_HOST, port=BIND_PORT, log_level="warning", access_log=False)
 
 

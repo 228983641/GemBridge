@@ -2,12 +2,7 @@
 """
 Centralized configuration loader for local-agent-gateway-kit.
 
-Resolution order (highest precedence first):
-1. Process environment variables
-2. `LAGK_HOME/gateway.env` (or `LAGK_ENV_FILE`)
-3. `<repo_root>/gateway.env` (if present for local dev/testing)
-4. Safe generic defaults anchored under `~/.local-agent-gateway`
-
+Precedence: process env > <LAGK_HOME>/gateway.env > repo gateway.env > defaults.
 Never prints or logs secret values.
 """
 
@@ -33,8 +28,7 @@ def resolve_home() -> Path:
     raw = os.environ.get("LAGK_HOME", "").strip()
     if raw:
         return Path(raw).expanduser().resolve()
-    local_env = REPO_ROOT / "gateway.env"
-    if local_env.exists():
+    if (REPO_ROOT / "gateway.env").exists():
         return REPO_ROOT.resolve()
     return (Path.home() / ".local-agent-gateway").resolve()
 
@@ -43,8 +37,7 @@ def resolve_env_file(home: Path | None = None) -> Path:
     override = os.environ.get("LAGK_ENV_FILE", "").strip()
     if override:
         return Path(override).expanduser().resolve()
-    base = home or resolve_home()
-    return base / "gateway.env"
+    return (home or resolve_home()) / "gateway.env"
 
 
 def parse_env_file(path: Path) -> dict[str, str]:
@@ -58,9 +51,8 @@ def parse_env_file(path: Path) -> dict[str, str]:
         if line.startswith("export "):
             line = line[7:].strip()
         k, v = line.split("=", 1)
-        key = k.strip()
-        if key:
-            data[key] = _strip_quotes(v)
+        if k.strip():
+            data[k.strip()] = _strip_quotes(v)
     return data
 
 
@@ -75,34 +67,20 @@ def get_setting(key: str, default: str = "", *, home: Path | None = None) -> str
 
 
 def get_workspace_root(home: Path | None = None) -> Path:
-    raw = get_setting("TASK_GATEWAY_WORKSPACE_ROOT", "", home=home) or get_setting(
-        "LSM_WORKSPACE_ROOT", "", home=home
-    )
-    if raw:
-        return Path(raw).expanduser().resolve()
-    return Path.cwd().resolve()
-
-
-def get_retro_root(home: Path | None = None) -> Path:
-    base = home or resolve_home()
-    raw = get_setting("TASK_GATEWAY_RETRO_ROOT", "", home=home)
-    if raw:
-        return Path(raw).expanduser().resolve()
-    return (base / "retrospectives").resolve()
+    raw = get_setting("TASK_GATEWAY_WORKSPACE_ROOT", "", home=home) or get_setting("LSM_WORKSPACE_ROOT", "", home=home)
+    return Path(raw).expanduser().resolve() if raw else Path.cwd().resolve()
 
 
 def get_extra_dirs(home: Path | None = None) -> tuple[Path, ...]:
     raw = get_setting("LAGK_EXTRA_DIRS", "", home=home)
     if not raw:
         return ()
-    parts = [p.strip() for p in re.split(r"[;,]+", raw) if p.strip()]
-    return tuple(Path(p).expanduser().resolve() for p in parts)
+    return tuple(Path(p.strip()).expanduser().resolve() for p in re.split(r"[;,]+", raw) if p.strip())
 
 
 def get_bind_port(home: Path | None = None) -> int:
-    raw = get_setting("TASK_GATEWAY_PORT", "8787", home=home)
     try:
-        port = int(raw)
+        port = int(get_setting("TASK_GATEWAY_PORT", "8787", home=home))
         if 1024 <= port <= 65535:
             return port
     except ValueError:
@@ -111,15 +89,14 @@ def get_bind_port(home: Path | None = None) -> int:
 
 
 def find_real_rg(shim_dir: Path | None = None) -> str | None:
-    """Locate the real ripgrep binary while avoiding recursion into our own shim_dir."""
+    """Locate the real ripgrep binary while skipping our own shim_dir."""
     explicit = os.environ.get("LAGK_REAL_RG_PATH", "").strip()
     if explicit and Path(explicit).is_file():
         return str(Path(explicit).resolve())
 
     shim_norm = os.path.normcase(str(shim_dir.resolve())) if shim_dir else ""
-    path_entries = os.environ.get("PATH", "").split(os.pathsep)
     names = ("rg.exe", "rg") if os.name == "nt" else ("rg",)
-    for entry in path_entries:
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
         if not entry.strip():
             continue
         ep = Path(entry.strip())
