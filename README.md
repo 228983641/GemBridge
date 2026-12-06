@@ -1,21 +1,23 @@
-# local-agent-gateway-kit
+# GemBridge
 
-[![CI](https://github.com/mingzi206-gh/local-agent-gateway-kit/actions/workflows/ci.yml/badge.svg)](https://github.com/mingzi206-gh/local-agent-gateway-kit/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/mingzi206-gh/local-agent-gateway-kit)](https://github.com/mingzi206-gh/local-agent-gateway-kit/releases)
+![GemBridge Hero Banner](assets/gembridge-hero.png)
+
+[![CI](https://github.com/mingzi206-gh/GemBridge/actions/workflows/ci.yml/badge.svg)](https://github.com/mingzi206-gh/GemBridge/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/mingzi206-gh/GemBridge)](https://github.com/mingzi206-gh/GemBridge/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-3776ab.svg)](requirements.txt)
 
 **English** | [简体中文](README_zh.md)
 
-> A lean, hardened **native Remote MCP Server (`/mcp`, OAuth 2.1 PKCE + Bearer)** and **Async REST Gateway (`/v1/*`, `/jobs`)** connecting cloud AI agents (Gemini Web, Claude Web, Gemini Task / Scheduled Tasks) and local coding agents (Antigravity, Claude Code, Codex, Cursor) over **HTTPS** (**Tailscale Funnel** or zero-account **Cloudflare Quick Tunnel**) with **workspace-jailed file tools**, **10 allowlisted dev tools (no arbitrary shell)**, and **atomic SQLite cross-agent handoff**.
+> **Unlock your idle Gemini Web subscription quota on local code repositories.** GemBridge is a lean, hardened **native Remote MCP Server (`/mcp`, OAuth 2.1 PKCE + Bearer)** and **Async REST Gateway (`/v1/*`, `/jobs`)** connecting cloud AI agents (Gemini Web, Claude Web, Gemini Task / Scheduled Tasks) and local coding agents (Antigravity, Claude Code, Codex, Cursor) over **HTTPS** (**Tailscale Funnel** or zero-account **Cloudflare Quick Tunnel**).
 
-No domain purchase required. No third-party MCP server needed. Two Python runtime dependencies (`starlette`, `uvicorn`). 5-minute setup.
+No domain purchase required. No third-party MCP server needed. Two Python runtime dependencies (`starlette`, `uvicorn`). Live-verified on Gemini Web.
 
 ---
 
 ## Architecture
 
-![local-agent-gateway-kit Architecture](assets/architecture.svg)
+![GemBridge Architecture](assets/architecture.svg)
 
 ---
 
@@ -34,9 +36,9 @@ No domain purchase required. No third-party MCP server needed. Two Python runtim
 
 ### Option A: Let Your AI Agent Install It (Recommended)
 Paste this repository URL into **Antigravity / Claude Code / Codex / Cursor** and say:
-> *"Install and verify `local-agent-gateway-kit` for me."*
+> *"Install and verify `GemBridge` for me."*
 
-The repo ships an [`AGENTS.md`](AGENTS.md) setup contract and a hard guardrail in `init.py` that automatically makes your agent **ask which code folder (`--workspace`) you want to expose** before configuring anything (never guessing or exposing `local-agent-gateway-kit` itself, `~`, or your desktop).
+The repo ships an [`AGENTS.md`](AGENTS.md) setup contract and a hard guardrail in `init.py` that automatically makes your agent **ask which code folder (`--workspace`) you want to expose** before configuring anything (never guessing or exposing `GemBridge` itself, `~`, or your desktop).
 
 ### Option B: Manual Setup
 
@@ -49,8 +51,8 @@ The repo ships an [`AGENTS.md`](AGENTS.md) setup contract and a hard guardrail i
 
 #### 1. Clone, Install & Choose Your Target Code Folder
 ```bash
-git clone https://github.com/mingzi206-gh/local-agent-gateway-kit.git
-cd local-agent-gateway-kit
+git clone https://github.com/mingzi206-gh/GemBridge.git
+cd GemBridge
 pip install -r requirements.txt
 
 # Point --workspace at ONE project folder (e.g. ~/code/my-app) or a multi-project folder (e.g. ~/code)

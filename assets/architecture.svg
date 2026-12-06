@@ -44,7 +44,7 @@
     </style>
   </defs>
   <rect data-graph-role="background" width="980.0" height="690.0" fill="#ffffff"/>
-  <text x="490.0" y="56" text-anchor="middle" class="title">local-agent-gateway-kit Architecture</text>
+  <text x="490.0" y="56" text-anchor="middle" class="title">GemBridge Architecture</text>
   <text x="490.0" y="82" text-anchor="middle" class="subtitle">Tailscale Funnel HTTPS gateway, 10 allowlisted tools, async /jobs, and atomic SQLite handoff</text>
   <g id="clients" data-graph-role="container" data-container-id="clients" data-semantic-role="boundary" data-graph-bounds="40,106,940,222">
   <rect data-graph-role="container" x="40.0" y="106.0" width="900.0" height="116.0" rx="16.0" fill="none" stroke="#dbe5f1" stroke-width="1.4" stroke-dasharray="6 5"/>
@@ -159,6 +159,6 @@
     <text data-graph-role="decoration" x="697.6" y="616.0" class="legend">local IDE CLI</text>
   </g>
   <g id="footer" data-graph-role="reserved" data-graph-bounds="48,650,720,666">
-  <text x="48.0" y="662.0" class="footnote">local-agent-gateway-kit · isolated ~/.local-agent-gateway · zero arbitrary shell · 2 Python deps</text>
+  <text x="48.0" y="662.0" class="footnote">GemBridge · isolated ~/.local-agent-gateway · native /mcp + OAuth 2.1 · 2 Python deps</text>
   </g>
 </svg>

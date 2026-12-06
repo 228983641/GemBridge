@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Centralized configuration loader for local-agent-gateway-kit.
+Centralized configuration loader for GemBridge.
 
 Precedence: process env > <LAGK_HOME>/gateway.env > repo gateway.env > defaults.
 Never prints or logs secret values.

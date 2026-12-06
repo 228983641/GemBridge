@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Automated Security & Functional Verification Suite for local-agent-gateway-kit (verify.py)
+Automated Security & Functional Verification Suite for GemBridge (verify.py)
 
 Verifies:
 - Unauthenticated /health (200), invalid-Bearer /health (401), authenticated /health + /v1/spec
@@ -793,7 +793,7 @@ def _check_rg_shim(shim_exe: Path) -> tuple[bool, str]:
 
 
 def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description="Verify local-agent-gateway-kit security & endpoints")
+    parser = argparse.ArgumentParser(description="Verify GemBridge security & endpoints")
     parser.add_argument("--home", default="", help="Control-plane home dir (default: ~/.local-agent-gateway)")
     parser.add_argument("--spawn-temp", action="store_true", help="Spawn a fully isolated temporary gateway instance")
     parser.add_argument(

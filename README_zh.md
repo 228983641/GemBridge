@@ -1,21 +1,23 @@
-# local-agent-gateway-kit
+# GemBridge
 
-[![CI](https://github.com/mingzi206-gh/local-agent-gateway-kit/actions/workflows/ci.yml/badge.svg)](https://github.com/mingzi206-gh/local-agent-gateway-kit/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/mingzi206-gh/local-agent-gateway-kit)](https://github.com/mingzi206-gh/local-agent-gateway-kit/releases)
+![GemBridge Hero Banner](assets/gembridge-hero.png)
+
+[![CI](https://github.com/mingzi206-gh/GemBridge/actions/workflows/ci.yml/badge.svg)](https://github.com/mingzi206-gh/GemBridge/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/mingzi206-gh/GemBridge)](https://github.com/mingzi206-gh/GemBridge/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-3776ab.svg)](requirements.txt)
 
 [English](README.md) | **简体中文**
 
-> 一套精简、安全加固的**原生远程 MCP 服务器（`/mcp`，支持 OAuth 2.1 PKCE 与静态 Bearer）** + **异步 REST 网关（`/v1/*`、`/jobs`）**，通过 **HTTPS**（永久 **Tailscale Funnel** 或免账号 **Cloudflare Quick Tunnel** 极速试用）打通云端 AI（Gemini 网页端、Claude 网页端、Gemini Task / 定时任务）与本地编程 Agent（Antigravity、Claude Code、Codex、Cursor），让云端对话直接像桌面端一样读写搜改指定目录内的代码并跑异步构建测试。
+> **把吃灰的 Gemini 网页端订阅额度，直接接进你的本地代码仓库。** GemBridge 是一套精简、安全加固的**原生远程 MCP 服务器（`/mcp`，支持 OAuth 2.1 PKCE 与静态 Bearer）** + **异步 REST 网关（`/v1/*`、`/jobs`）**，通过 **HTTPS**（永久 **Tailscale Funnel** 或免账号 **Cloudflare Quick Tunnel** 极速试用）打通云端 AI（Gemini 网页端、Claude 网页端、Gemini Task / 定时任务）与本地编程 Agent（Antigravity、Claude Code、Codex、Cursor），让网页端直接干活、替本地 IDE 省额度。
 
-无需购买域名，无需另装第三方 `local-shell-mcp`，仅依赖 2 个 Python 运行时包（`starlette`、`uvicorn`），5 分钟即可跑通。
+无需购买域名，无需另装第三方 `local-shell-mcp`，仅依赖 2 个 Python 运行时包（`starlette`、`uvicorn`），已真机实测连通 Gemini 网页端。
 
 ---
 
 ## 系统架构
 
-![local-agent-gateway-kit Architecture](assets/architecture.svg)
+![GemBridge Architecture](assets/architecture.svg)
 
 ---
 
@@ -34,9 +36,9 @@
 
 ### 方式 A：直接交给你的 AI Agent 自动安装（推荐）
 把本仓库链接贴给 **Antigravity / Claude Code / Codex / Cursor**，直接说：
-> 「帮我安装并验证 `local-agent-gateway-kit`。」
+> 「帮我安装并验证 `GemBridge`。」
 
-仓库内置了 [`AGENTS.md`](AGENTS.md) 安装约定与 `init.py` 代码级护栏，Agent 在配置前会**自动停下来询问你希望开放哪一个代码文件夹（`--workspace`）**，绝不会私自猜目录或误绑到 `local-agent-gateway-kit` 自身、用户主目录或桌面。
+仓库内置了 [`AGENTS.md`](AGENTS.md) 安装约定与 `init.py` 代码级护栏，Agent 在配置前会**自动停下来询问你希望开放哪一个代码文件夹（`--workspace`）**，绝不会私自猜目录或误绑到 `GemBridge` 自身、用户主目录或桌面。
 
 ### 方式 B：手动命令行安装
 
@@ -49,8 +51,8 @@
 
 #### 1. 克隆、安装并指定作用的代码目录
 ```bash
-git clone https://github.com/mingzi206-gh/local-agent-gateway-kit.git
-cd local-agent-gateway-kit
+git clone https://github.com/mingzi206-gh/GemBridge.git
+cd GemBridge
 pip install -r requirements.txt
 
 # 指向单个项目目录（如 D:\Projects\my-app，隔离最严）或多项目总目录（如 D:\Projects）

@@ -1,10 +1,10 @@
-# Agent Setup Contract (`local-agent-gateway-kit`)
+# Agent Setup Contract (`GemBridge`)
 
-If a user asked you (Antigravity, Claude Code, Codex, Cursor, or another coding agent) to install or configure `local-agent-gateway-kit` on their machine, follow these rules strictly.
+If a user asked you (Antigravity, Claude Code, Codex, Cursor, or another coding agent) to install or configure `GemBridge` on their machine, follow these rules strictly.
 
 ## 1. STOP and Ask Which Folder to Expose FIRST (Mandatory)
 
-Before running `python init.py`, **always ask the user which local code folder (`--workspace`) this gateway should act on**. Never guess the folder, and never point `--workspace` at `local-agent-gateway-kit` itself, the filesystem root (`/` or `C:\`), the user's home directory (`~`), or `Desktop`.
+Before running `python init.py`, **always ask the user which local code folder (`--workspace`) this gateway should act on**. Never guess the folder, and never point `--workspace` at `GemBridge` itself, the filesystem root (`/` or `C:\`), the user's home directory (`~`), or `Desktop`.
 
 Present the two choices concisely:
 - **Single project folder (strictest isolation)**: e.g. `D:\Projects\my-app` or `~/code/my-app` — the gateway only accesses this one repository (`wt.py` places worktrees under `.worktrees/`).

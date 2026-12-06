@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Native MCP Streamable HTTP + OAuth 2.1 (PKCE + DCR) module for local-agent-gateway-kit.
+Native MCP Streamable HTTP + OAuth 2.1 (PKCE + DCR) module for GemBridge.
 
 Exposes the exact same workspace-jailed file, tool, and async /jobs capabilities as the
 REST gateway over standard Model Context Protocol (MCP) Streamable HTTP (`POST /mcp`),
@@ -41,7 +41,7 @@ from starlette.routing import Route
 
 SUPPORTED_MCP_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 DEFAULT_MCP_VERSION = "2025-03-26"
-MCP_SERVER_NAME = "local-agent-gateway-kit"
+MCP_SERVER_NAME = "gembridge"
 MCP_SERVER_VERSION = "0.3.2"
 
 OAUTH_ACCESS_TTL_S = 86400  # 24 hours
