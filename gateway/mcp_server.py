@@ -39,10 +39,10 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from starlette.routing import Route
 
-SUPPORTED_MCP_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
+SUPPORTED_MCP_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 DEFAULT_MCP_VERSION = "2025-03-26"
 MCP_SERVER_NAME = "local-agent-gateway-kit"
-MCP_SERVER_VERSION = "0.3.1"
+MCP_SERVER_VERSION = "0.3.2"
 
 OAUTH_ACCESS_TTL_S = 86400  # 24 hours
 OAUTH_REFRESH_TTL_S = 30 * 86400  # 30 days
@@ -640,9 +640,10 @@ def _render_consent_html(
     )
     err_html = f'<div class="err">{html.escape(error_msg)}</div>' if error_msg else ""
     return f"""<!DOCTYPE html>
-<html lang="en">
+<html lang="en" translate="no">
 <head>
 <meta charset="utf-8">
+<meta name="google" content="notranslate">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Authorize Remote MCP Access</title>
 <style>
@@ -684,8 +685,8 @@ def _render_consent_html(
       <label for="gateway_token">Paste <code>TASK_GATEWAY_TOKEN</code> from your local <code>gateway.env</code>:</label>
       <input id="gateway_token" name="gateway_token" type="password" autocomplete="off" required placeholder="64-hex TASK_GATEWAY_TOKEN">
       <div class="row">
-        <button type="submit" name="decision" value="approve" class="approve">Approve Access</button>
-        <button type="submit" name="decision" value="deny" class="deny" formnovalidate>Deny</button>
+        <button type="submit" name="approve" value="1" class="approve">Approve Access</button>
+        <button type="submit" name="deny" value="1" class="deny" formnovalidate>Deny</button>
       </div>
     </form>
   </div>
@@ -840,11 +841,15 @@ def build_mcp_and_oauth_routes(
         return client, ""
 
     def _consent_headers() -> dict[str, str]:
+        # Do NOT set `form-action 'self'` here: Chromium enforces `form-action` on the
+        # entire 302 redirect chain after POST /oauth/authorize (blocking callbacks to
+        # external OAuth hosts like oauth-redirect.googleusercontent.com -> gemini.google.com).
+        # Redirect targets are already strictly pinned server-side to registered redirect_uris.
         return {
             "Cache-Control": "no-store",
             "Pragma": "no-cache",
             "X-Frame-Options": "DENY",
-            "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'",
+            "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
         }
 
     def _workspace_display_label() -> str:
@@ -852,9 +857,11 @@ def build_mcp_and_oauth_routes(
         return f".../{name}" if name else "configured-workspace"
 
     async def handle_oauth_authorize_get(request: Request) -> Response:
+        ip = client_ip(request)
         qp = {k: v for k, v in request.query_params.items()}
         client, err = _validate_authorize_params(qp)
         if err or client is None:
+            audit_event(ip, "GET", "/oauth/authorize", 400, {"error": err})
             return _no_store_json({"error": "invalid_request", "error_description": err}, status_code=400)
         csrf = await asyncio.to_thread(
             oauth_store.create_csrf,
@@ -880,6 +887,7 @@ def build_mcp_and_oauth_routes(
             workspace_root=_workspace_display_label(),
             hidden_fields=hidden,
         )
+        audit_event(ip, "GET", "/oauth/authorize", 200, {"client_id": client["client_id"], "redirect_host": rhost})
         return HTMLResponse(page, status_code=200, headers=_consent_headers())
 
     async def handle_oauth_authorize_post(request: Request) -> Response:
@@ -889,31 +897,59 @@ def build_mcp_and_oauth_routes(
             parsed_qs = parse_qs(raw.decode("utf-8", errors="replace"), keep_blank_values=True)
             form = {k: (v[0] if v else "") for k, v in parsed_qs.items()}
         except Exception as exc:
+            audit_event(ip, "POST", "/oauth/authorize", 400, {"reason": "bad_form"})
             return _no_store_json({"error": "invalid_request", "error_description": str(exc)}, status_code=400)
 
         client, err = _validate_authorize_params(form)
         if err or client is None:
+            audit_event(ip, "POST", "/oauth/authorize", 400, {"reason": "bad_params", "error": err})
             return _no_store_json({"error": "invalid_request", "error_description": err}, status_code=400)
+
+        redirect_uri = form["redirect_uri"]
+        state = form.get("state", "")
+        rhost = urlparse(redirect_uri).netloc or redirect_uri
 
         csrf_ok = await asyncio.to_thread(
             oauth_store.consume_csrf,
             form.get("csrf", ""),
             client["client_id"],
-            form["redirect_uri"],
+            redirect_uri,
             form["code_challenge"],
         )
         if not csrf_ok:
-            return _no_store_json({"error": "invalid_request", "error_description": "Expired or invalid consent session; retry authorization."}, status_code=400)
-
-        redirect_uri = form["redirect_uri"]
-        state = form.get("state", "")
+            audit_event(ip, "POST", "/oauth/authorize", 400, {"client_id": client["client_id"], "reason": "csrf_invalid_or_expired"})
+            fresh_csrf = await asyncio.to_thread(
+                oauth_store.create_csrf,
+                client["client_id"],
+                redirect_uri,
+                form["code_challenge"],
+            )
+            hidden = {
+                "csrf": fresh_csrf,
+                "response_type": "code",
+                "client_id": client["client_id"],
+                "redirect_uri": redirect_uri,
+                "code_challenge": form["code_challenge"],
+                "code_challenge_method": "S256",
+                "state": state,
+                "scope": form.get("scope", "mcp:tools") or "mcp:tools",
+                "resource": form.get("resource", ""),
+            }
+            page = _render_consent_html(
+                client_name=client["client_name"],
+                redirect_host=rhost,
+                workspace_root=_workspace_display_label(),
+                hidden_fields=hidden,
+                error_msg="Authorization session was expired or refreshed. Please paste TASK_GATEWAY_TOKEN and click Approve Access again.",
+            )
+            return HTMLResponse(page, status_code=400, headers=_consent_headers())
 
         def _redirect_with(extra: dict[str, str]) -> RedirectResponse:
             sep = "&" if "?" in redirect_uri else "?"
             q = {k: v for k, v in extra.items() if v}
             return RedirectResponse(f"{redirect_uri}{sep}{urlencode(q)}", status_code=302, headers={"Cache-Control": "no-store"})
 
-        if form.get("decision") != "approve":
+        if form.get("deny") == "1" or form.get("decision") == "deny":
             audit_event(ip, "POST", "/oauth/authorize", 302, {"client_id": client["client_id"], "decision": "denied"})
             return _redirect_with({"error": "access_denied", "state": state})
 
@@ -1235,6 +1271,17 @@ def build_mcp_and_oauth_routes(
         return JSONResponse(resp_obj, status_code=200, headers=out_headers)
 
     async def handle_mcp_get(request: Request) -> Response:
+        if request.method == "HEAD" and not request.headers.get("authorization", "").strip():
+            # Unauthenticated HEAD /mcp discovery probes (e.g., Gemini Web health/OAuth checks)
+            # return standard RFC 9728 401 challenge without consuming brute-force rate-limit quota.
+            base = _public_base_url(request)
+            return Response(
+                status_code=401,
+                headers={
+                    "WWW-Authenticate": f'Bearer realm="local-agent-gateway", resource_metadata="{base}/.well-known/oauth-protected-resource"',
+                    "Cache-Control": "no-store",
+                },
+            )
         ok, err = check_auth(request)
         if not ok:
             assert err is not None

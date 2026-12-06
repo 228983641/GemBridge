@@ -405,6 +405,8 @@ def _check_mcp_and_oauth(base: str, api_token: str, workspace_root: Path) -> tup
         st_g, hdr_g, html_g = _http_raw(base, "GET", f"/oauth/authorize?{q}")
         if st_g != 200 or hdr_g.get("x-frame-options", "").upper() != "DENY":
             return st_g, hdr_g, f"get_consent_failed:{st_g}"
+        if "form-action" in hdr_g.get("content-security-policy", "").lower():
+            return 500, {}, "consent_csp_blocks_oauth_redirect"
         if str(workspace_root) in html_g:
             return 500, {}, "consent_leaked_full_abs_workspace_path"
         m_csrf = re.search(r'name="csrf"\s+value="([^"]+)"', html_g)
