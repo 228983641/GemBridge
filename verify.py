@@ -405,6 +405,8 @@ def _check_mcp_and_oauth(base: str, api_token: str, workspace_root: Path) -> tup
         st_g, hdr_g, html_g = _http_raw(base, "GET", f"/oauth/authorize?{q}")
         if st_g != 200 or hdr_g.get("x-frame-options", "").upper() != "DENY":
             return st_g, hdr_g, f"get_consent_failed:{st_g}"
+        if str(workspace_root) in html_g:
+            return 500, {}, "consent_leaked_full_abs_workspace_path"
         m_csrf = re.search(r'name="csrf"\s+value="([^"]+)"', html_g)
         if not m_csrf:
             return 500, {}, "missing_csrf"
@@ -437,6 +439,46 @@ def _check_mcp_and_oauth(base: str, api_token: str, workspace_root: Path) -> tup
     st_wrong_tok, _, _ = _do_authorize(challenge, "st_bad", "wrong_token_000000000000000000000000")
     if st_wrong_tok != 401:
         return False, f"wrong_consent_tok={st_wrong_tok}"
+
+    # Tampered PKCE code_challenge against a CSRF token bound to original challenge must be rejected (400)
+    q_tamper = urlencode(
+        {
+            "response_type": "code",
+            "client_id": client_id,
+            "redirect_uri": cb_uri,
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+            "state": "st_tamper",
+            "scope": "mcp:tools",
+        }
+    )
+    st_tg, _, html_tg = _http_raw(base, "GET", f"/oauth/authorize?{q_tamper}")
+    m_tcsrf = re.search(r'name="csrf"\s+value="([^"]+)"', html_tg)
+    if st_tg != 200 or not m_tcsrf:
+        return False, f"tamper_get={st_tg}"
+    alt_challenge = base64.urlsafe_b64encode(hashlib.sha256(b"alt_verifier_000000000000000000000000000000000000000").digest()).rstrip(b"=").decode("ascii")
+    st_tpost, _, _ = _http_raw(
+        base,
+        "POST",
+        "/oauth/authorize",
+        body_bytes=urlencode(
+            {
+                "csrf": m_tcsrf.group(1),
+                "response_type": "code",
+                "client_id": client_id,
+                "redirect_uri": cb_uri,
+                "code_challenge": alt_challenge,
+                "code_challenge_method": "S256",
+                "state": "st_tamper",
+                "scope": "mcp:tools",
+                "gateway_token": api_token,
+                "decision": "approve",
+            }
+        ).encode("utf-8"),
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+    )
+    if st_tpost != 400:
+        return False, f"csrf_binding_tamper={st_tpost}"
 
     st_auth1, hdr_auth1, _ = _do_authorize(challenge, "st_pkce_fail", api_token)
     if st_auth1 != 302:
@@ -541,6 +583,11 @@ def _check_mcp_and_oauth(base: str, api_token: str, workspace_root: Path) -> tup
         return False, f"notif={st_n}"
 
     # Stale session ID tolerance (never drops with 'session not found' after restart)
+    # and unsafe session ID characters are dropped rather than echoed.
+    st_bad_sid, hdr_bad_sid, _ = _mcp({"jsonrpc": "2.0", "id": 19, "method": "ping"}, sid="bad sid; injected=1")
+    if st_bad_sid != 200 or hdr_bad_sid.get("mcp-session-id", ""):
+        return False, f"unsafe_sid_echoed={hdr_bad_sid.get('mcp-session-id')}"
+
     st_l, _, b_l = _mcp({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}, sid="lagk_mcp_stale_session_id")
     tools = b_l.get("result", {}).get("tools", [])
     tool_names = {t.get("name") for t in tools}

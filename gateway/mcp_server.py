@@ -42,7 +42,7 @@ from starlette.routing import Route
 SUPPORTED_MCP_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 DEFAULT_MCP_VERSION = "2025-03-26"
 MCP_SERVER_NAME = "local-agent-gateway-kit"
-MCP_SERVER_VERSION = "0.3.0"
+MCP_SERVER_VERSION = "0.3.1"
 
 OAUTH_ACCESS_TTL_S = 86400  # 24 hours
 OAUTH_REFRESH_TTL_S = 30 * 86400  # 30 days
@@ -54,6 +54,7 @@ MAX_DCR_PER_IP_5M = 20
 MAX_FORM_BODY_BYTES = 32 * 1024
 
 _SAFE_HOST_RE = re.compile(r"^[A-Za-z0-9.\-:\[\]]{1,253}$")
+_SAFE_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 _SAFE_SCHEME_RE = re.compile(r"^[a-z][a-z0-9+.-]{1,31}$")
 _FORBIDDEN_REDIRECT_SCHEMES = frozenset({"javascript", "data", "vbscript", "file", "blob", "about"})
 
@@ -120,6 +121,7 @@ class OAuthStore:
                 CREATE TABLE IF NOT EXISTS oauth_csrf (
                     csrf_hash TEXT PRIMARY KEY,
                     client_id TEXT NOT NULL,
+                    binding_hash TEXT NOT NULL DEFAULT '',
                     expires_at REAL NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS oauth_codes (
@@ -145,6 +147,9 @@ class OAuthStore:
                 );
                 """
             )
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(oauth_csrf)").fetchall()}
+            if "binding_hash" not in cols:
+                conn.execute("ALTER TABLE oauth_csrf ADD COLUMN binding_hash TEXT NOT NULL DEFAULT ''")
             conn.commit()
         finally:
             conn.close()
@@ -183,9 +188,10 @@ class OAuthStore:
             conn.execute(
                 """
                 DELETE FROM oauth_clients
-                WHERE client_id NOT IN (
-                    SELECT client_id FROM oauth_clients ORDER BY created_at DESC LIMIT ?
-                )
+                WHERE client_id NOT IN (SELECT DISTINCT client_id FROM oauth_tokens)
+                  AND client_id NOT IN (
+                      SELECT client_id FROM oauth_clients ORDER BY created_at DESC LIMIT ?
+                  )
                 """,
                 (MAX_OAUTH_CLIENTS,),
             )
@@ -218,34 +224,43 @@ class OAuthStore:
         finally:
             conn.close()
 
-    def create_csrf(self, client_id: str) -> str:
+    def create_csrf(self, client_id: str, redirect_uri: str = "", code_challenge: str = "") -> str:
         raw = secrets.token_urlsafe(24)
         now = time.time()
+        binding_hash = _sha256_hex(f"{client_id}\n{redirect_uri}\n{code_challenge}")
         conn = self._connect()
         try:
             conn.execute("DELETE FROM oauth_csrf WHERE expires_at < ?", (now,))
             conn.execute(
-                "INSERT INTO oauth_csrf (csrf_hash, client_id, expires_at) VALUES (?,?,?)",
-                (_sha256_hex(raw), client_id, now + OAUTH_CSRF_TTL_S),
+                "INSERT INTO oauth_csrf (csrf_hash, client_id, binding_hash, expires_at) VALUES (?,?,?,?)",
+                (_sha256_hex(raw), client_id, binding_hash, now + OAUTH_CSRF_TTL_S),
             )
             conn.commit()
         finally:
             conn.close()
         return raw
 
-    def consume_csrf(self, raw: str, client_id: str) -> bool:
+    def consume_csrf(self, raw: str, client_id: str, redirect_uri: str = "", code_challenge: str = "") -> bool:
         if not raw or not client_id:
             return False
         now = time.time()
         h = _sha256_hex(raw)
+        expected_binding = _sha256_hex(f"{client_id}\n{redirect_uri}\n{code_challenge}")
         conn = self._connect()
         try:
-            row = conn.execute("SELECT client_id, expires_at FROM oauth_csrf WHERE csrf_hash=?", (h,)).fetchone()
+            row = conn.execute(
+                "SELECT client_id, binding_hash, expires_at FROM oauth_csrf WHERE csrf_hash=?",
+                (h,),
+            ).fetchone()
             conn.execute("DELETE FROM oauth_csrf WHERE csrf_hash=? OR expires_at < ?", (h, now))
             conn.commit()
             if not row:
                 return False
-            return row["client_id"] == client_id and float(row["expires_at"]) >= now
+            return (
+                row["client_id"] == client_id
+                and hmac.compare_digest(str(row["binding_hash"]), expected_binding)
+                and float(row["expires_at"]) >= now
+            )
         finally:
             conn.close()
 
@@ -715,8 +730,15 @@ def build_mcp_and_oauth_routes(
     audit_event: Callable[[str, str, str, int, dict[str, Any] | None], None],
     max_body_bytes: int,
     handlers: dict[str, Callable[[Request], Awaitable[Response]]],
+    allowed_tools: tuple[str, ...] | None = None,
 ) -> list[Route]:
     """Build Starlette routes for RFC 9728 / RFC 8414 / OAuth 2.1 PKCE / DCR + MCP Streamable HTTP."""
+    tool_defs = [json.loads(json.dumps(t)) for t in MCP_TOOL_DEFINITIONS]
+    if allowed_tools:
+        tool_list = list(allowed_tools)
+        for td in tool_defs:
+            if td["name"] in ("exec_tool", "job_submit"):
+                td["inputSchema"]["properties"]["tool"]["enum"] = tool_list
 
     def _public_base_url(request: Request) -> str:
         peer = request.client.host if request.client else ""
@@ -825,12 +847,21 @@ def build_mcp_and_oauth_routes(
             "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'",
         }
 
+    def _workspace_display_label() -> str:
+        name = workspace_root.name.strip()
+        return f".../{name}" if name else "configured-workspace"
+
     async def handle_oauth_authorize_get(request: Request) -> Response:
         qp = {k: v for k, v in request.query_params.items()}
         client, err = _validate_authorize_params(qp)
         if err or client is None:
             return _no_store_json({"error": "invalid_request", "error_description": err}, status_code=400)
-        csrf = await asyncio.to_thread(oauth_store.create_csrf, client["client_id"])
+        csrf = await asyncio.to_thread(
+            oauth_store.create_csrf,
+            client["client_id"],
+            qp["redirect_uri"],
+            qp["code_challenge"],
+        )
         hidden = {
             "csrf": csrf,
             "response_type": "code",
@@ -846,7 +877,7 @@ def build_mcp_and_oauth_routes(
         page = _render_consent_html(
             client_name=client["client_name"],
             redirect_host=rhost,
-            workspace_root=str(workspace_root),
+            workspace_root=_workspace_display_label(),
             hidden_fields=hidden,
         )
         return HTMLResponse(page, status_code=200, headers=_consent_headers())
@@ -864,7 +895,13 @@ def build_mcp_and_oauth_routes(
         if err or client is None:
             return _no_store_json({"error": "invalid_request", "error_description": err}, status_code=400)
 
-        csrf_ok = await asyncio.to_thread(oauth_store.consume_csrf, form.get("csrf", ""), client["client_id"])
+        csrf_ok = await asyncio.to_thread(
+            oauth_store.consume_csrf,
+            form.get("csrf", ""),
+            client["client_id"],
+            form["redirect_uri"],
+            form["code_challenge"],
+        )
         if not csrf_ok:
             return _no_store_json({"error": "invalid_request", "error_description": "Expired or invalid consent session; retry authorization."}, status_code=400)
 
@@ -888,7 +925,12 @@ def build_mcp_and_oauth_routes(
         if not submitted or not hmac.compare_digest(submitted, api_token):
             record_auth_failure(ip)
             audit_event(ip, "POST", "/oauth/authorize", 401, {"client_id": client["client_id"], "reason": "bad_gateway_token"})
-            new_csrf = await asyncio.to_thread(oauth_store.create_csrf, client["client_id"])
+            new_csrf = await asyncio.to_thread(
+                oauth_store.create_csrf,
+                client["client_id"],
+                redirect_uri,
+                form["code_challenge"],
+            )
             hidden = {
                 "csrf": new_csrf,
                 "response_type": "code",
@@ -904,7 +946,7 @@ def build_mcp_and_oauth_routes(
             page = _render_consent_html(
                 client_name=client["client_name"],
                 redirect_host=rhost,
-                workspace_root=str(workspace_root),
+                workspace_root=_workspace_display_label(),
                 hidden_fields=hidden,
                 error_msg="Invalid TASK_GATEWAY_TOKEN. Copy the 64-hex token from ~/.local-agent-gateway/gateway.env.",
             )
@@ -1112,7 +1154,7 @@ def build_mcp_and_oauth_routes(
             return ({"jsonrpc": "2.0", "id": req_id, "result": result} if has_id else None), session_id
 
         if method == "tools/list":
-            return ({"jsonrpc": "2.0", "id": req_id, "result": {"tools": MCP_TOOL_DEFINITIONS}} if has_id else None), None
+            return ({"jsonrpc": "2.0", "id": req_id, "result": {"tools": tool_defs}} if has_id else None), None
 
         if method == "tools/call":
             tname = str(params.get("name") or "").strip()
@@ -1158,7 +1200,8 @@ def build_mcp_and_oauth_routes(
             )
 
         out_headers: dict[str, str] = {"Cache-Control": "no-store"}
-        existing_sid = request.headers.get("mcp-session-id", "").strip()
+        raw_sid = request.headers.get("mcp-session-id", "").strip()
+        existing_sid = raw_sid if _SAFE_SESSION_ID_RE.match(raw_sid) else ""
 
         if isinstance(payload, list):
             if not payload or len(payload) > 20:
