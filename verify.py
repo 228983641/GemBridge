@@ -410,7 +410,11 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Verify local-agent-gateway-kit security & endpoints")
     parser.add_argument("--home", default="", help="Control-plane home dir (default: ~/.local-agent-gateway)")
     parser.add_argument("--spawn-temp", action="store_true", help="Spawn a fully isolated temporary gateway instance")
-    parser.add_argument("--public-url", default="", help="Optional live Tailscale Funnel HTTPS URL to probe")
+    parser.add_argument(
+        "--public-url",
+        default="",
+        help="Optional live public HTTPS URL to probe (Tailscale Funnel or Cloudflare Quick Tunnel)",
+    )
     args = parser.parse_args(argv)
 
     orig_home = Path(args.home).expanduser().resolve() if args.home else cfg.resolve_home()

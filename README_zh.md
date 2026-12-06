@@ -7,7 +7,7 @@
 
 [English](README.md) | **简体中文**
 
-> 一套精简、安全加固的本地工作区网关套件，通过 **Tailscale Funnel HTTPS** 打通云端 AI Agent（Gemini Web / Gemini Task / 定时任务）与本地编程 Agent（Antigravity、Claude Code、Codex、Cursor），提供 **结构化白名单工具（无任意 shell 端点）**、**异步 `/jobs` 长任务轮询** 与 **SQLite WAL 原子跨端接力**。
+> 一套精简、安全加固的本地工作区网关套件，通过 **HTTPS**（永久 **Tailscale Funnel** 或免账号 **Cloudflare Quick Tunnel** 极速试用）打通云端 AI Agent（Gemini Web / Gemini Task / 定时任务）与本地编程 Agent（Antigravity、Claude Code、Codex、Cursor），提供 **结构化白名单工具（无任意 shell 端点）**、**异步 `/jobs` 长任务轮询** 与 **SQLite WAL 原子跨端接力**。
 
 无需购买域名，仅依赖 2 个 Python 运行时包（`starlette`、`uvicorn`），5 分钟即可跑通。
 
@@ -41,7 +41,9 @@
 
 #### 环境前提
 - **Python 3.11+**（仅依赖 2 个 pip 包：`starlette`、`uvicorn`）
-- 已登录 **[Tailscale](https://tailscale.com/)**（需要云端公网访问时；首次执行 `tailscale funnel --bg 8787` 时 CLI 会给出网页链接，点一下即可一键开启 Funnel）
+- **公网 HTTPS 通道（让云端 AI 连进来时二选一）**：
+  - **免账号极速试用**：[`cloudflared`](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/)，一条 `cloudflared tunnel --url http://127.0.0.1:8787 --protocol http2` **无需注册/登录任何账号**，立刻拿到临时 `https://*.trycloudflare.com` 地址先体验
+  - **永久固定 HTTPS（日常与定时任务推荐）**：[Tailscale](https://tailscale.com/)（免费账号免买域名；首次执行 `tailscale funnel --bg 8787` 时 CLI 会给出网页链接，点一下即可一键开启 Funnel）
 - *（均为可选）* `git`（仅使用 `git` / `wt` 时需要）、`ripgrep` (`rg`，用于高速搜索与 `tool="rg"`；未安装时 `/v1/files/search` 会自动降级为内置纯 Python 文本搜索，零额外依赖开箱即用）、Windows 下 MinGW-w64 `gcc`（自动编译可选 `native/rg_shim.c`）
 
 #### 1. 克隆、安装并指定作用的代码目录
@@ -63,17 +65,21 @@ python init.py --workspace /path/to/your/code
 python verify.py --spawn-temp
 ```
 
-#### 3. 启动守护服务并开启 Tailscale Funnel
+#### 3. 启动守护服务并暴露公网 HTTPS（免账号试用 / 永久 Funnel 二选一）
 ```bash
 # 终端 1：前台运行网关（Windows 可在 init.py 传入 --install-service 注册后台常驻；Linux/macOS 可用 generated/ 下自动生成的 systemd/launchd 文件）
 python gateway/task_gateway_ctl.py run
 
-# 终端 2：另开终端将本地 8787 暴露为永久 HTTPS 端点
+# 终端 2（方式一：无 Tailscale 零账号先体验，立刻生成临时 https://*.trycloudflare.com 地址）
+cloudflared tunnel --url http://127.0.0.1:8787 --protocol http2
+
+# 终端 2（方式二：试用满意后切为永久固定 HTTPS，适合长期使用与定时任务）
 tailscale funnel --bg 8787
 
-# 验证公网 Funnel HTTPS 连通性与鉴权
-python verify.py --public-url https://YOUR-HOST.YOUR-TAILNET.ts.net
+# 验证公网 HTTPS 连通性与鉴权（两种地址通用）
+python verify.py --public-url https://YOUR-PUBLIC-URL
 ```
+*（提示：临时试用地址重启后会变化；若试用满意切换到 Tailscale 永久地址，重跑 `python init.py --workspace /path/to/your/code --public-url https://YOUR-HOST.YOUR-TAILNET.ts.net` 即可更新 Skill 模板并保留原有 Token。）*
 
 #### 4. 接入 Gemini Task / 定时任务
 1. 打开 Gemini `/customize/skills`，用生成的 `~/.local-agent-gateway/generated/local-architect-skill.md` 新建纯英文名称 Skill **`local-architect`**。

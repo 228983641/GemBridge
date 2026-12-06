@@ -7,7 +7,7 @@
 
 **English** | [简体中文](README_zh.md)
 
-> A lean, hardened local workspace gateway connecting cloud AI agents (Gemini Web / Gemini Task / Scheduled Tasks) and local coding agents (Antigravity, Claude Code, Codex, Cursor) over **Tailscale Funnel HTTPS** with **allowlisted structured tools (no arbitrary shell endpoint)**, **async `/jobs` polling**, and **atomic SQLite cross-agent handoff**.
+> A lean, hardened local workspace gateway connecting cloud AI agents (Gemini Web / Gemini Task / Scheduled Tasks) and local coding agents (Antigravity, Claude Code, Codex, Cursor) over **HTTPS** (**Tailscale Funnel** or zero-account **Cloudflare Quick Tunnel**) with **allowlisted structured tools (no arbitrary shell endpoint)**, **async `/jobs` polling**, and **atomic SQLite cross-agent handoff**.
 
 No domain purchase required. Two Python runtime dependencies (`starlette`, `uvicorn`). 5-minute setup.
 
@@ -41,7 +41,9 @@ The repo ships an [`AGENTS.md`](AGENTS.md) setup contract and a hard guardrail i
 
 #### Prerequisites
 - **Python 3.11+** (only 2 pip packages: `starlette`, `uvicorn`)
-- **[Tailscale](https://tailscale.com/)** signed in (when exposing HTTPS to cloud agents; running `tailscale funnel --bg 8787` prints a one-click web URL to enable Funnel if not enabled yet)
+- **HTTPS Tunnel (pick one when connecting cloud agents)**:
+  - **Zero-account Quick Trial**: [`cloudflared`](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/) — run `cloudflared tunnel --url http://127.0.0.1:8787 --protocol http2` for an instant temporary `https://*.trycloudflare.com` URL with **no signup or login**
+  - **Permanent HTTPS (recommended for daily use & scheduled tasks)**: [Tailscale](https://tailscale.com/) — free account, permanent `https://*.ts.net` URL (running `tailscale funnel --bg 8787` prints a one-click web URL to enable Funnel if not enabled yet)
 - *(Optional)* `git` (for `git` / `wt` tools), `ripgrep` (`rg` — faster search & `tool="rg"`; `/v1/files/search` automatically falls back to built-in pure-Python search when `rg` is absent), and MinGW-w64 `gcc` on Windows (for optional `native/rg_shim.c`)
 
 #### 1. Clone, Install & Choose Your Target Code Folder
@@ -63,17 +65,21 @@ python init.py --workspace /path/to/your/code
 python verify.py --spawn-temp
 ```
 
-#### 3. Run Service & Enable Tailscale Funnel
+#### 3. Run Service & Expose HTTPS (Quick Trial OR Permanent Funnel)
 ```bash
 # Terminal 1: start gateway in foreground (or pass --install-service to init.py on Windows / use generated systemd/launchd files on Linux/macOS)
 python gateway/task_gateway_ctl.py run
 
-# Terminal 2: expose permanent HTTPS endpoint -> 127.0.0.1:8787
+# Terminal 2 — Option 1: Zero-account Quick Trial (no login, instant temporary https://*.trycloudflare.com URL)
+cloudflared tunnel --url http://127.0.0.1:8787 --protocol http2
+
+# Terminal 2 — Option 2: Permanent HTTPS (recommended once you are happy with the trial)
 tailscale funnel --bg 8787
 
-# Verify live public HTTPS endpoint
-python verify.py --public-url https://YOUR-HOST.YOUR-TAILNET.ts.net
+# Verify live public HTTPS endpoint (works with either URL)
+python verify.py --public-url https://YOUR-PUBLIC-URL
 ```
+*(Tip: When switching from a temporary `trycloudflare.com` URL to permanent Tailscale Funnel, just re-run `python init.py --workspace /path/to/your/code --public-url https://YOUR-HOST.YOUR-TAILNET.ts.net` to refresh the generated Skill while keeping your existing token.)*
 
 #### 4. Connect Gemini Task / Scheduled Tasks
 1. Open Gemini `/customize/skills` and create a pure-English Skill named **`local-architect`** using `~/.local-agent-gateway/generated/local-architect-skill.md`.

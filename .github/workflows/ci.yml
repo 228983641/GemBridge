@@ -100,21 +100,23 @@ jobs:
               assert summary["ok"] is True
               assert summary["token_status"] == "generated_64hex"
               assert summary["acl_hardened"] is True, summary["acl_warnings"]
+              assert summary["public_url"] == "https://ci-demo.taildemo.ts.net"
+              assert "cloudflared tunnel --url http://127.0.0.1:18791 --protocol http2" in summary["tunnel_options"]["quick_trial_cmd"]
               assert Path(summary["generated_files"]["systemd_service"]).is_file()
               assert Path(summary["generated_files"]["launchd_plist"]).is_file()
               if sys.platform == "win32":
                   assert summary["rg_shim"]["compiled"] is True, summary["rg_shim"]
 
-              # Verify re-running init.py preserves custom env keys
+              # Verify re-running init.py with --public-url (Cloudflare Quick Tunnel URL) preserves custom env keys
               env_file = home / "gateway.env"
               env_file.write_text(env_file.read_text(encoding="utf-8") + "LAGK_EXTRA_DIRS=/custom/dir\n", encoding="utf-8")
-              subprocess.run(
+              reinit_res = subprocess.run(
                   [
                       sys.executable, str(repo / "init.py"),
                       "--non-interactive",
                       "--home", str(home),
                       "--workspace", str(ws),
-                      "--funnel-url", "https://ci-demo.taildemo.ts.net",
+                      "--public-url", "https://quick-trial.trycloudflare.com",
                       "--port", "18791",
                   ],
                   check=True,
@@ -122,6 +124,9 @@ jobs:
                   text=True,
                   encoding="utf-8",
               )
+              reinit_summary = json.loads(reinit_res.stdout.split("\n\nNext steps:")[0])
+              assert reinit_summary["public_url"] == "https://quick-trial.trycloudflare.com"
+              assert "https://quick-trial.trycloudflare.com" in Path(reinit_summary["generated_files"]["gemini_skill"]).read_text(encoding="utf-8")
               assert "LAGK_EXTRA_DIRS=/custom/dir" in env_file.read_text(encoding="utf-8")
 
               # Verify ctl status (--home and --home=) and rotate-token (including export prefix)

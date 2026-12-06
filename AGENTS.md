@@ -28,10 +28,11 @@ Once the user gives you `<USER_WORKSPACE>`:
    ```bash
    python verify.py --spawn-temp
    ```
-4. Start the gateway and enable Tailscale Funnel:
+4. Start the gateway and expose HTTPS (offer both options clearly):
    - Background service: Windows `--install-service` (Task Scheduler), or Linux/macOS service files generated under `~/.local-agent-gateway/generated/` (`task-gateway.service` / `com.lagk.task-gateway.plist`), or foreground `python gateway/task_gateway_ctl.py run` in a separate terminal.
-   - Public HTTPS: run `tailscale funnel --bg 8787`. If Tailscale prints a one-click Funnel activation URL on first run, hand that URL to the user to click once.
-   - Live probe: `python verify.py --public-url <FUNNEL_URL>`.
+   - **Quick Trial (no Tailscale / no account required)**: run `cloudflared tunnel --url http://127.0.0.1:8787 --protocol http2`. It immediately prints a temporary `https://<random>.trycloudflare.com` URL (ideal to try out in 30 seconds; changes on restart). Optionally re-run `python init.py --non-interactive --workspace "<USER_WORKSPACE>" --public-url "<TRYCLOUDFLARE_URL>"` to bake it into the Skill template.
+   - **Permanent HTTPS (recommended for daily use & scheduled tasks)**: run `tailscale funnel --bg 8787`. If Tailscale prints a one-click Funnel activation URL on first run, hand that URL to the user to click once.
+   - Live probe: `python verify.py --public-url <HTTPS_URL>`.
 
 ## 3. Secret Hygiene (Hard Line)
 

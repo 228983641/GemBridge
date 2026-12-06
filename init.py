@@ -466,7 +466,13 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--non-interactive", action="store_true", help="Run without prompts")
     parser.add_argument("--home", default="", help="Isolated control-plane dir (default: ~/.local-agent-gateway)")
     parser.add_argument("--workspace", default="", help="Hard-jailed code workspace root")
-    parser.add_argument("--funnel-url", default="", help="Tailscale Funnel HTTPS URL")
+    parser.add_argument(
+        "--public-url",
+        "--funnel-url",
+        dest="funnel_url",
+        default="",
+        help="Public HTTPS URL (Tailscale Funnel https://*.ts.net or Cloudflare Quick Tunnel https://*.trycloudflare.com)",
+    )
     parser.add_argument("--port", type=int, default=8787, help="Loopback bind port (default: 8787)")
     parser.add_argument("--lsm-url", default="", help="Optional Track-2 local-shell-mcp URL (renders lsm-config.yaml + cloudflared.yml)")
     parser.add_argument("--rotate-token", action="store_true", help="Force generating a new 64-hex Bearer token")
@@ -513,7 +519,13 @@ def main(argv: list[str] | None = None) -> None:
                 ws_raw = _reject_control_chars("workspace", ws_in)
                 break
             print("   Please enter the code folder path you want agents to access (not local-agent-gateway-kit itself).")
-        funnel_url = _reject_control_chars("funnel-url", _prompt("3. Tailscale Funnel HTTPS URL", args.funnel_url or default_url).rstrip("/"))
+        funnel_url = _reject_control_chars(
+            "public-url",
+            _prompt(
+                "3. Public HTTPS URL (Tailscale Funnel or Cloudflare Quick Tunnel; Enter to fill later)",
+                args.funnel_url or default_url,
+            ).rstrip("/"),
+        )
         port = _validate_port(_prompt("4. Local loopback port", str(args.port)))
         lsm_url = _reject_control_chars("--lsm-url", args.lsm_url.strip().rstrip("/"))
 
@@ -622,6 +634,8 @@ def main(argv: list[str] | None = None) -> None:
             svc_note = f"generated systemd --user unit at {generated['systemd_service']}; install and run loginctl enable-linger"
 
     real_rg = cfg.find_real_rg(home_dir / "bin")
+    quick_trial_cmd = f"cloudflared tunnel --url http://127.0.0.1:{port} --protocol http2"
+    permanent_funnel_cmd = f"tailscale funnel --bg {port}"
     summary = {
         "ok": True,
         "home_dir": str(home_dir),
@@ -631,10 +645,17 @@ def main(argv: list[str] | None = None) -> None:
         "token_status": "generated_64hex" if token_created else "preserved_existing",
         "token_copied_to_clipboard": _copy_to_clipboard(token) if args.copy_token else False,
         "workspace_root": str(workspace_root),
+        "public_url": funnel_url,
         "funnel_url": funnel_url,
         "port": port,
         "real_rg_detected": real_rg or "NOT_FOUND (optional; /v1/files/search uses built-in Python fallback)",
         "search_engine": "rg" if real_rg else "python",
+        "tunnel_options": {
+            "tailscale_detected": bool(shutil.which("tailscale")),
+            "cloudflared_detected": bool(shutil.which("cloudflared")),
+            "quick_trial_cmd": quick_trial_cmd,
+            "permanent_funnel_cmd": permanent_funnel_cmd,
+        },
         "rg_shim": {"compiled": shim_ok, "detail": shim_note},
         "service": svc_note,
         "generated_files": generated,
@@ -643,7 +664,9 @@ def main(argv: list[str] | None = None) -> None:
     print("\nNext steps:")
     print(f"  1. Verify locally  : python {REPO_ROOT / 'verify.py'} --home \"{home_dir}\" --spawn-temp")
     print(f"  2. Start gateway   : python {GATEWAY_DIR / 'task_gateway_ctl.py'} run --home \"{home_dir}\"")
-    print(f"  3. Expose Funnel   : tailscale funnel --bg {port}")
+    print("  3. Expose HTTPS (pick one):")
+    print(f"     - Quick trial (no account needed) : {quick_trial_cmd}")
+    print(f"     - Permanent HTTPS (recommended)   : {permanent_funnel_cmd}")
     print(f"  4. Paste Skill     : {generated['gemini_skill']}")
 
 
