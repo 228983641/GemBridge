@@ -7,7 +7,7 @@
 
 [English](README.md) | **简体中文**
 
-> 一套精简、安全加固的本地工作区网关套件，通过 **Tailscale Funnel HTTPS** 打通云端 AI Agent（Gemini Web / Gemini Task / 定时任务）与本地编程 Agent（Antigravity、Claude Code、Codex、Cursor），实现 **零任意 shell 暴露**、**异步 `/jobs` 长任务轮询** 与 **SQLite WAL 原子跨端接力**。
+> 一套精简、安全加固的本地工作区网关套件，通过 **Tailscale Funnel HTTPS** 打通云端 AI Agent（Gemini Web / Gemini Task / 定时任务）与本地编程 Agent（Antigravity、Claude Code、Codex、Cursor），提供 **结构化白名单工具（无任意 shell 端点）**、**异步 `/jobs` 长任务轮询** 与 **SQLite WAL 原子跨端接力**。
 
 无需购买域名，仅依赖 2 个 Python 运行时包（`starlette`、`uvicorn`），5 分钟即可跑通。
 
@@ -21,11 +21,11 @@
 
 ## 核心组件
 
-- **`gateway/task_gateway.py`**：仅监听 `127.0.0.1:8787` 的本地 ASGI 网关。内置 64-hex 常量时间 Bearer 鉴权与防爆破限流（5 分钟失败 10 次触发 `429`）；严格锁定工作区路径沙箱（拦截 `..` 逃逸、越界符号链接、硬链接、`.env*`/`*.key`/`*secret*` 与写保护的 `AGENTS.md`/`ACTIVE_SESSIONS.md`）；仅放行 10 个结构化白名单工具（`git`、`rg`、`pytest`、`python_check`、`npm_test`、`bun_test`、`go_test`、`cargo_check`、`session_sync`、`wt`），支持响应体密钥自动脱敏与 SQLite WAL 异步 `/jobs` 队列。
-- **`gateway/task_gateway_ctl.py`**：跨平台守护进程。Windows 侧使用 Win32 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` + 命名互斥锁（停止计划任务时整棵进程树干净回收，彻底杜绝残留进程占住 `8787` 端口）；Linux/macOS 侧使用 `fcntl` 文件锁与进程组回收。
-- **`gateway/session_sync.py` 与 `gateway/wt.py`**：基于 SQLite WAL 的跨端会话唯一真相源，自动原子渲染只读 `ACTIVE_SESSIONS.md` 接力板；配合防冲突 Git Worktree（`wt/<task>`），多账号与多 IDE 并行改同仓互不踩踏。
-- **`native/rg_shim.c`**：原生 Windows Unicode C 编写的 `rg.exe` 防护层，解决上游 `ripgrep --json` 忽略 `--max-columns` 导致 Python `asyncio.StreamReader.readline()` 在超长单行（`.json`/`.min.js`/`.jsonl`）报 64 KiB 管道崩溃的问题，截断后仍保证输出合法 JSON 与准确行列偏移。
-- **`templates/lsm-config.example.yaml` 与 `cloudflared.example.yml`**：可选的轨道二防踩坑模板（若你同时搭配 `local-shell-mcp` + Cloudflare Tunnel，内置默认 `404` 路由白名单与 **`mcp_session_idle_timeout_s: 28800`** 彻底消除 3 分钟空闲断连）。
+- **`gateway/task_gateway.py`**：仅监听 `127.0.0.1:8787` 的本地 ASGI 网关。内置强熵 64-hex 常量时间 Bearer 鉴权、基于可信代理最右侧 IP 的防爆破限流（`10 次失败 / 5 分钟 -> 429`，支持限速合法 Token 自愈与 `/health` 鉴权审计）；工作区路径护栏拦截 `..`、越界符号链接/联接点、硬链接、Windows 尾点/ADS、`.git` 内部文件、`.env*`/`*.key`/`*secret*` 与根目录治理文件（`AGENTS.md`/`ACTIVE_SESSIONS.md`/`CLAUDE.md`）；放行 10 个结构化白名单工具（支持安全 `git -C`/`--no-pager`、`rg`、`pytest`、`python_check`、`npm_test`、`bun_test`、`go_test`、`cargo_check`、`session_sync`、`wt`）并内置危险参数拦截与 OS/工具链环境变量白名单、跨行状态密钥脱敏、流式 1 MiB 请求体上限、同步/异步双并发信号量及 SQLite WAL `/jobs` 队列。
+- **`gateway/task_gateway_ctl.py`**：跨平台守护进程。内置启动崩溃日志留痕（`logs/task_gateway_stderr.log`，`status` 异常时自动回显）、回环健康检查直连绕过系统代理（`ProxyHandler({})`）；Windows 侧采用 `CREATE_SUSPENDED` + Win32 Job Object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）+ 命名互斥锁，Linux/macOS 侧采用 `fcntl` 锁与 `SIGTERM`/`SIGINT` 进程组干净回收。
+- **`gateway/session_sync.py` 与 `gateway/wt.py`**：基于 SQLite WAL 的跨端会话唯一真相源，自动原子渲染只读 `ACTIVE_SESSIONS.md`；配合防冲突 Git Worktree（`wt/<task>`：多仓工作区置于 `<repo>-worktrees/<task>`，单仓根工作区自动置于 `.worktrees/<task>` 并写入 `info/exclude`）。
+- **`native/rg_shim.c`**：原生 Windows Unicode C 编写的 `rg.exe` 防护层（O(1) 内存首尾滚动缓冲 + 文件 ID 防自递归），解决上游 `ripgrep --json` 忽略 `--max-columns` 导致 Python `asyncio.StreamReader.readline()` 报 64 KiB 管道崩溃的问题，完整兼容 `match`/`context`/`bytes` JSON 记录。
+- **`templates/lsm-config.example.yaml` 与 `cloudflared.example.yml`**：可选的轨道二防踩坑模板（若搭配 `local-shell-mcp` + Cloudflare Tunnel，内置默认 `404` `/mcp(/|$)` 路由白名单、**`protocol: http2`** 避免代理/防火墙下 QUIC 断流，以及 **`mcp_session_idle_timeout_s: 28800`** 消除 3 分钟空闲断连）。
 
 ---
 
@@ -69,15 +69,23 @@ python verify.py --public-url https://YOUR-HOST.YOUR-TAILNET.ts.net
 1. 打开 Gemini `/customize/skills`，用生成的 `~/.local-agent-gateway/generated/local-architect-skill.md` 新建纯英文名称 Skill **`local-architect`**。
 2. 首次在云端会话中发送一次 `TASK_GATEWAY_TOKEN`（切勿写进 Skill 正文），随后即可直接调用 `GET /health` 与 `POST /jobs`。
 
-*（Linux `systemd --user` 精简配置：`ExecStart=/usr/bin/python3 /path/to/local-agent-gateway-kit/gateway/task_gateway_ctl.py run`，`Restart=on-failure`，`RestartSec=5`。）*
+*（Linux / macOS 常驻服务：`init.py` 会在 `~/.local-agent-gateway/generated/` 下自动生成可直接启用的 `systemd --user` 与 macOS `launchd` 服务模板。）*
+
+---
+
+## 安全边界
+
+1. **信任边界 = `TASK_GATEWAY_TOKEN`**：请将 64-hex Bearer Token 视同本机开发用户的 Shell 权限。由于已鉴权调用方可写工作区文件并运行项目测试工具（`pytest`、`npm_test`、`bun_test`、`go_test`、`cargo_check`、`python_check unittest`），持有有效 Token 本质上即拥有当前 OS 用户的代码执行能力。严禁提交 `gateway.env` 或将 Token 写入 Gemini Skill 正文；一旦疑似泄露，请立即执行 `task_gateway_ctl.py rotate-token`。
+2. **工作区护栏 ≠ 多租户强隔离沙箱**：路径沙箱、`.git`/敏感文件拦截、参数过滤与响应脱敏，面向的是**本人可信 Agent** 的防误操作与防越界纵深护栏。若需对抗不可信调用方或运行陌生仓库，请将网关部署在容器、虚拟机或独立低权限 OS 账户中。
+3. **无代码执行隔离场景**：若需要严格禁止代码执行，请关闭写入/测试执行端点，或将测试运行器置于 OS 级容器/沙箱内执行。
 
 ---
 
 ## 内置解决的 5 个实战高频坑
-1. **控制面与工作区强隔离**：严禁把 `.env` 或 MCP 状态目录放在 `workspace_root` 内，`init.py` 默认直接拒绝越界放置。
-2. **Windows 后台孤儿进程残留**：采用纯 Python + `pythonw.exe` + Win32 Job Object，既规避隐藏 `.ps1` 触发 Defender 误报，也杜绝重启服务时子进程占死端口。
-3. **`rg --json` 64 KiB 管道崩溃**：`native/rg_shim.c` 在毫秒级将 >32 KiB 超长单行安全截断为合法 ripgrep JSON。
-4. **3 分钟 MCP 空闲断连**：`templates/lsm-config.example.yaml` 将 `mcp_session_idle_timeout_s` 从默认 `180` 秒提升至 `28800` 秒（8 小时）。
+1. **控制面与工作区双向隔离**：严禁把控制面放在 `workspace_root` 内或把工作区放在控制面内，`init.py` 默认双向拒绝，并采用跨语言 SID / POSIX 原子权限收紧。
+2. **Windows 后台孤儿进程与启动黑盒**：采用纯 Python + `pythonw.exe` + Win32 Job Object（`CREATE_SUSPENDED`），避免隐藏 `.ps1` 误报与端口残留；同时将子进程错误输出持久化至 `logs/task_gateway_stderr.log`，`status` 故障时直接展示原因。
+3. **`rg --json` 64 KiB 管道崩溃**：`native/rg_shim.c` 以 O(1) 内存安全截断 >32 KiB 的 `match`/`context`/`bytes` 行并保持合法 ripgrep JSON。
+4. **MCP 空闲断连与 QUIC 断流**：`templates/lsm-config.example.yaml` 将 `mcp_session_idle_timeout_s` 从 `180` 提升至 `28800` 秒（8 小时），`templates/cloudflared.example.yml` 强制启用 **`protocol: http2`**，彻底规避代理与防火墙下的 QUIC/UDP 丢包。
 5. **云端 DLP 弹窗与 Skill 加载异常**：交互式挂载 `@Local Shell Mcp` 时坚持只读直走 MCP（推荐 21 只读 Always Allow / 26 写操作 Always Ask），将 `Task-Gateway` 专用于纯云端对话与无人值守定时任务，并保持 Skill 名称纯英文（`local-architect`）。
 
 ## 开源协议

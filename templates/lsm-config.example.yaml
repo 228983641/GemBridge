@@ -3,9 +3,9 @@
 host: 127.0.0.1
 port: 8765
 mode: mcp
-workspace_root: {{WORKSPACE_ROOT}}
+workspace_root: '{{WORKSPACE_ROOT}}'
 auth_mode: oauth
-public_base_url: {{LSM_PUBLIC_URL}}
+public_base_url: '{{LSM_PUBLIC_URL}}'
 # Critical: default is 180s (3 min), causing "MCP session with server terminated" during long builds/downloads.
 # Raising to 28800s (8 hours) keeps interactive cloud MCP sessions stable across long pauses.
 mcp_session_idle_timeout_s: 28800

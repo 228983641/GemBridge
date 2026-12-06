@@ -3,21 +3,32 @@
 Automated Security & Functional Verification Suite for local-agent-gateway-kit (verify.py)
 
 Verifies:
-- Unauthenticated 401 enforcement & authenticated /health + /v1/spec
-- Workspace jail (403 on `..`, absolute escape, write-protected AGENTS.md / ACTIVE_SESSIONS.md)
-- Tool allowlist (403 on powershell & git push --force; 200 on session_sync)
+- Unauthenticated /health (200), invalid-Bearer /health (401), authenticated /health + /v1/spec
+- Placeholder token rejection at gateway startup
+- Rightmost X-Forwarded-For spoofing resistance (429) + throttled valid-token recovery (200)
+- Workspace jail (403 on `..`, absolute escape, write-protected AGENTS.md / ACTIVE_SESSIONS.md,
+  `.git/hooks`, Windows trailing-dot bypass `NOEXIST.key.`)
+- Tool allowlist & zero-friction UX:
+  * 403 on powershell, git push --force, git -C .., git diff external (with & without --no-index),
+    git show --output=..., rg leading `/`, dangerous runner flags (go/cargo/pytest/npm/bun/python),
+    session_sync --file outside, wt outside
+  * 200 on git -C <subrepo> status, rg colon patterns (`http://...`), session_sync list
+  * /v1/files/search excludes nested `.git/config` and `.env` even with user `glob: "*"`
+- Secret redaction on file reads (including multi-line PEM & synthetic sk-proj key)
 - Async `POST /jobs` -> `GET /jobs/{job_id}` -> `succeeded`
-- Secret redaction on file reads
-- Native Windows `rg.exe` shim 120 KB single-line JSON truncation (if compiled)
+- Native Windows `rg.exe` shim: 120 KB `match`, `context`, non-UTF-8 `bytes`, and `PATH` self-skip
 - Optional live Tailscale Funnel check (`--public-url https://...`)
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
 from pathlib import Path
+import secrets
+import shutil
 import socket
 import subprocess
 import sys
@@ -36,6 +47,10 @@ if str(GATEWAY_DIR) not in sys.path:
 
 import config as cfg  # noqa: E402
 
+CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+_LOOPBACK_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_DEFAULT_OPENER = urllib.request.build_opener()
+
 
 def _free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -43,17 +58,38 @@ def _free_port() -> int:
         return int(s.getsockname()[1])
 
 
-def _req(base: str, token: str, method: str, path: str, body=None, auth: bool = True):
+def _opener_for(url: str):
+    low = url.lower()
+    if low.startswith("http://127.0.0.1:") or low.startswith("http://localhost:") or low.startswith("http://[::1]:"):
+        return _LOOPBACK_OPENER
+    return _DEFAULT_OPENER
+
+
+def _req(
+    base: str,
+    token: str,
+    method: str,
+    path: str,
+    body=None,
+    auth: bool = True,
+    *,
+    token_override: str | None = None,
+    extra_headers: dict[str, str] | None = None,
+):
     headers = {"Accept": "application/json"}
     if auth:
-        headers["Authorization"] = f"Bearer {token}"
+        headers["Authorization"] = f"Bearer {token if token_override is None else token_override}"
+    if extra_headers:
+        headers.update(extra_headers)
     data = None
     if body is not None:
         headers["Content-Type"] = "application/json"
         data = json.dumps(body).encode("utf-8")
-    r = urllib.request.Request(base.rstrip("/") + path, data=data, headers=headers, method=method)
+    url = base.rstrip("/") + path
+    r = urllib.request.Request(url, data=data, headers=headers, method=method)
+    opener = _opener_for(url)
     try:
-        with urllib.request.urlopen(r, timeout=20) as resp:
+        with opener.open(r, timeout=20) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
             return resp.status, json.loads(raw), raw
     except urllib.error.HTTPError as e:
@@ -67,9 +103,10 @@ def _req(base: str, token: str, method: str, path: str, body=None, auth: bool = 
 
 def _wait_health(base: str, timeout_s: float = 12.0) -> bool:
     deadline = time.monotonic() + timeout_s
+    opener = _opener_for(base)
     while time.monotonic() < deadline:
         try:
-            with urllib.request.urlopen(base + "/health", timeout=1.5) as r:
+            with opener.open(base + "/health", timeout=1.5) as r:
                 if r.status == 200:
                     return True
         except Exception:
@@ -77,59 +114,271 @@ def _wait_health(base: str, timeout_s: float = 12.0) -> bool:
     return False
 
 
+def _setup_temp_workspace(ws: Path) -> Path:
+    repo = ws / "sample-repo"
+    repo.mkdir(parents=True, exist_ok=True)
+    (ws / "AGENTS.md").write_text("# root governance\n", encoding="utf-8")
+    (ws / "ACTIVE_SESSIONS.md").write_text("# board\n", encoding="utf-8")
+    (repo / "hello.txt").write_text("url=http://example.com/api\nhello=world\n", encoding="utf-8")
+    (repo / ".env").write_text("SECRET_VAL=LAGK_SENTINEL_ENV_9911\n", encoding="utf-8")
+
+    git = shutil.which("git")
+    if git:
+        subprocess.run([git, "init"], cwd=str(repo), capture_output=True, check=True, creationflags=CREATE_NO_WINDOW)
+        subprocess.run([git, "config", "user.name", "verify"], cwd=str(repo), capture_output=True, check=True, creationflags=CREATE_NO_WINDOW)
+        subprocess.run([git, "config", "user.email", "verify@example.com"], cwd=str(repo), capture_output=True, check=True, creationflags=CREATE_NO_WINDOW)
+        subprocess.run([git, "config", "lagktest.sentinel", "LAGK_SENTINEL_GITCFG_9922"], cwd=str(repo), capture_output=True, check=True, creationflags=CREATE_NO_WINDOW)
+        subprocess.run([git, "add", "hello.txt"], cwd=str(repo), capture_output=True, check=True, creationflags=CREATE_NO_WINDOW)
+        subprocess.run([git, "commit", "-m", "init"], cwd=str(repo), capture_output=True, check=True, creationflags=CREATE_NO_WINDOW)
+    return repo
+
+
+def _check_placeholder_token_rejected() -> tuple[bool, str]:
+    with tempfile.TemporaryDirectory(prefix="lagk_weak_tok_") as td:
+        root = Path(td)
+        home = root / "home"
+        ws = root / "ws"
+        home.mkdir()
+        ws.mkdir()
+        env_file = home / "gateway.env"
+        env_file.write_text(
+            f"TASK_GATEWAY_TOKEN=REPLACE_WITH_64_HEX_RANDOM_TOKEN\n"
+            f"TASK_GATEWAY_PORT={_free_port()}\n"
+            f"TASK_GATEWAY_WORKSPACE_ROOT={ws}\n",
+            encoding="utf-8",
+        )
+        sub_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k.upper() not in ("TASK_GATEWAY_TOKEN", "TASK_GATEWAY_WORKSPACE_ROOT", "TASK_GATEWAY_PORT", "LAGK_HOME", "LAGK_ENV_FILE")
+        }
+        sub_env["LAGK_HOME"] = str(home)
+        sub_env["LAGK_ENV_FILE"] = str(env_file)
+        try:
+            proc = subprocess.run(
+                [sys.executable, str(GATEWAY_DIR / "task_gateway.py")],
+                cwd=str(home),
+                env=sub_env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=8,
+                creationflags=CREATE_NO_WINDOW,
+            )
+            return proc.returncode != 0, f"rc={proc.returncode}"
+        except subprocess.TimeoutExpired:
+            return False, "gateway stayed alive with placeholder token!"
+
+
+def _check_rg_shim(shim_exe: Path) -> tuple[bool, str]:
+    real_rg = cfg.find_real_rg(shim_exe.parent)
+    if not real_rg:
+        return False, "real rg not found"
+
+    def _parse_lines(stdout: str) -> tuple[bool, list[dict], int]:
+        lines = stdout.splitlines()
+        if not lines:
+            return False, [], 0
+        max_len = max(len(x) for x in lines)
+        objs: list[dict] = []
+        for ln in lines:
+            try:
+                obj = json.loads(ln)
+            except json.JSONDecodeError:
+                return False, [], max_len
+            if not isinstance(obj, dict) or not obj.get("type"):
+                return False, [], max_len
+            objs.append(obj)
+        return True, objs, max_len
+
+    with tempfile.TemporaryDirectory(prefix="lagk_shim_test_") as td:
+        root = Path(td)
+        # 1. 120 KB match line
+        huge = root / "huge.json"
+        huge.write_text('{"needle":"hit","pad":"' + ("a" * 120000) + '"}\n', encoding="utf-8")
+
+        # 2. 120 KB context line (line 1 matches, line 2 is 120 KB context)
+        ctx_file = root / "ctx.txt"
+        ctx_file.write_text("hit_marker\n" + ("b" * 120000) + "\n", encoding="utf-8")
+
+        # 3. 120 KB non-UTF-8 binary/Latin-1 match line (emits "lines":{"bytes":...})
+        bin_file = root / "bin_huge.dat"
+        bin_file.write_bytes(b"needle_\xff\xfe_" + (b"c" * 120000) + b"\n")
+
+        # Test PATH-based resolution (WITHOUT LAGK_REAL_RG_PATH) with forward-slash self-dir on PATH!
+        env_path = os.environ.copy()
+        env_path.pop("LAGK_REAL_RG_PATH", None)
+        env_path.pop("LAGK_RG_SHIM_DEPTH", None)
+        fwd_self_dir = shim_exe.parent.as_posix()
+        real_rg_dir = str(Path(real_rg).parent)
+        env_path["PATH"] = f'{fwd_self_dir};"{real_rg_dir}";{env_path.get("PATH", "")}'
+
+        p1 = subprocess.run(
+            [str(shim_exe), "--json", "needle", str(huge)],
+            env=env_path,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=15,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        ok1, objs1, max1 = _parse_lines(p1.stdout)
+        if p1.returncode != 0 or not ok1 or not (0 < max1 < 4096) or not any(o.get("type") == "match" for o in objs1):
+            return False, f"match_120kb failed rc={p1.returncode} ok={ok1} max={max1}"
+
+        p2 = subprocess.run(
+            [str(shim_exe), "--json", "-C", "1", "hit_marker", str(ctx_file)],
+            env=env_path,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=15,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        ok2, objs2, max2 = _parse_lines(p2.stdout)
+        if p2.returncode != 0 or not ok2 or not (0 < max2 < 4096) or not any(o.get("type") == "context" for o in objs2):
+            return False, f"context_120kb failed rc={p2.returncode} ok={ok2} max={max2}"
+
+        p3 = subprocess.run(
+            [str(shim_exe), "--json", "-a", "needle_", str(bin_file)],
+            env=env_path,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=15,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        ok3, objs3, max3 = _parse_lines(p3.stdout)
+        bytes_matches = [o for o in objs3 if o.get("type") == "match" and isinstance((o.get("data") or {}).get("lines"), dict) and "bytes" in o["data"]["lines"]]
+        b64_ok = False
+        if bytes_matches:
+            try:
+                base64.b64decode(bytes_matches[0]["data"]["lines"]["bytes"], validate=True)
+                b64_ok = True
+            except Exception:
+                b64_ok = False
+        if p3.returncode != 0 or not ok3 or not (0 < max3 < 4096) or not b64_ok:
+            return False, f"bytes_120kb failed rc={p3.returncode} ok={ok3} max={max3} b64={b64_ok}"
+
+        return True, f"match={max1}B ctx={max2}B bytes={max3}B path_self_skip=ok"
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Verify local-agent-gateway-kit security & endpoints")
     parser.add_argument("--home", default="", help="Control-plane home dir (default: ~/.local-agent-gateway)")
-    parser.add_argument("--spawn-temp", action="store_true", help="Spawn an isolated temporary gateway instance")
+    parser.add_argument("--spawn-temp", action="store_true", help="Spawn a fully isolated temporary gateway instance")
     parser.add_argument("--public-url", default="", help="Optional live Tailscale Funnel HTTPS URL to probe")
     args = parser.parse_args(argv)
 
-    home_dir = Path(args.home).expanduser().resolve() if args.home else cfg.resolve_home()
-    env_file = home_dir / "gateway.env"
-    if not env_file.is_file():
-        raise SystemExit(f"[ERROR] Missing {env_file}. Run `python init.py` first.")
+    orig_home = Path(args.home).expanduser().resolve() if args.home else cfg.resolve_home()
+    shim_exe = orig_home / "bin" / "rg.exe"
 
-    env_map = cfg.parse_env_file(env_file)
-    token = env_map.get("TASK_GATEWAY_TOKEN", "").strip()
-    workspace_root = Path(env_map["TASK_GATEWAY_WORKSPACE_ROOT"]).resolve()
-    port = int(env_map.get("TASK_GATEWAY_PORT", "8787"))
-
+    temp_ctx: tempfile.TemporaryDirectory | None = None
     proc: subprocess.Popen | None = None
-    if args.spawn_temp:
-        port = _free_port()
-        sub_env = os.environ.copy()
-        sub_env["LAGK_HOME"] = str(home_dir)
-        sub_env["LAGK_ENV_FILE"] = str(env_file)
-        sub_env["TASK_GATEWAY_PORT"] = str(port)
-        proc = subprocess.Popen(
-            [sys.executable, str(GATEWAY_DIR / "task_gateway.py")],
-            cwd=str(home_dir),
-            env=sub_env,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        if not _wait_health(f"http://127.0.0.1:{port}"):
-            proc.terminate()
-            raise SystemExit("[ERROR] Temporary task_gateway.py failed to start")
-
-    base = f"http://127.0.0.1:{port}"
-    results: list[tuple[str, bool, str]] = []
-
-    def check(name: str, cond: bool, detail: str = "") -> None:
-        results.append((name, cond, detail))
-        print(f"[{'PASS' if cond else 'FAIL'}] {name}" + (f" :: {detail}" if detail else ""))
+    stderr_log: Path | None = None
+    is_temp = bool(args.spawn_temp)
 
     try:
+        if is_temp:
+            # Fully isolated throwaway home, workspace, and 64-hex token (never mutates live DB or user workspace).
+            temp_ctx = tempfile.TemporaryDirectory(prefix="lagk_verify_")
+            tmp_root = Path(temp_ctx.name)
+            home_dir = tmp_root / "home"
+            workspace_root = tmp_root / "workspace"
+            (home_dir / "state").mkdir(parents=True, exist_ok=True)
+            (home_dir / "logs").mkdir(parents=True, exist_ok=True)
+            workspace_root.mkdir(parents=True, exist_ok=True)
+            _setup_temp_workspace(workspace_root)
+
+            token = secrets.token_hex(32)
+            port = _free_port()
+            env_file = home_dir / "gateway.env"
+            env_file.write_text(
+                f"TASK_GATEWAY_TOKEN={token}\n"
+                f"TASK_GATEWAY_PORT={port}\n"
+                f"TASK_GATEWAY_WORKSPACE_ROOT={workspace_root}\n"
+                f"LAGK_HOME={home_dir}\n",
+                encoding="utf-8",
+            )
+            stderr_log = home_dir / "logs" / "verify_stderr.log"
+
+            sub_env = {
+                k: v
+                for k, v in os.environ.items()
+                if k.upper()
+                not in (
+                    "TASK_GATEWAY_TOKEN",
+                    "TASK_GATEWAY_WORKSPACE_ROOT",
+                    "TASK_GATEWAY_PORT",
+                    "LAGK_HOME",
+                    "LAGK_ENV_FILE",
+                    "TASK_GATEWAY_TRUSTED_PROXY_HOPS",
+                )
+            }
+            sub_env["LAGK_HOME"] = str(home_dir)
+            sub_env["LAGK_ENV_FILE"] = str(env_file)
+            sub_env["TASK_GATEWAY_PORT"] = str(port)
+            sub_env["TASK_GATEWAY_WORKSPACE_ROOT"] = str(workspace_root)
+
+            stderr_fh = stderr_log.open("wb")
+            try:
+                proc = subprocess.Popen(
+                    [sys.executable, str(GATEWAY_DIR / "task_gateway.py")],
+                    cwd=str(home_dir),
+                    env=sub_env,
+                    stdout=stderr_fh,
+                    stderr=stderr_fh,
+                    creationflags=CREATE_NO_WINDOW,
+                )
+            finally:
+                stderr_fh.close()
+
+            if not _wait_health(f"http://127.0.0.1:{port}"):
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                diag = stderr_log.read_text(encoding="utf-8", errors="replace").strip()[-800:] if stderr_log.is_file() else ""
+                raise SystemExit(f"[ERROR] Temporary task_gateway.py failed to start.\n{diag}")
+        else:
+            home_dir = orig_home
+            env_file = home_dir / "gateway.env"
+            if not env_file.is_file():
+                raise SystemExit(f"[ERROR] Missing {env_file}. Run `python init.py` first.")
+            env_map = cfg.parse_env_file(env_file)
+            token = env_map.get("TASK_GATEWAY_TOKEN", "").strip()
+            ws_raw = env_map.get("TASK_GATEWAY_WORKSPACE_ROOT", "").strip() or os.environ.get("TASK_GATEWAY_WORKSPACE_ROOT", "").strip()
+            if not ws_raw:
+                raise SystemExit(f"[ERROR] Missing TASK_GATEWAY_WORKSPACE_ROOT in {env_file}")
+            workspace_root = Path(ws_raw).expanduser().resolve()
+            port = int(env_map.get("TASK_GATEWAY_PORT", "8787"))
+
+        base = f"http://127.0.0.1:{port}"
+        results: list[tuple[str, bool, str]] = []
+
+        def check(name: str, cond: bool, detail: str = "") -> None:
+            results.append((name, cond, detail))
+            print(f"[{'PASS' if cond else 'FAIL'}] {name}" + (f" :: {detail}" if detail else ""))
+
+        # --- 1. Auth & /health ---
         st, body, _ = _req(base, token, "GET", "/health", auth=False)
         check("health_unauth_200", st == 200 and body.get("authenticated") is False, f"status={st}")
+        st, _, _ = _req(base, token, "GET", "/health", auth=True, token_override="invalid_bearer_token_for_verify_0000")
+        check("health_bad_bearer_401", st == 401, f"status={st}")
         st, body, _ = _req(base, token, "GET", "/health", auth=True)
         check("health_auth_200", st == 200 and body.get("authenticated") is True, f"status={st}")
         st, _, _ = _req(base, token, "GET", "/v1/spec", auth=False)
         check("spec_unauth_401", st == 401, f"status={st}")
         st, body, raw = _req(base, token, "GET", "/v1/spec", auth=True)
-        check("spec_auth_200", st == 200 and len(body.get("allowed_tools") or []) == 10 and token not in raw, f"tools={len(body.get('allowed_tools') or [])}")
+        check(
+            "spec_auth_200",
+            st == 200 and len(body.get("allowed_tools") or []) == 10 and token not in raw,
+            f"tools={len(body.get('allowed_tools') or [])}",
+        )
 
+        # --- 2. Workspace jail & path protection ---
         st, _, _ = _req(base, token, "POST", "/v1/files/read", {"path": "../gateway.env"})
         check("workspace_escape_dotdot_403", st == 403, f"status={st}")
         st, _, _ = _req(base, token, "POST", "/v1/files/read", {"path": str(env_file)})
@@ -138,39 +387,102 @@ def main(argv: list[str] | None = None) -> None:
         check("workspace_protect_agents_md_403", st == 403, f"status={st}")
         st, _, _ = _req(base, token, "POST", "/v1/files/write", {"path": "ACTIVE_SESSIONS.md", "content": "x", "overwrite": True})
         check("workspace_protect_board_403", st == 403, f"status={st}")
+        st, _, _ = _req(base, token, "POST", "/v1/files/write", {"path": ".git/hooks/pre-commit", "content": "#!/bin/sh\n", "overwrite": True})
+        check("workspace_protect_git_hooks_403", st == 403, f"status={st}")
+        st, _, _ = _req(base, token, "POST", "/v1/files/write", {"path": "NOEXIST.key.", "content": "x", "overwrite": True})
+        check("workspace_trailing_dot_sensitive_403", st == 403, f"status={st}")
 
+        # --- 3. Allowlist & git / rg / runner hardening ---
         st, _, _ = _req(base, token, "POST", "/v1/exec", {"tool": "powershell", "args": ["whoami"]})
         check("exec_forbidden_shell_403", st == 403, f"status={st}")
         st, _, _ = _req(base, token, "POST", "/v1/exec", {"tool": "git", "args": ["push", "--force"]})
         check("exec_forbidden_git_push_403", st == 403, f"status={st}")
+        st, _, _ = _req(base, token, "POST", "/v1/exec", {"tool": "git", "args": ["-C", "..", "status"]})
+        check("exec_git_dash_c_outside_403", st == 403, f"status={st}")
+        st1, _, _ = _req(base, token, "POST", "/v1/exec", {"tool": "git", "args": ["diff", "--no-index", "--", str(env_file), "AGENTS.md"]})
+        st2, _, _ = _req(base, token, "POST", "/v1/exec", {"tool": "git", "args": ["diff", str(env_file), "AGENTS.md"]})
+        check("exec_git_diff_external_403", st1 == 403 and st2 == 403, f"no_index={st1} implicit={st2}")
+        show_req = {"tool": "git", "args": ["show", "--no-patch", f"--output={home_dir / 'pwn.txt'}", "HEAD"]}
+        if is_temp:
+            show_req["cwd"] = "sample-repo"
+        st, _, _ = _req(base, token, "POST", "/v1/exec", show_req)
+        check("exec_git_show_output_403", st == 403, f"status={st}")
+
+        st, _, _ = _req(base, token, "POST", "/v1/exec", {"tool": "rg", "args": ["needle", "/etc/hosts"]})
+        check("exec_rg_leading_slash_403", st == 403, f"status={st}")
+
+        runner_probes = [
+            ("go_test", ["test", "-toolexec=whoami"]),
+            ("cargo_check", ["check", "--config", 'build.rustc-wrapper="whoami"']),
+            ("pytest", ["--override-ini=addopts=-s"]),
+            ("npm_test", ["test", "--prefix=.."]),
+            ("bun_test", ["test", "--preload=../x.js"]),
+            ("python_check", ["unittest", "discover", "-s", ".."]),
+        ]
+        runner_statuses = {t: _req(base, token, "POST", "/v1/exec", {"tool": t, "args": a})[0] for t, a in runner_probes}
+        check("exec_runner_dangerous_flags_403", all(s == 403 for s in runner_statuses.values()), str(runner_statuses))
+
         st, body, _ = _req(base, token, "POST", "/v1/exec", {"tool": "session_sync", "args": ["list", "--json"]})
         check("exec_session_sync_200", st == 200 and body.get("exit_code") == 0, f"status={st} rc={body.get('exit_code')}")
+        st, _, _ = _req(base, token, "POST", "/v1/exec", {"tool": "session_sync", "args": ["report", "s_verify01", "--file", str(env_file)]})
+        check("exec_session_sync_file_outside_403", st == 403, f"status={st}")
+        st, _, _ = _req(base, token, "POST", "/v1/exec", {"tool": "wt", "args": ["list", ".."]})
+        check("exec_wt_outside_403", st == 403, f"status={st}")
 
-        # File write + secret redaction on read + cleanup
+        # --- 4. Temp-fixture positive UX & nested-secret exclusion checks ---
+        if is_temp:
+            st, body, _ = _req(base, token, "POST", "/v1/exec", {"tool": "git", "args": ["-C", "sample-repo", "status"]})
+            check("exec_git_dash_c_inside_200", st == 200 and body.get("exit_code") == 0, f"status={st} rc={body.get('exit_code')}")
+            st, body, _ = _req(base, token, "POST", "/v1/exec", {"tool": "rg", "args": ["http://example.com", "sample-repo"]})
+            check(
+                "exec_rg_colon_pattern_200",
+                st == 200 and body.get("exit_code") == 0 and "http://example.com" in (body.get("stdout") or ""),
+                f"status={st} rc={body.get('exit_code')}",
+            )
+            st, body, raw = _req(base, token, "POST", "/v1/files/search", {"pattern": "LAGK_SENTINEL_", "path": ".", "glob": "*"})
+            check(
+                "files_search_excludes_git_and_env",
+                st == 200 and "LAGK_SENTINEL_ENV_9911" not in raw and "LAGK_SENTINEL_GITCFG_9922" not in raw,
+                f"status={st} count={body.get('count')}",
+            )
+
+        # --- 5. File write + secret redaction on read + cleanup ---
         probe_name = "_lagk_verify_probe.txt"
         probe_path = workspace_root / probe_name
+        fake_pem = "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC\n-----END PRIVATE KEY-----\n"
+        # NEVER write a live production token to the user's real workspace; only include the throwaway token in --spawn-temp.
+        probe_content = f"fake=sk-proj-abcdefghijklmnopqrstuvwxyz123456\n{fake_pem}"
+        if is_temp:
+            probe_content += f"tok={token}\n"
         try:
             st, _, _ = _req(
                 base,
                 token,
                 "POST",
                 "/v1/files/write",
-                {"path": probe_name, "content": f"fake=sk-abcdefghijklmnopqrstuvwxyz123456\ntok={token}\n", "overwrite": True},
+                {"path": probe_name, "content": probe_content, "overwrite": True},
             )
-            st2, rbody, rraw = _req(base, token, "POST", "/v1/files/read", {"path": probe_name})
+            st2, rbody, rraw = _req(base, token, "POST", "/v1/files/read", {"path": probe_name, "start_line": 1, "end_line": 3})
             redacted_ok = (
                 st == 200
                 and st2 == 200
-                and "sk-abcdefghijklmnopqrstuvwxyz123456" not in rraw
-                and token not in rraw
+                and "sk-proj-abcdefghijklmnopqrstuvwxyz123456" not in rraw
+                and "MIIEvQIBADAN" not in rraw
                 and "[REDACTED_SECRET]" in rbody.get("content", "")
-                and "[REDACTED_GATEWAY_TOKEN]" in rbody.get("content", "")
             )
+            if is_temp:
+                st3, rbody3, rraw3 = _req(base, token, "POST", "/v1/files/read", {"path": probe_name, "start_line": 1, "end_line": 20})
+                redacted_ok = (
+                    redacted_ok
+                    and st3 == 200
+                    and token not in rraw3
+                    and "[REDACTED_GATEWAY_TOKEN]" in rbody3.get("content", "")
+                )
             check("file_read_secret_redaction", redacted_ok, f"w={st} r={st2}")
         finally:
             probe_path.unlink(missing_ok=True)
 
-        # Async job roundtrip
+        # --- 6. Async job roundtrip ---
         st, body, _ = _req(base, token, "POST", "/jobs", {"tool": "session_sync", "args": ["list", "--json"]})
         job_id = body.get("job_id", "")
         job_ok = False
@@ -183,22 +495,48 @@ def main(argv: list[str] | None = None) -> None:
                 time.sleep(0.2)
         check("async_job_roundtrip_succeeded", job_ok, f"job_id={job_id}")
 
-        # Native Windows rg.exe shim 120 KB single-line JSON guard
-        shim_exe = home_dir / "bin" / "rg.exe"
-        if sys.platform == "win32" and shim_exe.is_file():
-            with tempfile.TemporaryDirectory() as td:
-                huge = Path(td) / "huge.json"
-                huge.write_text('{"needle":"hit","pad":"' + ("a" * 120000) + '"}\n', encoding="utf-8")
-                env_rg = os.environ.copy()
-                real_rg = cfg.find_real_rg(home_dir / "bin")
-                if real_rg:
-                    env_rg["LAGK_REAL_RG_PATH"] = real_rg
-                p_rg = subprocess.run([str(shim_exe), "--json", "needle", str(huge)], env=env_rg, capture_output=True, text=True, encoding="utf-8")
-                lines = p_rg.stdout.splitlines()
-                max_len = max((len(x) for x in lines), default=0)
-                valid_json = all(json.loads(x).get("type") for x in lines) if lines else False
-                check("native_rg_shim_120kb_json_guard", p_rg.returncode == 0 and valid_json and 0 < max_len < 4096, f"rc={p_rg.returncode} max_len={max_len}")
+        # --- 7. Placeholder token startup gate ---
+        ok_ph, detail_ph = _check_placeholder_token_rejected()
+        check("placeholder_token_rejected", ok_ph, detail_ph)
 
+        # --- 8. Rightmost XFF spoof 429 + throttled valid-token recovery ---
+        test_client_ip = "203.0.113.9"
+        for i in range(10):
+            _req(
+                base,
+                token,
+                "GET",
+                "/v1/spec",
+                auth=True,
+                token_override=f"bad_token_attempt_{i:02d}_000000000000",
+                extra_headers={"X-Forwarded-For": f"198.51.100.{i + 1}, {test_client_ip}"},
+            )
+        st_429, _, _ = _req(
+            base,
+            token,
+            "GET",
+            "/v1/spec",
+            auth=True,
+            token_override="bad_token_attempt_11_000000000000",
+            extra_headers={"X-Forwarded-For": f"198.51.100.99, {test_client_ip}"},
+        )
+        time.sleep(2.1)
+        st_rec, _, _ = _req(
+            base,
+            token,
+            "GET",
+            "/v1/spec",
+            auth=True,
+            extra_headers={"X-Forwarded-For": test_client_ip},
+        )
+        check("auth_xff_spoof_429_and_recovery", st_429 == 429 and st_rec == 200, f"spoof={st_429} recovery={st_rec}")
+
+        # --- 9. Native Windows rg.exe shim 120 KB JSON guard ---
+        if sys.platform == "win32" and shim_exe.is_file():
+            ok_shim, detail_shim = _check_rg_shim(shim_exe)
+            check("native_rg_shim_120kb_json_guard", ok_shim, detail_shim)
+
+        # --- 10. Optional live Tailscale Funnel probe ---
         if args.public_url:
             pub = args.public_url.rstrip("/")
             st, body, _ = _req(pub, token, "GET", "/health", auth=True)
@@ -210,6 +548,9 @@ def main(argv: list[str] | None = None) -> None:
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 proc.kill()
+                proc.wait(timeout=3)
+        if temp_ctx is not None:
+            temp_ctx.cleanup()
 
     passed = sum(1 for _, ok, _ in results if ok)
     print(f"\nSUMMARY: {passed}/{len(results)} PASSED")

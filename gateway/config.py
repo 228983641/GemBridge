@@ -16,6 +16,17 @@ import shutil
 PACKAGE_DIR = Path(__file__).resolve().parent
 REPO_ROOT = PACKAGE_DIR.parent
 
+TOKEN_MIN_LEN = 32
+TOKEN_MIN_DISTINCT_CHARS = 12
+TOKEN_PLACEHOLDER_PREFIXES = (
+    "REPLACE_WITH_",
+    "CHANGEME",
+    "EXAMPLE",
+    "YOUR_TOKEN",
+    "PUT_YOUR_",
+    "INSERT_",
+)
+
 
 def _strip_quotes(val: str) -> str:
     v = val.strip()
@@ -44,7 +55,7 @@ def parse_env_file(path: Path) -> dict[str, str]:
     data: dict[str, str] = {}
     if not path.exists():
         return data
-    for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+    for raw in path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
         line = raw.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
@@ -64,6 +75,23 @@ def get_setting(key: str, default: str = "", *, home: Path | None = None) -> str
     if key in env_map and env_map[key].strip() != "":
         return env_map[key].strip()
     return default
+
+
+def validate_gateway_token(token: str) -> tuple[bool, str]:
+    """Enforce strong, non-placeholder Bearer token requirements."""
+    tok = (token or "").strip()
+    if not tok:
+        return False, "TASK_GATEWAY_TOKEN is missing"
+    if any(ch.isspace() or ord(ch) < 32 for ch in tok):
+        return False, "TASK_GATEWAY_TOKEN must not contain whitespace or control characters"
+    if len(tok) < TOKEN_MIN_LEN:
+        return False, f"TASK_GATEWAY_TOKEN too short (<{TOKEN_MIN_LEN} chars)"
+    upper = tok.upper()
+    if upper.startswith(TOKEN_PLACEHOLDER_PREFIXES) or "REPLACE_WITH_" in upper:
+        return False, "TASK_GATEWAY_TOKEN appears to be a public placeholder; generate a real secret via init.py --rotate-token"
+    if len(set(tok)) < TOKEN_MIN_DISTINCT_CHARS:
+        return False, f"TASK_GATEWAY_TOKEN has too little entropy (<{TOKEN_MIN_DISTINCT_CHARS} distinct chars)"
+    return True, ""
 
 
 def get_workspace_root(home: Path | None = None) -> Path:
@@ -88,45 +116,179 @@ def get_bind_port(home: Path | None = None) -> int:
     return 8787
 
 
-def find_real_rg(shim_dir: Path | None = None) -> str | None:
-    """Locate the real ripgrep binary while skipping our own shim_dir."""
-    explicit = os.environ.get("LAGK_REAL_RG_PATH", "").strip()
-    if explicit and Path(explicit).is_file():
-        return str(Path(explicit).resolve())
+def _paths_same_or_inside(candidate: Path, excluded_dir: Path) -> bool:
+    try:
+        if candidate.exists() and excluded_dir.exists() and os.path.samefile(candidate, excluded_dir):
+            return True
+    except OSError:
+        pass
+    try:
+        c_res = candidate.resolve()
+        d_res = excluded_dir.resolve()
+        c_res.relative_to(d_res)
+        return True
+    except (OSError, ValueError):
+        pass
+    try:
+        return os.path.normcase(str(candidate.resolve())) == os.path.normcase(str(excluded_dir.resolve()))
+    except OSError:
+        return False
 
-    shim_norm = os.path.normcase(str(shim_dir.resolve())) if shim_dir else ""
-    names = ("rg.exe", "rg") if os.name == "nt" else ("rg",)
-    for entry in os.environ.get("PATH", "").split(os.pathsep):
-        if not entry.strip():
-            continue
-        ep = Path(entry.strip())
+
+def _is_same_file(a: Path, b: Path) -> bool:
+    try:
+        if a.exists() and b.exists() and os.path.samefile(a, b):
+            return True
+    except OSError:
+        pass
+    try:
+        return os.path.normcase(str(a.resolve())) == os.path.normcase(str(b.resolve()))
+    except OSError:
+        return False
+
+
+def _clean_path_entry(raw_entry: str) -> str:
+    entry = raw_entry.strip()
+    if len(entry) >= 2 and entry[0] == '"' and entry[-1] == '"':
+        entry = entry[1:-1].strip()
+    else:
+        entry = entry.strip('"').strip()
+    return entry
+
+
+def find_executable_safe(
+    names: tuple[str, ...],
+    *,
+    exclude_dirs: tuple[Path, ...] = (),
+    exclude_files: tuple[Path, ...] = (),
+) -> str | None:
+    """Resolve an executable strictly from PATH, excluding CWD, quoted traps, and excluded dirs/files."""
+    norm_exclude_dirs: list[Path] = []
+    for d in exclude_dirs:
         try:
-            if shim_norm and os.path.normcase(str(ep.resolve())) == shim_norm:
-                continue
+            norm_exclude_dirs.append(d.resolve())
         except OSError:
+            norm_exclude_dirs.append(d)
+
+    norm_exclude_files: list[Path] = list(exclude_files)
+
+    for raw_entry in os.environ.get("PATH", "").split(os.pathsep):
+        entry = _clean_path_entry(raw_entry)
+        if not entry or entry in (".", "./", ".\\"):
+            continue
+        ep = Path(entry)
+        if not ep.is_absolute():
+            continue
+        if any(_paths_same_or_inside(ep, ed) for ed in norm_exclude_dirs):
             continue
         for name in names:
             cand = ep / name
-            if cand.is_file():
-                return str(cand.resolve())
+            try:
+                if not cand.is_file():
+                    continue
+                if os.name != "nt" and not os.access(cand, os.X_OK):
+                    continue
+                cand_res = cand.resolve()
+            except OSError:
+                continue
+            if any(_paths_same_or_inside(cand_res, ed) or _paths_same_or_inside(cand, ed) for ed in norm_exclude_dirs):
+                continue
+            if any(_is_same_file(cand, ef) or _is_same_file(cand_res, ef) for ef in norm_exclude_files):
+                continue
+            return str(cand_res)
+    return None
+
+
+def find_real_rg(shim_dir: Path | None = None) -> str | None:
+    """Locate the real ripgrep binary while strictly skipping our own shim_dir/binary."""
+    names = ("rg.exe", "rg") if os.name == "nt" else ("rg",)
+    exclude_dirs: tuple[Path, ...] = ()
+    shim_files: list[Path] = []
+    if shim_dir is not None:
+        try:
+            sdir = shim_dir.resolve()
+        except OSError:
+            sdir = shim_dir
+        exclude_dirs = (sdir,)
+        for nm in ("rg.exe", "rg"):
+            cand_shim = sdir / nm
+            if cand_shim.exists():
+                shim_files.append(cand_shim)
+
+    def _is_shim(cand: Path) -> bool:
+        if not exclude_dirs and not shim_files:
+            return False
+        if any(_is_same_file(cand, sf) for sf in shim_files):
+            return True
+        if any(_paths_same_or_inside(cand, ed) for ed in exclude_dirs):
+            return True
+        return False
+
+    explicit = _clean_path_entry(os.environ.get("LAGK_REAL_RG_PATH", ""))
+    if explicit:
+        exp_path = Path(explicit)
+        if exp_path.is_file() and not _is_shim(exp_path):
+            return str(exp_path.resolve())
+
+    found_in_path = find_executable_safe(
+        names,
+        exclude_dirs=exclude_dirs,
+        exclude_files=tuple(shim_files),
+    )
+    if found_in_path:
+        return found_in_path
 
     for fallback in (
         Path.home() / ".local" / "bin" / ("rg.exe" if os.name == "nt" else "rg"),
+        Path("/opt/homebrew/bin/rg"),
         Path("/usr/local/bin/rg"),
         Path("/usr/bin/rg"),
     ):
-        if fallback.is_file():
-            return str(fallback.resolve())
-    return shutil.which("rg")
+        try:
+            if fallback.is_file() and not _is_shim(fallback):
+                return str(fallback.resolve())
+        except OSError:
+            continue
 
+    cleaned_dirs: list[str] = []
+    for raw_entry in os.environ.get("PATH", "").split(os.pathsep):
+        entry = _clean_path_entry(raw_entry)
+        if not entry or entry in (".", "./", ".\\"):
+            continue
+        ep = Path(entry)
+        if not ep.is_absolute():
+            continue
+        if any(_paths_same_or_inside(ep, ed) for ed in exclude_dirs):
+            continue
+        cleaned_dirs.append(entry)
+    if cleaned_dirs:
+        which_rg = shutil.which("rg", path=os.pathsep.join(cleaned_dirs))
+        if which_rg:
+            wp = Path(which_rg)
+            if wp.is_file() and not _is_shim(wp):
+                return str(wp.resolve())
+    return None
+
+
+PEM_BEGIN_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
+PEM_END_RE = re.compile(r"-----END [A-Z0-9 ]*PRIVATE KEY-----")
+
+URI_SECRET_RE = re.compile(
+    r"\b((?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqps?|mssql|https?)://[^:\s/@\"'<>]+:)([^@\s\"'<>]{4,})(@)"
+)
 
 SECRET_PATTERNS = [
     re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"),
-    re.compile(r"Bearer\s+[A-Za-z0-9._\-]{20,}"),
+    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
+    re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._\-+/=]{20,}"),
     re.compile(r"\beyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\b"),
     re.compile(r"\bAIza[0-9A-Za-z_\-]{20,}\b"),
     re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"),
-    re.compile(r"\bsk-[A-Za-z0-9]{20,}\b"),
+    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
+    re.compile(r"\bsk-(?:proj|ant|svcacct|live|test)?[A-Za-z0-9_\-]{20,}\b"),
+    re.compile(r"\b[sr]k_(?:live|test)_[A-Za-z0-9]{16,}\b"),
+    re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
+    re.compile(r"\bxox[baprs]-[0-9A-Za-z\-]{10,}\b"),
     re.compile(r"LOCAL_SHELL_MCP_[A-Z0-9_]+=\S+"),
     re.compile(r"TASK_GATEWAY_TOKEN=\S+"),
 ]
@@ -139,6 +301,7 @@ def redact_secrets(text: str, extra_tokens: tuple[str, ...] = ()) -> str:
     for tok in extra_tokens:
         if tok and len(tok) >= 12:
             out = out.replace(tok, "[REDACTED_GATEWAY_TOKEN]")
+    out = URI_SECRET_RE.sub(r"\1[REDACTED_SECRET]\3", out)
     for pat in SECRET_PATTERNS:
         out = pat.sub("[REDACTED_SECRET]", out)
     return out

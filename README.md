@@ -7,7 +7,7 @@
 
 **English** | [简体中文](README_zh.md)
 
-> A lean, hardened local workspace gateway connecting cloud AI agents (Gemini Web / Gemini Task / Scheduled Tasks) and local coding agents (Antigravity, Claude Code, Codex, Cursor) over **Tailscale Funnel HTTPS** with **zero arbitrary shell exposure**, **async `/jobs` polling**, and **atomic SQLite cross-agent handoff**.
+> A lean, hardened local workspace gateway connecting cloud AI agents (Gemini Web / Gemini Task / Scheduled Tasks) and local coding agents (Antigravity, Claude Code, Codex, Cursor) over **Tailscale Funnel HTTPS** with **allowlisted structured tools (no arbitrary shell endpoint)**, **async `/jobs` polling**, and **atomic SQLite cross-agent handoff**.
 
 No domain purchase required. Two Python runtime dependencies (`starlette`, `uvicorn`). 5-minute setup.
 
@@ -21,11 +21,11 @@ No domain purchase required. Two Python runtime dependencies (`starlette`, `uvic
 
 ## Core Components
 
-- **`gateway/task_gateway.py`**: Loopback-only ASGI gateway with 64-hex constant-time Bearer auth, per-IP rate limiting (`10 fails / 5m -> 429`), strict path jail (blocks `..`, escaping symlinks, hardlinks, `.env*`/`*.key`/`*secret*`, and write-protected `AGENTS.md`/`ACTIVE_SESSIONS.md`), 10 allowlisted tools (`git`, `rg`, `pytest`, `python_check`, `npm_test`, `bun_test`, `go_test`, `cargo_check`, `session_sync`, `wt`), response secret redaction, and SQLite WAL async `/jobs`.
-- **`gateway/task_gateway_ctl.py`**: Cross-platform supervisor using Win32 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` + Named Mutex on Windows (zero orphaned port holders when stopping Scheduled Tasks) and `fcntl` lock + process groups on Linux/macOS.
-- **`gateway/session_sync.py` & `gateway/wt.py`**: Atomic SQLite WAL session store rendering read-only `ACTIVE_SESSIONS.md` plus collision-safe Git worktrees (`wt/<task>`) so multiple accounts or IDEs never overwrite each other's state.
-- **`native/rg_shim.c`**: Native Windows Unicode C `rg.exe` guard solving upstream `ripgrep --json` ignoring `--max-columns` (prevents Python `asyncio.StreamReader.readline()` 64 KiB crashes on minified `.json`/`.min.js`/`.jsonl` files while preserving valid JSON and exact `line`/`column` offsets).
-- **`templates/lsm-config.example.yaml` & `cloudflared.example.yml`**: Optional Track-2 templates if you also pair with `local-shell-mcp` + Cloudflare Tunnel (default-404 allowlist ingress + **`mcp_session_idle_timeout_s: 28800`** fixing 3-minute idle disconnects).
+- **`gateway/task_gateway.py`**: Loopback-only ASGI gateway with strong 64-hex constant-time Bearer auth, rightmost trusted-proxy IP rate limiting (`10 fails / 5m -> 429` with throttled valid-token recovery & audited `/health` auth checks), workspace path guardrails (blocks `..`, escaping symlinks/junctions, hardlinks, trailing-dot/ADS tricks, `.git` internals, `.env*`/`*.key`/`*secret*`, and root `AGENTS.md`/`ACTIVE_SESSIONS.md`/`CLAUDE.md`), 10 allowlisted tools (`git` with safe `-C`/`--no-pager`, `rg`, `pytest`, `python_check`, `npm_test`, `bun_test`, `go_test`, `cargo_check`, `session_sync`, `wt`) with hardened flag filters & OS/toolchain env allowlist, state-tracked secret redaction, streaming 1 MiB body cap, split sync/async concurrency semaphores, and SQLite WAL `/jobs`.
+- **`gateway/task_gateway_ctl.py`**: Cross-platform supervisor with crash stderr logging (`logs/task_gateway_stderr.log`, surfaced automatically by `status`), loopback proxy bypass (`ProxyHandler({})`), Win32 `CREATE_SUSPENDED` + Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) + Named Mutex on Windows, and `fcntl` lock + clean `SIGTERM`/`SIGINT` process-group teardown on Linux/macOS.
+- **`gateway/session_sync.py` & `gateway/wt.py`**: Atomic SQLite WAL session store rendering read-only `ACTIVE_SESSIONS.md` plus collision-safe Git worktrees (`wt/<task>` — placed in `<repo>-worktrees/<task>` for multi-repo workspaces or `.worktrees/<task>` with auto `info/exclude` when `repo == workspace_root`).
+- **`native/rg_shim.c`**: Native Windows Unicode C `rg.exe` guard with O(1)-RAM head+tail streaming and file-ID self-skip, solving upstream `ripgrep --json` ignoring `--max-columns` (prevents Python `asyncio.StreamReader.readline()` 64 KiB crashes on minified `.json`/`.min.js`/`.jsonl` files across `match`/`context`/`bytes` records).
+- **`templates/lsm-config.example.yaml` & `cloudflared.example.yml`**: Optional Track-2 templates if you also pair with `local-shell-mcp` + Cloudflare Tunnel (default-404 `/mcp(/|$)` allowlist ingress, **`protocol: http2`** avoiding QUIC/UDP drops behind proxies/firewalls, and **`mcp_session_idle_timeout_s: 28800`** fixing 3-minute idle disconnects).
 
 ---
 
@@ -69,15 +69,23 @@ python verify.py --public-url https://YOUR-HOST.YOUR-TAILNET.ts.net
 1. Open Gemini `/customize/skills` and create a pure-English Skill named **`local-architect`** using `~/.local-agent-gateway/generated/local-architect-skill.md`.
 2. In your first Gemini Task chat, paste your `TASK_GATEWAY_TOKEN` once (never store it in Skill text) and call `GET /health` + `POST /jobs`.
 
-*(Linux `systemd --user` quick snippet: set `ExecStart=/usr/bin/python3 /path/to/local-agent-gateway-kit/gateway/task_gateway_ctl.py run`, `Restart=on-failure`, `RestartSec=5`.)*
+*(Linux/macOS services: `init.py` also generates ready-to-use `systemd --user` and macOS `launchd` templates under `~/.local-agent-gateway/generated/`.)*
+
+---
+
+## Security Model
+
+1. **Trust boundary = `TASK_GATEWAY_TOKEN`**: Treat the 64-hex Bearer token as equivalent to local developer shell privilege. Because authenticated callers can edit workspace files and invoke project test runners (`pytest`, `npm_test`, `bun_test`, `go_test`, `cargo_check`, `python_check unittest`), a valid token grants code execution as your local OS user. Never commit `gateway.env`, never embed the token in Gemini Skill text, and run `task_gateway_ctl.py rotate-token` immediately if leaked.
+2. **Workspace guardrails != multi-tenant sandbox**: The path jail, `.git`/secret exclusions, flag filters, and secret redaction are defense-in-depth guardrails against accidental agent drift and casual exfiltration for *your own trusted agents*. If you need hard isolation against untrusted token holders or untrusted repositories, run the gateway inside a container, VM, or dedicated low-privilege OS user.
+3. **Zero-code-execution isolation**: True read-only or no-code-execution isolation requires disabling mutating/test-runner endpoints or executing runners inside an OS-level sandbox/container.
 
 ---
 
 ## 5 Battle-Tested Pitfalls Already Fixed Here
-1. **Control-Plane Isolation**: Never store `.env` or MCP state inside `workspace_root`; `init.py` refuses it by default.
-2. **Windows Orphan Process Trees**: Pure Python + `pythonw.exe` + Win32 Job Object avoids both Defender false positives on hidden `.ps1` scripts and leaked child processes holding port `8787`.
-3. **`rg --json` 64 KiB Pipe Crash**: `native/rg_shim.c` safely truncates >32 KiB lines into valid ripgrep JSON in <1 ms.
-4. **3-Minute MCP Idle Disconnects**: `templates/lsm-config.example.yaml` raises `mcp_session_idle_timeout_s` from `180` to `28800` (8 hours).
+1. **Control-Plane Isolation**: Never store `.env` or MCP state inside `workspace_root` (or vice versa); `init.py` blocks both directions and enforces locale-safe SID/POSIX ACLs.
+2. **Windows Orphan Process Trees & Hidden Crash Logs**: Pure Python + `pythonw.exe` + Win32 Job Object (`CREATE_SUSPENDED`) avoids hidden `.ps1` Defender false positives and leaked port `8787` holders, while `logs/task_gateway_stderr.log` surfaces startup failures immediately via `status`.
+3. **`rg --json` 64 KiB Pipe Crash**: `native/rg_shim.c` safely truncates >32 KiB `match`/`context`/`bytes` lines into valid ripgrep JSON in O(1) RAM.
+4. **MCP Idle Disconnects & QUIC Drops**: `templates/lsm-config.example.yaml` raises `mcp_session_idle_timeout_s` from `180` to `28800` (8 hours), and `templates/cloudflared.example.yml` pins **`protocol: http2`** over TCP to prevent QUIC/UDP tunnel stalls.
 5. **Cloud DLP Prompts & Skill Scanner Quirks**: Keep interactive `@Local Shell Mcp` sessions strictly on read-only MCP tools (recommended split: 21 read-only Always Allow / 26 mutating Always Ask) and reserve `Task-Gateway` for pure-cloud & Scheduled Tasks, using pure-English Skill naming (`local-architect`).
 
 ## License

@@ -3,7 +3,8 @@
 Git Worktree Multi-Agent Parallel Helper (wt.py)
 
 Creates collision-safe isolated worktrees under:
-  <repo_parent>/<repo_name>-worktrees/<sanitized_task>
+  - <repo_parent>/<repo_name>-worktrees/<sanitized_task> (multi-repo workspace)
+  - <WORKSPACE_ROOT>/.worktrees/<sanitized_task> (when repo == WORKSPACE_ROOT)
 with branch name:
   wt/<sanitized_task>
 
@@ -52,13 +53,81 @@ WIN_RESERVED_NAMES = frozenset(
 )
 
 
+def _is_gateway_mode() -> bool:
+    return os.environ.get("LAGK_GATEWAY_MODE", "").strip() == "1"
+
+
+def _is_within(path: Path, root: Path) -> bool:
+    try:
+        path.resolve(strict=False).relative_to(root.resolve(strict=False))
+        return True
+    except ValueError:
+        return False
+
+
+def _same_path(a: Path, b: Path) -> bool:
+    return os.path.normcase(str(a.resolve(strict=False))) == os.path.normcase(str(b.resolve(strict=False)))
+
+
+def _resolve_git_exe() -> str:
+    """Resolve git executable strictly from PATH while excluding CWD and WORKSPACE_ROOT."""
+    ws_root = WORKSPACE_ROOT.resolve()
+    explicit = os.environ.get("LAGK_GIT_EXE", "").strip()
+    if explicit:
+        ep = Path(explicit)
+        if ep.is_file() and not _is_within(ep, ws_root):
+            return str(ep.resolve())
+
+    ws_norm = os.path.normcase(str(ws_root))
+    cwd_resolved = Path.cwd().resolve()
+    cwd_in_ws = _is_within(cwd_resolved, ws_root)
+    cwd_norm = os.path.normcase(str(cwd_resolved))
+    names = ("git.exe", "git") if os.name == "nt" else ("git",)
+
+    for raw_entry in os.environ.get("PATH", "").split(os.pathsep):
+        entry = raw_entry.strip().strip('"').strip()
+        if not entry or entry in (".", "./", ".\\"):
+            continue
+        try:
+            ed = Path(entry).expanduser().resolve()
+        except OSError:
+            continue
+        ed_norm = os.path.normcase(str(ed))
+        if ed_norm == ws_norm or ed_norm.startswith(ws_norm + os.sep):
+            continue
+        if cwd_in_ws and ed_norm == cwd_norm:
+            continue
+        for name in names:
+            cand = ed / name
+            if cand.is_file():
+                return str(cand.resolve())
+
+    for fallback in (Path("/usr/bin/git"), Path("/usr/local/bin/git")):
+        if fallback.is_file():
+            return str(fallback)
+    raise FileNotFoundError("git executable not found on PATH (outside workspace/CWD)")
+
+
+def _git_subprocess_env(target_path: Path | None = None) -> dict[str, str]:
+    env = os.environ.copy()
+    env["NoDefaultCurrentDirectoryInExePath"] = "1"
+    ws_root = WORKSPACE_ROOT.resolve()
+    ws_parent = ws_root.parent
+    if ws_parent != ws_root and (_is_gateway_mode() or (target_path is not None and _is_within(target_path, ws_root))):
+        env["GIT_CEILING_DIRECTORIES"] = str(ws_parent)
+    return env
+
+
 def run_git(repo: Path, args: list[str], check: bool = True) -> subprocess.CompletedProcess:
+    git_exe = _resolve_git_exe()
     proc = subprocess.run(
-        ["git", "-c", "core.quotepath=false", "-C", str(repo), *args],
+        [git_exe, "--no-pager", "-c", "core.quotepath=false", "-c", "protocol.ext.allow=never", "-C", str(repo), *args],
         capture_output=True,
         text=True,
         encoding="utf-8",
         errors="replace",
+        env=_git_subprocess_env(repo),
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     if check and proc.returncode != 0:
         msg = (proc.stderr or proc.stdout).strip()
@@ -68,9 +137,20 @@ def run_git(repo: Path, args: list[str], check: bool = True) -> subprocess.Compl
 
 def resolve_repo(repo_arg: str) -> Path:
     """Resolve main repository root via --git-common-dir even from a worktree or subdir."""
-    p = Path(repo_arg)
-    if not p.is_absolute():
-        p = WORKSPACE_ROOT / repo_arg
+    if not isinstance(repo_arg, str) or "\x00" in repo_arg or not repo_arg.strip():
+        raise ValueError("Invalid repository path")
+    raw = repo_arg.strip()
+    ws_root = WORKSPACE_ROOT.resolve()
+    if Path(raw).is_absolute():
+        p = Path(raw)
+    else:
+        cwd_res = Path.cwd().resolve()
+        if _is_within(cwd_res, ws_root) and (cwd_res / raw).exists():
+            p = cwd_res / raw
+        else:
+            p = ws_root / raw
+    if _is_gateway_mode() and not _is_within(p, ws_root):
+        raise PermissionError(f"Repository path escapes workspace root: {repo_arg}")
     p = p.resolve()
     if not p.exists():
         raise FileNotFoundError(f"Path not found: {p}")
@@ -91,10 +171,14 @@ def resolve_repo(repo_arg: str) -> Path:
         common_dir = common_dir.resolve()
 
     if common_dir.name.lower() == ".git":
-        return common_dir.parent
+        repo_root = common_dir.parent
+    else:
+        top = run_git(p, ["rev-parse", "--show-toplevel"]).stdout.strip()
+        repo_root = Path(top).resolve()
 
-    top = run_git(p, ["rev-parse", "--show-toplevel"]).stdout.strip()
-    return Path(top).resolve()
+    if _is_gateway_mode() and not _is_within(repo_root, ws_root):
+        raise PermissionError(f"Resolved repository root escapes workspace root: {repo_arg}")
+    return repo_root
 
 
 def _is_win_reserved(name: str) -> bool:
@@ -142,11 +226,13 @@ def sanitize_task(name: str) -> str:
         raise ValueError(f"Invalid sanitized task slug: {slug!r} (from {name!r})")
 
     chk = subprocess.run(
-        ["git", "check-ref-format", "--branch", f"wt/{slug}"],
+        [_resolve_git_exe(), "check-ref-format", "--branch", f"wt/{slug}"],
         capture_output=True,
         text=True,
         encoding="utf-8",
         errors="replace",
+        env=_git_subprocess_env(),
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     if chk.returncode != 0:
         raise ValueError(
@@ -156,7 +242,35 @@ def sanitize_task(name: str) -> str:
 
 
 def worktree_dir(repo: Path, task: str) -> Path:
-    return repo.parent / f"{repo.name}-worktrees" / task
+    ws_root = WORKSPACE_ROOT.resolve()
+    repo_res = repo.resolve()
+    if _same_path(repo_res, ws_root):
+        target = ws_root / ".worktrees" / task
+    else:
+        target = repo_res.parent / f"{repo_res.name}-worktrees" / task
+    if _is_gateway_mode() and not _is_within(target, ws_root):
+        raise PermissionError(f"Worktree target escapes workspace root: {target}")
+    return target
+
+
+def _ensure_worktrees_excluded(repo: Path) -> None:
+    """Idempotently add `.worktrees/` to repo-local info/exclude (keeps git status clean without touching .gitignore)."""
+    proc = run_git(repo, ["rev-parse", "--git-path", "info/exclude"], check=False)
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return
+    excl_raw = proc.stdout.strip()
+    excl_path = Path(excl_raw) if Path(excl_raw).is_absolute() else (repo / excl_raw)
+    try:
+        excl_path.parent.mkdir(parents=True, exist_ok=True)
+        existing = excl_path.read_text(encoding="utf-8", errors="replace") if excl_path.exists() else ""
+        lines = {ln.strip() for ln in existing.splitlines()}
+        if lines & {".worktrees", ".worktrees/", "/.worktrees", "/.worktrees/"}:
+            return
+        prefix = "\n" if existing and not existing.endswith("\n") else ""
+        with open(excl_path, "a", encoding="utf-8", newline="\n") as fh:
+            fh.write(f"{prefix}.worktrees/\n")
+    except OSError:
+        pass
 
 
 def _norm_path(p: Path) -> str:
@@ -178,12 +292,10 @@ def list_registered_worktrees(repo: Path) -> list[dict[str, str]]:
 
 
 def _is_path_accessible(target: Path) -> bool:
-    for root in (WORKSPACE_ROOT, *ALLOWED_EXTRA_DIRS):
-        try:
-            target.resolve().relative_to(root)
+    roots = (WORKSPACE_ROOT,) if _is_gateway_mode() else (WORKSPACE_ROOT, *ALLOWED_EXTRA_DIRS)
+    for root in roots:
+        if _is_within(target, root):
             return True
-        except ValueError:
-            continue
     return False
 
 
@@ -237,8 +349,17 @@ def cmd_create(args: argparse.Namespace) -> None:
         )
 
     target.parent.mkdir(parents=True, exist_ok=True)
-    base = args.base
-    if not base:
+    if _same_path(repo, WORKSPACE_ROOT):
+        _ensure_worktrees_excluded(repo)
+
+    base = args.base.strip() if isinstance(args.base, str) else None
+    if base:
+        if base.startswith("-") or "\x00" in base:
+            raise ValueError(f"Invalid base ref (cannot start with '-'): {base!r}")
+        chk_base = run_git(repo, ["rev-parse", "--verify", "--end-of-options", f"{base}^{{commit}}"], check=False)
+        if chk_base.returncode != 0:
+            raise ValueError(f"Invalid base commit/branch: {base!r}")
+    else:
         base = run_git(repo, ["rev-parse", "--abbrev-ref", "HEAD"]).stdout.strip()
         if base == "HEAD":
             base = run_git(repo, ["rev-parse", "HEAD"]).stdout.strip()
@@ -250,7 +371,7 @@ def cmd_create(args: argparse.Namespace) -> None:
         run_git(repo, ["worktree", "add", "-b", branch, str(target), base])
 
     try:
-        prompt_path = str(target.resolve().relative_to(WORKSPACE_ROOT))
+        prompt_path = target.resolve().relative_to(WORKSPACE_ROOT.resolve()).as_posix()
     except ValueError:
         prompt_path = str(target.resolve())
 
