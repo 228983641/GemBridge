@@ -188,12 +188,14 @@ jobs:
               # Full isolated verify.py security & UX regression suite
               ver = subprocess.run(
                   [sys.executable, str(repo / "verify.py"), "--home", str(home), "--spawn-temp"],
-                  check=True,
                   capture_output=True,
                   text=True,
                   encoding="utf-8",
               )
               print(ver.stdout)
+              if ver.stderr:
+                  print(ver.stderr, file=sys.stderr)
+              assert ver.returncode == 0, f"verify.py failed with rc={ver.returncode}"
               m = re.search(r"SUMMARY:\s*(\d+)/(\d+)\s+PASSED", ver.stdout)
               assert m, f"Missing SUMMARY in verify.py output:\n{ver.stdout}"
               passed, total = int(m.group(1)), int(m.group(2))

@@ -1773,8 +1773,11 @@ def _build_shell_argv(command: str) -> list[str]:
         raise ValueError(f"invalid shell command (max {MAX_SHELL_COMMAND_CHARS} chars, no NUL bytes)")
     if os.name == "nt":
         ps_bin = _find_safe_exec(("powershell.exe", "pwsh.exe"), "powershell")
-        utf8_prefix = "$OutputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n"
-        return [ps_bin, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", utf8_prefix + command]
+        utf8_prefix = (
+            "$OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
+            "try { [Console]::OutputEncoding = $OutputEncoding } catch { $Error.Clear() }\n"
+        )
+        return [ps_bin, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", utf8_prefix + command]
     sh_bin = _find_safe_exec(("bash", "sh"), "shell")
     return [sh_bin, "-c", command]
 

@@ -898,6 +898,7 @@ def _check_opt_in_shell_mode(workspace_root: Path) -> tuple[bool, str]:
                     "/mcp",
                     body_bytes=json.dumps(payload).encode("utf-8"),
                     headers={"Content-Type": "application/json", "Authorization": f"Bearer {tok}"},
+                    timeout=25.0,
                 )
                 return st, (json.loads(raw) if raw.strip() else {})
 
@@ -944,7 +945,7 @@ def _check_opt_in_shell_mode(workspace_root: Path) -> tuple[bool, str]:
             if st_j != 200 or not jid:
                 return False, f"async_shell_submit={st_j} {b_j}"
             jobj: dict = {}
-            for _ in range(40):
+            for _ in range(75):
                 _, b_js = _mcp({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "job_status", "arguments": {"job_id": jid}}})
                 jobj = (b_js.get("result", {}).get("structuredContent") or {}).get("job") or {}
                 if jobj.get("status") in ("succeeded", "failed", "timed_out", "cancelled"):
