@@ -474,22 +474,45 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--install-service", action="store_true", help="Register Windows Scheduled Task (or show Unix service install commands)")
     parser.add_argument("--task-name", default="LAGK-Task-Gateway", help="Windows Scheduled Task name")
     parser.add_argument("--copy-token", action="store_true", help="Copy TASK_GATEWAY_TOKEN directly to clipboard")
+    parser.add_argument("--allow-self-workspace", action="store_true", help="Allow pointing --workspace at local-agent-gateway-kit itself")
     args = parser.parse_args(argv)
 
     default_home = str((Path.home() / ".local-agent-gateway").resolve())
-    default_ws = str(Path.cwd().resolve())
+    cwd_res = Path.cwd().resolve()
+    cwd_is_repo = os.path.normcase(str(cwd_res)) == os.path.normcase(str(REPO_ROOT.resolve()))
+    default_ws = "" if cwd_is_repo else str(cwd_res)
     default_url = _detect_tailscale_url() or "https://YOUR-HOST.YOUR-TAILNET.ts.net"
 
     if args.non_interactive:
         home_raw = _reject_control_chars("--home", args.home or default_home)
-        ws_raw = _reject_control_chars("--workspace", args.workspace or default_ws)
+        if not args.workspace.strip():
+            raise SystemExit(
+                "[ACTION REQUIRED] No --workspace folder specified.\n"
+                "Do NOT default to local-agent-gateway-kit itself.\n"
+                "Ask the user which local code folder this gateway should act on:\n"
+                "  - Single project folder (strictest isolation): e.g. D:\\Projects\\my-app or ~/code/my-app\n"
+                "  - Multi-project parent folder (multiple repos): e.g. D:\\Projects or ~/code\n"
+                'Then re-run: python init.py --non-interactive --workspace "<USER_CHOSEN_FOLDER>"'
+            )
+        ws_raw = _reject_control_chars("--workspace", args.workspace)
         funnel_url = _reject_control_chars("--funnel-url", (args.funnel_url or default_url).strip().rstrip("/"))
         port = _validate_port(args.port)
         lsm_url = _reject_control_chars("--lsm-url", args.lsm_url.strip().rstrip("/"))
     else:
         print("=== local-agent-gateway-kit Setup Wizard ===\n")
         home_raw = _reject_control_chars("home", _prompt("1. Isolated control-plane dir (outside workspace)", args.home or default_home))
-        ws_raw = _reject_control_chars("workspace", _prompt("2. Code workspace root (hard-jailed)", args.workspace or default_ws))
+        ws_default = args.workspace.strip() or default_ws
+        while True:
+            if ws_default:
+                ws_in = _prompt("2. Target code folder to expose (single project or multi-project root)", ws_default)
+            else:
+                ws_in = input(
+                    "2. Target code folder to expose (single project e.g. D:\\Projects\\my-app, or parent dir e.g. D:\\Projects): "
+                ).strip()
+            if ws_in:
+                ws_raw = _reject_control_chars("workspace", ws_in)
+                break
+            print("   Please enter the code folder path you want agents to access (not local-agent-gateway-kit itself).")
         funnel_url = _reject_control_chars("funnel-url", _prompt("3. Tailscale Funnel HTTPS URL", args.funnel_url or default_url).rstrip("/"))
         port = _validate_port(_prompt("4. Local loopback port", str(args.port)))
         lsm_url = _reject_control_chars("--lsm-url", args.lsm_url.strip().rstrip("/"))
@@ -497,6 +520,18 @@ def main(argv: list[str] | None = None) -> None:
     _reject_control_chars("--task-name", args.task_name)
     home_dir = Path(home_raw).expanduser().resolve()
     workspace_root = Path(ws_raw).expanduser().resolve()
+
+    if workspace_root == workspace_root.parent or workspace_root == Path.home().resolve():
+        raise SystemExit(
+            f"[ERROR] Refusing to expose filesystem root or user home directory ({workspace_root}) as workspace root. "
+            "Pick a dedicated code project or projects parent directory instead."
+        )
+    if not args.allow_self_workspace and os.path.normcase(str(workspace_root)) == os.path.normcase(str(REPO_ROOT.resolve())):
+        raise SystemExit(
+            f"[ACTION REQUIRED] Target --workspace ({workspace_root}) points to local-agent-gateway-kit itself.\n"
+            "Ask the user which of THEIR code project folders should be exposed (e.g. D:\\Projects\\my-app or ~/code),\n"
+            "then re-run with --workspace \"<USER_CHOSEN_FOLDER>\" (or pass --allow-self-workspace if intentional)."
+        )
 
     if home_dir == home_dir.parent or home_dir == Path.home().resolve():
         raise SystemExit(

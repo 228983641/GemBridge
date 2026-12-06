@@ -69,6 +69,18 @@ jobs:
               ws = root / "workspace"
               ws.mkdir(parents=True, exist_ok=True)
 
+              # Guardrail checks: non-interactive without --workspace and self-workspace must prompt agent/user
+              no_ws = subprocess.run(
+                  [sys.executable, str(repo / "init.py"), "--non-interactive", "--home", str(home)],
+                  capture_output=True, text=True, encoding="utf-8",
+              )
+              assert no_ws.returncode != 0 and "[ACTION REQUIRED]" in (no_ws.stderr + no_ws.stdout)
+              self_ws = subprocess.run(
+                  [sys.executable, str(repo / "init.py"), "--non-interactive", "--home", str(home), "--workspace", str(repo)],
+                  capture_output=True, text=True, encoding="utf-8",
+              )
+              assert self_ws.returncode != 0 and "[ACTION REQUIRED]" in (self_ws.stderr + self_ws.stdout)
+
               init_res = subprocess.run(
                   [
                       sys.executable, str(repo / "init.py"),

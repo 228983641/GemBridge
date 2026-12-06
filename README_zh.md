@@ -31,45 +31,55 @@
 
 ## 5 分钟快速上手
 
-### 环境前提
+### 方式 A：直接交给你的 AI Agent 自动安装（推荐）
+把本仓库链接贴给 **Antigravity / Claude Code / Codex / Cursor**，直接说：
+> 「帮我安装并验证 `local-agent-gateway-kit`。」
+
+仓库内置了 [`AGENTS.md`](AGENTS.md) 安装约定与 `init.py` 代码级护栏，Agent 在配置前会**自动停下来询问你希望开放哪一个代码文件夹（`--workspace`）**，绝不会私自猜目录或误绑到 `local-agent-gateway-kit` 自身、用户主目录或桌面。
+
+### 方式 B：手动命令行安装
+
+#### 环境前提
 - Python 3.11+、`git`、`ripgrep` (`rg`)
-- 已登录 [Tailscale](https://tailscale.com/) 并在控制台开启 **MagicDNS**、**HTTPS Certificates** 与 **Funnel**
+- 已登录 [Tailscale](https://tailscale.com/)（首次执行 `tailscale funnel --bg 8787` 时，CLI 会自动给出一个网页链接，点一下即可一键开启 Funnel）
 - *（Windows 可选）* MinGW-w64 `gcc`，供 `init.py` 自动编译 `native/rg_shim.c`
 
-### 1. 克隆、安装与一键初始化
+#### 1. 克隆、安装并指定作用的代码目录
 ```bash
 git clone https://github.com/mingzi206-gh/local-agent-gateway-kit.git
 cd local-agent-gateway-kit
 pip install -r requirements.txt
 
-# 交互式向导（或使用 --non-interactive --workspace /path/to/code --funnel-url https://...）
-python init.py
+# 指向单个项目目录（如 D:\Projects\my-app，隔离最严）或多项目总目录（如 D:\Projects）
+python init.py --workspace /path/to/your/code
 ```
 
 `init.py` 会在工作区外自动创建隔离控制面（默认 `~/.local-agent-gateway`），生成 64 位十六进制随机 `TASK_GATEWAY_TOKEN` 并收紧文件权限（Windows `icacls` / Linux `chmod 600`），检测到 `gcc` 时自动编译 `bin/rg.exe`，并输出一份可直接粘贴且不含裸 Token 的纯英文 Gemini Skill 模板（`~/.local-agent-gateway/generated/local-architect-skill.md`）。
 
-### 2. 运行安全与端到端自检
+*（提示：以后想切换作用的文件夹，直接重跑 `python init.py --workspace <新目录>` 即可，原有 Token 会自动保留；加 `--copy-token` 可直接把 Token 复制到剪贴板，或自行打开 `~/.local-agent-gateway/gateway.env` 查看。）*
+
+#### 2. 运行安全与端到端自检
 ```bash
 python verify.py --spawn-temp
 ```
 
-### 3. 启动守护服务并开启 Tailscale Funnel
+#### 3. 启动守护服务并开启 Tailscale Funnel
 ```bash
-# 启动本地网关（Windows 可在 init.py 传入 --install-service 一键注册开机计划任务）
+# 终端 1：前台运行网关（Windows 可在 init.py 传入 --install-service 注册后台常驻；Linux/macOS 可用 generated/ 下自动生成的 systemd/launchd 文件）
 python gateway/task_gateway_ctl.py run
 
-# 将本地 8787 暴露为永久 HTTPS 端点
+# 终端 2：另开终端将本地 8787 暴露为永久 HTTPS 端点
 tailscale funnel --bg 8787
 
 # 验证公网 Funnel HTTPS 连通性与鉴权
 python verify.py --public-url https://YOUR-HOST.YOUR-TAILNET.ts.net
 ```
 
-### 4. 接入 Gemini Task / 定时任务
+#### 4. 接入 Gemini Task / 定时任务
 1. 打开 Gemini `/customize/skills`，用生成的 `~/.local-agent-gateway/generated/local-architect-skill.md` 新建纯英文名称 Skill **`local-architect`**。
-2. 首次在云端会话中发送一次 `TASK_GATEWAY_TOKEN`（切勿写进 Skill 正文），随后即可直接调用 `GET /health` 与 `POST /jobs`。
+2. 从 `~/.local-agent-gateway/gateway.env` 复制 `TASK_GATEWAY_TOKEN`（或用 `python init.py --workspace ... --copy-token`），首次在云端会话中发送一次（切勿写进 Skill 正文），随后即可直接调用 `GET /health` 与 `POST /jobs`。
 
-*（Linux / macOS 常驻服务：`init.py` 会在 `~/.local-agent-gateway/generated/` 下自动生成可直接启用的 `systemd --user` 与 macOS `launchd` 服务模板。）*
+*（作用范围说明：本网关只操作你选定的 `--workspace` 目录内的代码文件与 10 个白名单开发工具，不含任何桌面 GUI、截屏或键鼠控制能力。）*
 
 ---
 

@@ -31,45 +31,55 @@ No domain purchase required. Two Python runtime dependencies (`starlette`, `uvic
 
 ## 5-Minute Quickstart
 
-### Prerequisites
+### Option A: Let Your AI Agent Install It (Recommended)
+Paste this repository URL into **Antigravity / Claude Code / Codex / Cursor** and say:
+> *"Install and verify `local-agent-gateway-kit` for me."*
+
+The repo ships an [`AGENTS.md`](AGENTS.md) setup contract and a hard guardrail in `init.py` that automatically makes your agent **ask which code folder (`--workspace`) you want to expose** before configuring anything (never guessing or exposing `local-agent-gateway-kit` itself, `~`, or your desktop).
+
+### Option B: Manual Setup
+
+#### Prerequisites
 - Python 3.11+, `git`, `ripgrep` (`rg`)
-- [Tailscale](https://tailscale.com/) signed in with **MagicDNS**, **HTTPS Certificates**, and **Funnel** enabled
+- [Tailscale](https://tailscale.com/) signed in (running `tailscale funnel --bg 8787` prints a one-click web URL to enable Funnel if not enabled yet)
 - *(Optional on Windows)* MinGW-w64 `gcc` to auto-compile `native/rg_shim.c`
 
-### 1. Clone, Install & Initialize
+#### 1. Clone, Install & Choose Your Target Code Folder
 ```bash
 git clone https://github.com/mingzi206-gh/local-agent-gateway-kit.git
 cd local-agent-gateway-kit
 pip install -r requirements.txt
 
-# Interactive wizard (or pass --non-interactive --workspace /path/to/code --funnel-url https://...)
-python init.py
+# Point --workspace at ONE project folder (e.g. ~/code/my-app) or a multi-project folder (e.g. ~/code)
+python init.py --workspace /path/to/your/code
 ```
 
 `init.py` creates an isolated control plane outside your workspace (`~/.local-agent-gateway`), generates a 64-hex `TASK_GATEWAY_TOKEN` with tight ACL (`icacls` / `chmod 600`), compiles `bin/rg.exe` if `gcc` is present, and renders a ready-to-paste pure-English Gemini Skill at `~/.local-agent-gateway/generated/local-architect-skill.md` (with zero raw token embedded).
 
-### 2. Run the Security & E2E Self-Test
+*(Tip: To switch target folders later, re-run `python init.py --workspace /path/to/new/code` — your existing token is preserved automatically. Pass `--copy-token` to copy `TASK_GATEWAY_TOKEN` straight to your clipboard, or read it from `~/.local-agent-gateway/gateway.env`.)*
+
+#### 2. Run the Security & E2E Self-Test
 ```bash
 python verify.py --spawn-temp
 ```
 
-### 3. Run Service & Enable Tailscale Funnel
+#### 3. Run Service & Enable Tailscale Funnel
 ```bash
-# Start gateway (Windows: pass --install-service to init.py to register a Task Scheduler job)
+# Terminal 1: start gateway in foreground (or pass --install-service to init.py on Windows / use generated systemd/launchd files on Linux/macOS)
 python gateway/task_gateway_ctl.py run
 
-# Expose permanent HTTPS endpoint -> 127.0.0.1:8787
+# Terminal 2: expose permanent HTTPS endpoint -> 127.0.0.1:8787
 tailscale funnel --bg 8787
 
 # Verify live public HTTPS endpoint
 python verify.py --public-url https://YOUR-HOST.YOUR-TAILNET.ts.net
 ```
 
-### 4. Connect Gemini Task / Scheduled Tasks
+#### 4. Connect Gemini Task / Scheduled Tasks
 1. Open Gemini `/customize/skills` and create a pure-English Skill named **`local-architect`** using `~/.local-agent-gateway/generated/local-architect-skill.md`.
-2. In your first Gemini Task chat, paste your `TASK_GATEWAY_TOKEN` once (never store it in Skill text) and call `GET /health` + `POST /jobs`.
+2. Copy `TASK_GATEWAY_TOKEN` privately from `~/.local-agent-gateway/gateway.env` (or via `python init.py --workspace ... --copy-token`), paste it once in your first Gemini Task chat (never store it in Skill text), and call `GET /health` + `POST /jobs`.
 
-*(Linux/macOS services: `init.py` also generates ready-to-use `systemd --user` and macOS `launchd` templates under `~/.local-agent-gateway/generated/`.)*
+*(Scope note: this gateway only touches files and 10 allowlisted dev tools inside your chosen `--workspace` folder — it has zero desktop GUI, screen, mouse, or keyboard control.)*
 
 ---
 
