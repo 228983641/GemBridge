@@ -696,6 +696,9 @@ def _safe_subprocess_env(*, for_internal_tool: bool = False) -> dict[str, str]:
     env["PYTHONIOENCODING"] = "utf-8"
     env["TASK_GATEWAY_WORKSPACE_ROOT"] = str(WORKSPACE_ROOT)
     env["NoDefaultCurrentDirectoryInExePath"] = "1"
+    if os.name == "nt":
+        env["POWERSHELL_UPDATECHECK"] = "Off"
+        env["POWERSHELL_TELEMETRY_OPTOUT"] = "1"
     if WORKSPACE_ROOT.parent != WORKSPACE_ROOT:
         env["GIT_CEILING_DIRECTORIES"] = str(WORKSPACE_ROOT.parent.resolve())
 
@@ -1772,12 +1775,28 @@ def _build_shell_argv(command: str) -> list[str]:
     if "\x00" in command or len(command) > MAX_SHELL_COMMAND_CHARS:
         raise ValueError(f"invalid shell command (max {MAX_SHELL_COMMAND_CHARS} chars, no NUL bytes)")
     if os.name == "nt":
-        ps_bin = _find_safe_exec(("powershell.exe", "pwsh.exe"), "powershell")
-        utf8_prefix = (
+        ps_bin = (
+            cfg.find_executable_safe(("powershell.exe",), exclude_dirs=(WORKSPACE_ROOT,))
+            or _find_safe_exec(("pwsh.exe", "powershell.exe"), "powershell")
+        )
+        script = (
             "$OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
             "try { [Console]::OutputEncoding = $OutputEncoding } catch { $Error.Clear() }\n"
+            + command
         )
-        return [ps_bin, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", utf8_prefix + command]
+        encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+        return [
+            ps_bin,
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-InputFormat",
+            "None",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-EncodedCommand",
+            encoded,
+        ]
     sh_bin = _find_safe_exec(("bash", "sh"), "shell")
     return [sh_bin, "-c", command]
 

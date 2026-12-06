@@ -957,7 +957,10 @@ def _check_opt_in_shell_mode(workspace_root: Path) -> tuple[bool, str]:
             return True, f"spec+consent_disclosure+15tools+env_clean+redact+cwd_jail+async_job({jid})"
         finally:
             if proc is not None:
-                proc.terminate()
+                if os.name == "nt":
+                    subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True, creationflags=CREATE_NO_WINDOW)
+                else:
+                    proc.terminate()
                 try:
                     proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:
