@@ -1,0 +1,124 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  verify:
+    name: E2E (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python dependencies
+        shell: bash
+        run: python -m pip install --upgrade pip && pip install -r requirements.txt
+
+      - name: Ensure ripgrep (Ubuntu)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y ripgrep
+
+      - name: Ensure ripgrep (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command rg -ErrorAction SilentlyContinue)) {
+            choco install ripgrep --no-progress -y
+          }
+          rg --version
+
+      - name: Compile check, cold-start init, verify.py, and session/worktree E2E
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json, os, py_compile, subprocess, sys, tempfile
+          from pathlib import Path
+
+          repo = Path.cwd()
+          for p in sorted([repo / "init.py", repo / "verify.py", *(repo / "gateway").glob("*.py")]):
+              py_compile.compile(str(p), doraise=True)
+
+          with tempfile.TemporaryDirectory(prefix="lagk_ci_") as td:
+              root = Path(td)
+              home = root / "home"
+              ws = root / "workspace"
+              ws.mkdir(parents=True, exist_ok=True)
+
+              init_res = subprocess.run(
+                  [
+                      sys.executable, str(repo / "init.py"),
+                      "--non-interactive",
+                      "--home", str(home),
+                      "--workspace", str(ws),
+                      "--funnel-url", "https://ci-demo.taildemo.ts.net",
+                      "--port", "18791",
+                  ],
+                  check=True,
+                  capture_output=True,
+                  text=True,
+                  encoding="utf-8",
+              )
+              summary = json.loads(init_res.stdout.split("\n\nNext steps:")[0])
+              assert summary["ok"] is True
+              assert summary["token_status"] == "generated_64hex"
+              if sys.platform == "win32":
+                  assert summary["rg_shim"]["compiled"] is True, summary["rg_shim"]
+
+              subprocess.run(
+                  [sys.executable, str(repo / "gateway" / "task_gateway_ctl.py"), "status", "--home", str(home)],
+                  check=True,
+              )
+
+              ver = subprocess.run(
+                  [sys.executable, str(repo / "verify.py"), "--home", str(home), "--spawn-temp"],
+                  check=True,
+                  capture_output=True,
+                  text=True,
+                  encoding="utf-8",
+              )
+              print(ver.stdout)
+              expected = "14/14 PASSED" if sys.platform == "win32" else "13/13 PASSED"
+              assert expected in ver.stdout, f"Expected {expected}, got:\n{ver.stdout}"
+
+              env = os.environ.copy()
+              env["LAGK_HOME"] = str(home)
+              env["LAGK_ENV_FILE"] = str(home / "gateway.env")
+              env["TASK_GATEWAY_WORKSPACE_ROOT"] = str(ws)
+
+              demo = ws / "demo-repo"
+              demo.mkdir()
+              subprocess.run(["git", "init"], cwd=str(demo), check=True)
+              subprocess.run(["git", "config", "user.name", "ci"], cwd=str(demo), check=True)
+              subprocess.run(["git", "config", "user.email", "ci@example.com"], cwd=str(demo), check=True)
+              (demo / "README.md").write_text("# demo\n", encoding="utf-8")
+              subprocess.run(["git", "add", "."], cwd=str(demo), check=True)
+              subprocess.run(["git", "commit", "-m", "init"], cwd=str(demo), check=True)
+
+              st = subprocess.run(
+                  [sys.executable, str(repo / "gateway" / "session_sync.py"), "start", "ci smoke", "--project", "demo-repo", "--actor", "ci"],
+                  env=env, check=True, capture_output=True, text=True, encoding="utf-8",
+              )
+              sid = json.loads(st.stdout)["session_id"]
+              subprocess.run([sys.executable, str(repo / "gateway" / "wt.py"), "create", "demo-repo", "ci-task", "--session", sid], env=env, check=True)
+              subprocess.run([sys.executable, str(repo / "gateway" / "wt.py"), "list", "demo-repo"], env=env, check=True)
+              subprocess.run([sys.executable, str(repo / "gateway" / "session_sync.py"), "report", sid, "verified", "--next", "finish"], env=env, check=True)
+              subprocess.run([sys.executable, str(repo / "gateway" / "session_sync.py"), "resume", "--latest", "--brief"], env=env, check=True)
+              subprocess.run([sys.executable, str(repo / "gateway" / "wt.py"), "clean", "demo-repo", "ci-task", "--session", sid], env=env, check=True)
+              subprocess.run([sys.executable, str(repo / "gateway" / "session_sync.py"), "finish", sid, "done"], env=env, check=True)
+              assert (ws / "ACTIVE_SESSIONS.md").is_file()
+          PY

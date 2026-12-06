@@ -1,5 +1,12 @@
 # local-agent-gateway-kit
 
+[![CI](https://github.com/mingzi206-gh/local-agent-gateway-kit/actions/workflows/ci.yml/badge.svg)](https://github.com/mingzi206-gh/local-agent-gateway-kit/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/mingzi206-gh/local-agent-gateway-kit)](https://github.com/mingzi206-gh/local-agent-gateway-kit/releases)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11+-3776ab.svg)](requirements.txt)
+
+**English** | [简体中文](README_zh.md)
+
 > A lean, hardened local workspace gateway connecting cloud AI agents (Gemini Web / Gemini Task / Scheduled Tasks) and local coding agents (Antigravity, Claude Code, Codex, Cursor) over **Tailscale Funnel HTTPS** with **zero arbitrary shell exposure**, **async `/jobs` polling**, and **atomic SQLite cross-agent handoff**.
 
 No domain purchase required. Two Python runtime dependencies (`starlette`, `uvicorn`). 5-minute setup.
@@ -8,34 +15,17 @@ No domain purchase required. Two Python runtime dependencies (`starlette`, `uvic
 
 ## Architecture
 
-```text
-Cloud Agents (Gemini Task / Scheduled Tasks)           Local IDEs (Antigravity / Claude Code / Codex)
-                    |                                                        |
-         Tailscale Funnel HTTPS :443                                    Direct CLI
-                    v                                                        v
-  +----------------------------------------+            +-----------------------------------------+
-  | Task-Gateway (127.0.0.1:8787)          |            | Shared Control Plane (~/.local-agent-   |
-  | - 64-hex Bearer + brute-force throttle |            | gateway/, isolated outside workspace)   |
-  | - Hard-jailed /v1/files/*              |<---------->| - state/sessions.db (SQLite WAL)        |
-  | - 10 allowlisted tools (no raw shell)  |            | - state/task_jobs.db (async queue)      |
-  | - Async POST /jobs -> GET /jobs/{id}   |            | - wt.py (isolated Git worktrees)        |
-  +-------------------+--------------------+            +--------------------+--------------------+
-                      |                                                      |
-                      +--------------------------+---------------------------+
-                                                 v
-                                  Your Hard-Jailed Code Workspace
-                                  (+ read-only ACTIVE_SESSIONS.md)
-```
+![local-agent-gateway-kit Architecture](assets/architecture.svg)
 
 ---
 
 ## Core Components
 
-- **`gateway/task_gateway.py`** — Loopback-only ASGI gateway with 64-hex constant-time Bearer auth, per-IP rate limiting (`10 fails / 5m -> 429`), strict path jail (blocks `..`, escaping symlinks, hardlinks, `.env*`/`*.key`/`*secret*`, and write-protected `AGENTS.md`/`ACTIVE_SESSIONS.md`), 10 allowlisted tools (`git`, `rg`, `pytest`, `python_check`, `npm_test`, `bun_test`, `go_test`, `cargo_check`, `session_sync`, `wt`), response secret redaction, and SQLite WAL async `/jobs`.
-- **`gateway/task_gateway_ctl.py`** — Cross-platform supervisor using Win32 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` + Named Mutex on Windows (zero orphaned port holders when stopping Scheduled Tasks) and `fcntl` lock + process groups on Linux/macOS.
-- **`gateway/session_sync.py` & `gateway/wt.py`** — Atomic SQLite WAL session store rendering read-only `ACTIVE_SESSIONS.md` plus collision-safe Git worktrees (`wt/<task>`) so multiple accounts or IDEs never overwrite each other's state.
-- **`native/rg_shim.c`** — Native Windows Unicode C `rg.exe` guard solving upstream `ripgrep --json` ignoring `--max-columns` (prevents Python `asyncio.StreamReader.readline()` 64 KiB crashes on minified `.json`/`.min.js`/`.jsonl` files while preserving valid JSON and exact `line`/`column` offsets).
-- **`templates/lsm-config.example.yaml` & `cloudflared.example.yml`** — Optional Track-2 templates if you also pair with `local-shell-mcp` + Cloudflare Tunnel (default-404 allowlist ingress + **`mcp_session_idle_timeout_s: 28800`** fixing 3-minute idle disconnects).
+- **`gateway/task_gateway.py`**: Loopback-only ASGI gateway with 64-hex constant-time Bearer auth, per-IP rate limiting (`10 fails / 5m -> 429`), strict path jail (blocks `..`, escaping symlinks, hardlinks, `.env*`/`*.key`/`*secret*`, and write-protected `AGENTS.md`/`ACTIVE_SESSIONS.md`), 10 allowlisted tools (`git`, `rg`, `pytest`, `python_check`, `npm_test`, `bun_test`, `go_test`, `cargo_check`, `session_sync`, `wt`), response secret redaction, and SQLite WAL async `/jobs`.
+- **`gateway/task_gateway_ctl.py`**: Cross-platform supervisor using Win32 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` + Named Mutex on Windows (zero orphaned port holders when stopping Scheduled Tasks) and `fcntl` lock + process groups on Linux/macOS.
+- **`gateway/session_sync.py` & `gateway/wt.py`**: Atomic SQLite WAL session store rendering read-only `ACTIVE_SESSIONS.md` plus collision-safe Git worktrees (`wt/<task>`) so multiple accounts or IDEs never overwrite each other's state.
+- **`native/rg_shim.c`**: Native Windows Unicode C `rg.exe` guard solving upstream `ripgrep --json` ignoring `--max-columns` (prevents Python `asyncio.StreamReader.readline()` 64 KiB crashes on minified `.json`/`.min.js`/`.jsonl` files while preserving valid JSON and exact `line`/`column` offsets).
+- **`templates/lsm-config.example.yaml` & `cloudflared.example.yml`**: Optional Track-2 templates if you also pair with `local-shell-mcp` + Cloudflare Tunnel (default-404 allowlist ingress + **`mcp_session_idle_timeout_s: 28800`** fixing 3-minute idle disconnects).
 
 ---
 
@@ -58,7 +48,7 @@ python init.py
 
 `init.py` creates an isolated control plane outside your workspace (`~/.local-agent-gateway`), generates a 64-hex `TASK_GATEWAY_TOKEN` with tight ACL (`icacls` / `chmod 600`), compiles `bin/rg.exe` if `gcc` is present, and renders a ready-to-paste pure-English Gemini Skill at `~/.local-agent-gateway/generated/local-architect-skill.md` (with zero raw token embedded).
 
-### 2. Run the 14-Check Security & E2E Self-Test
+### 2. Run the Security & E2E Self-Test
 ```bash
 python verify.py --spawn-temp
 ```
