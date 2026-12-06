@@ -16,7 +16,7 @@ Reassure the user on scope: this gateway **only** operates on files and 10 allow
 
 Once the user gives you `<USER_WORKSPACE>`:
 
-1. Install the 2 Python dependencies:
+1. Install the 2 Python dependencies (`ripgrep`/`rg` and `gcc` are **optional** — `/v1/files/search` automatically falls back to built-in pure-Python search if `rg` is not installed, so do not block setup asking the user to install `rg`):
    ```bash
    pip install -r requirements.txt
    ```

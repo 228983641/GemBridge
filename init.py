@@ -621,6 +621,7 @@ def main(argv: list[str] | None = None) -> None:
         else:
             svc_note = f"generated systemd --user unit at {generated['systemd_service']}; install and run loginctl enable-linger"
 
+    real_rg = cfg.find_real_rg(home_dir / "bin")
     summary = {
         "ok": True,
         "home_dir": str(home_dir),
@@ -632,7 +633,8 @@ def main(argv: list[str] | None = None) -> None:
         "workspace_root": str(workspace_root),
         "funnel_url": funnel_url,
         "port": port,
-        "real_rg_detected": cfg.find_real_rg(home_dir / "bin") or "NOT_FOUND",
+        "real_rg_detected": real_rg or "NOT_FOUND (optional; /v1/files/search uses built-in Python fallback)",
+        "search_engine": "rg" if real_rg else "python",
         "rg_shim": {"compiled": shim_ok, "detail": shim_note},
         "service": svc_note,
         "generated_files": generated,

@@ -95,6 +95,34 @@ JOB_MAX_FINISHED_ROWS = 500
 
 TRUSTED_PROXY_HOPS = _get_int_setting("TASK_GATEWAY_TRUSTED_PROXY_HOPS", 1, 0, 10)
 PROTECT_SUBDIR_GOVERNANCE = _get_bool_setting("TASK_GATEWAY_PROTECT_SUBDIR_GOVERNANCE", False)
+SEARCH_ENGINE_PREF = cfg.get_setting("TASK_GATEWAY_SEARCH_ENGINE", "auto", home=HOME_DIR).strip().lower()
+if SEARCH_ENGINE_PREF not in ("auto", "rg", "python"):
+    SEARCH_ENGINE_PREF = "auto"
+
+MAX_PY_SEARCH_FILE_BYTES = 2 * 1024 * 1024  # 2 MiB per-file scan cap for Python fallback
+MAX_PY_SEARCH_FILES = 10000
+MAX_PY_SEARCH_TIMEOUT_S = 15.0
+MAX_PY_SEARCH_LINE_CHARS = 4096
+MAX_PY_SEARCH_PREVIEW_CHARS = 2048
+PY_SEARCH_SKIP_DIRS = frozenset(
+    {
+        ".git",
+        ".worktrees",
+        "node_modules",
+        "__pycache__",
+        ".venv",
+        "venv",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+        "dist",
+        "build",
+        "target",
+        ".next",
+        ".nuxt",
+        ".tox",
+    }
+)
 
 AUTH_WINDOW_S = 300.0
 AUTH_MAX_FAILS = 10
@@ -793,14 +821,20 @@ _RG_VAL_LONG = frozenset(
 )
 
 
-def _resolve_rg_exec() -> str:
+def _find_rg_exec() -> str | None:
     shim = BIN_DIR / ("rg.exe" if os.name == "nt" else "rg")
     if shim.is_file():
         return str(shim)
-    found = cfg.find_real_rg(BIN_DIR)
+    return cfg.find_real_rg(BIN_DIR)
+
+
+def _resolve_rg_exec() -> str:
+    found = _find_rg_exec()
     if found:
         return found
-    raise RuntimeError("ripgrep (rg) not found on PATH")
+    raise RuntimeError(
+        "ripgrep (rg) not found on PATH; use POST /v1/files/search which includes a built-in Python fallback."
+    )
 
 
 def _resolve_relative_to_cwd(
@@ -1974,6 +2008,165 @@ def _is_rg_line_allowed(line: str, base_dir: Path) -> bool:
         return False
 
 
+def _expand_simple_braces(glob_pat: str) -> list[str]:
+    """Expand a single non-nested `{a,b}` brace group (max 16 branches) for Python fallback globs."""
+    m = re.search(r"\{([^{}]+)\}", glob_pat)
+    if not m:
+        return [glob_pat]
+    alts = [a.strip() for a in m.group(1).split(",") if a.strip()][:16]
+    if not alts:
+        return [glob_pat]
+    prefix = glob_pat[: m.start()]
+    suffix = glob_pat[m.end() :]
+    return [f"{prefix}{alt}{suffix}" for alt in alts]
+
+
+def _matches_search_glob(name: str, rel_from_target: str, rel_posix: str, glob_pat: str) -> bool:
+    if not glob_pat:
+        return True
+    raw = glob_pat.replace("\\", "/").strip()
+    if raw.startswith("./"):
+        raw = raw[2:]
+    if not raw:
+        return True
+    negate = False
+    if raw.startswith("!"):
+        negate = True
+        raw = raw[1:]
+        if not raw:
+            return True
+
+    patterns: list[str] = []
+    for expanded in _expand_simple_braces(raw):
+        patterns.append(expanded)
+        if "/**/" in expanded:
+            patterns.append(expanded.replace("/**/", "/"))
+        if expanded.startswith("**/"):
+            patterns.append(expanded[3:])
+
+    has_slash = "/" in raw
+    candidates = (rel_from_target, rel_posix) if has_slash else (name, rel_from_target)
+    matched = any(fnmatch.fnmatch(cand, pat) for pat in patterns for cand in candidates)
+    return (not matched) if negate else matched
+
+
+def _python_search_files(
+    resolved: Path,
+    pattern: str,
+    glob_pat: str,
+    max_results: int,
+) -> tuple[list[str], bool]:
+    """Built-in pure-Python fallback for POST /v1/files/search when ripgrep (rg) is unavailable."""
+    try:
+        regex = re.compile(pattern)
+    except re.error as exc:
+        raise ValueError(f"Invalid search regex pattern: {exc}") from exc
+
+    deadline = time.monotonic() + MAX_PY_SEARCH_TIMEOUT_S
+    matches: list[str] = []
+    scanned_files = 0
+    truncated = False
+
+    def _scan_one_file(file_path: Path, rel_from_target: str, rel_posix: str) -> None:
+        nonlocal scanned_files, truncated
+        if len(matches) >= max_results or time.monotonic() >= deadline:
+            truncated = True
+            return
+        if _is_link_or_junction(file_path):
+            return
+        try:
+            st = os.stat(file_path)
+        except OSError:
+            return
+        if st.st_nlink > 1 or st.st_size > MAX_PY_SEARCH_FILE_BYTES:
+            return
+        if glob_pat and not _matches_search_glob(file_path.name, rel_from_target, rel_posix, glob_pat):
+            return
+
+        scanned_files += 1
+        file_hits = 0
+        in_pem = False
+        try:
+            with open(file_path, "rb") as fh:
+                head = fh.read(4096)
+                if b"\x00" in head:
+                    return
+                fh.seek(0)
+                for lineno, raw_ln in enumerate(fh, 1):
+                    if (lineno & 255) == 0 and time.monotonic() >= deadline:
+                        truncated = True
+                        return
+                    ln = _decode_bytes(raw_ln).rstrip("\r\n")
+                    has_begin = ("-----BEGIN " in ln) and bool(cfg.PEM_BEGIN_RE.search(ln))
+                    has_end = ("-----END " in ln) and bool(cfg.PEM_END_RE.search(ln))
+                    if has_begin:
+                        in_pem = True
+                    if in_pem or has_begin or has_end:
+                        if has_end:
+                            in_pem = False
+                        continue
+                    if regex.search(ln[:MAX_PY_SEARCH_LINE_CHARS]):
+                        safe_ln = redact(ln)
+                        snippet = (
+                            safe_ln[:MAX_PY_SEARCH_PREVIEW_CHARS] + "..."
+                            if len(safe_ln) > MAX_PY_SEARCH_PREVIEW_CHARS
+                            else safe_ln
+                        )
+                        matches.append(f"{rel_posix}:{lineno}:{snippet}")
+                        file_hits += 1
+                        if file_hits >= 20 or len(matches) >= max_results:
+                            if len(matches) >= max_results:
+                                truncated = True
+                            return
+        except OSError:
+            return
+
+    if resolved.is_file():
+        rel_posix = resolved.relative_to(WORKSPACE_ROOT).as_posix()
+        if not _is_sensitive_path(resolved, rel_posix):
+            _scan_one_file(resolved, resolved.name, rel_posix)
+        return matches, truncated
+
+    stack: list[Path] = [resolved]
+    while stack:
+        if len(matches) >= max_results or scanned_files >= MAX_PY_SEARCH_FILES or time.monotonic() >= deadline:
+            truncated = True
+            break
+        cur = stack.pop()
+        try:
+            children = sorted(cur.iterdir(), key=lambda x: (not x.is_dir(), x.name.lower()))
+        except OSError:
+            continue
+        subdirs: list[Path] = []
+        for child in children:
+            if len(matches) >= max_results or scanned_files >= MAX_PY_SEARCH_FILES or time.monotonic() >= deadline:
+                truncated = True
+                break
+            if _is_link_or_junction(child):
+                continue
+            c_res = child.resolve(strict=False)
+            try:
+                c_rel = c_res.relative_to(WORKSPACE_ROOT).as_posix()
+            except ValueError:
+                continue
+            if _is_sensitive_path(c_res, c_rel):
+                continue
+            if child.is_dir():
+                if child.name.lower() in PY_SEARCH_SKIP_DIRS:
+                    continue
+                subdirs.append(child)
+            elif child.is_file():
+                try:
+                    rel_from_target = c_res.relative_to(resolved).as_posix()
+                except ValueError:
+                    rel_from_target = c_rel
+                _scan_one_file(child, rel_from_target, c_rel)
+        for sd in reversed(subdirs):
+            stack.append(sd)
+
+    return matches, truncated
+
+
 def _stream_read_file_slice(resolved: Path, start_line: int, end_line: int) -> tuple[bool, int, list[str]]:
     """Binary-sniff and stream lines with PEM BEGIN..END state tracking from line 1."""
     selected: list[str] = []
@@ -2031,15 +2224,17 @@ async def handle_spec(request: Request) -> JSONResponse:
     if not ok:
         assert err is not None
         return err
+    active_search_engine = "python" if (SEARCH_ENGINE_PREF == "python" or not _find_rg_exec()) else "rg"
     return JSONResponse(
         {
             "ok": True,
             "workspace_root": str(WORKSPACE_ROOT),
+            "search_engine": active_search_engine,
             "endpoints": {
                 "GET /health": "Minimal liveness check (unauthenticated when Authorization header is omitted; audited & throttled when present)",
                 "GET /v1/spec": "Authenticated API specification & limits",
                 "GET /v1/files/list": "Query params: path (default '.'), depth (1..4)",
-                "POST /v1/files/search": "JSON: {pattern, path='.', glob='', max_results=50}",
+                "POST /v1/files/search": "JSON: {pattern, path='.', glob='', max_results=50} (uses rg when installed; built-in Python fallback otherwise)",
                 "POST /v1/files/read": "JSON: {path, start_line=1, end_line=200} -> returns has_more & next_start_line",
                 "POST /v1/files/patch": "JSON: {path, edits:[{target, replacement, replace_all=false}]} (up to 2 MiB file)",
                 "POST /v1/files/write": "JSON: {path, content, overwrite=false} (up to 512 KiB default)",
@@ -2139,33 +2334,76 @@ async def handle_files_search(request: Request) -> JSONResponse:
         max_results = max(1, min(200, int(body.get("max_results", 50))))
         resolved, rel = resolve_workspace_path(str(body.get("path", ".")), must_exist=True)
 
-        cmd = [
-            _resolve_rg_exec(),
-            "--no-heading", "--line-number", "--max-columns=2048", "--max-columns-preview",
-            "--max-count", "20",
-        ]
-        if glob_pat:
-            cmd.extend(["--glob", glob_pat])
-        cmd.extend(_RG_DENY_IGLOBS)
-        cmd.extend(["--", pattern, str(resolved)])
-
-        async with _get_sync_semaphore():
-            _, out_b, _ = await asyncio.to_thread(
-                _run_sync_proc,
-                cmd,
-                WORKSPACE_ROOT,
-                _safe_subprocess_env(),
-                20,
+        rg_bin = None if SEARCH_ENGINE_PREF == "python" else _find_rg_exec()
+        if SEARCH_ENGINE_PREF == "rg" and not rg_bin:
+            return _error_json(
+                400,
+                "ripgrep (rg) not found on PATH while TASK_GATEWAY_SEARCH_ENGINE=rg",
+                hint="Install ripgrep (rg) or leave TASK_GATEWAY_SEARCH_ENGINE=auto to use the built-in Python fallback.",
             )
-        raw_lines = [ln for ln in _decode_bytes(out_b).splitlines() if ln.strip()]
-        filtered = [redact(ln) for ln in raw_lines if _is_rg_line_allowed(ln, WORKSPACE_ROOT)][:max_results]
-        audit_event(ip, "POST", "/v1/files/search", 200, {"path": rel, "matches": len(filtered)})
-        return JSONResponse({"ok": True, "path": rel, "count": len(filtered), "matches": filtered})
+
+        engine = "python"
+        filtered: list[str]
+        truncated = False
+        if rg_bin:
+            cmd = [
+                rg_bin,
+                "--no-heading", "--line-number", "--max-columns=2048", "--max-columns-preview",
+                "--max-count", "20",
+            ]
+            if glob_pat:
+                cmd.extend(["--glob", glob_pat])
+            cmd.extend(_RG_DENY_IGLOBS)
+            cmd.extend(["--", pattern, str(resolved)])
+
+            try:
+                async with _get_sync_semaphore():
+                    _, out_b, _ = await asyncio.to_thread(
+                        _run_sync_proc,
+                        cmd,
+                        WORKSPACE_ROOT,
+                        _safe_subprocess_env(),
+                        20,
+                    )
+                raw_lines = [ln for ln in _decode_bytes(out_b).splitlines() if ln.strip()]
+                allowed_lines = [redact(ln) for ln in raw_lines if _is_rg_line_allowed(ln, WORKSPACE_ROOT)]
+                truncated = len(allowed_lines) > max_results
+                filtered = allowed_lines[:max_results]
+                engine = "rg"
+            except FileNotFoundError:
+                if SEARCH_ENGINE_PREF == "rg":
+                    raise
+                rg_bin = None
+
+        if not rg_bin:
+            async with _get_sync_semaphore():
+                filtered, truncated = await asyncio.to_thread(
+                    _python_search_files,
+                    resolved,
+                    pattern,
+                    glob_pat,
+                    max_results,
+                )
+            engine = "python"
+
+        audit_event(ip, "POST", "/v1/files/search", 200, {"path": rel, "engine": engine, "matches": len(filtered)})
+        return JSONResponse(
+            {
+                "ok": True,
+                "path": rel,
+                "engine": engine,
+                "count": len(filtered),
+                "truncated": truncated,
+                "matches": filtered,
+            }
+        )
     except BodyTooLargeError as e:
         return _error_json(413, str(e), hint="Keep request JSON body under 1 MiB.")
     except PermissionError as e:
         audit_event(ip, "POST", "/v1/files/search", 403, {"error": str(e)})
         return _error_json(403, str(e), hint=getattr(e, "hint", "Check path stays inside WORKSPACE_ROOT and is not sensitive."))
+    except ValueError as e:
+        return _error_json(400, str(e), hint="Check that pattern is a valid regex and parameters are well-formed.")
     except Exception as e:
         return _error_json(400, str(e))
 

@@ -171,6 +171,148 @@ def _check_placeholder_token_rejected() -> tuple[bool, str]:
             return False, "gateway stayed alive with placeholder token!"
 
 
+def _check_python_search_fallback(workspace_root: Path) -> tuple[bool, str]:
+    """Verify POST /v1/files/search built-in pure-Python fallback end-to-end over HTTP."""
+    with tempfile.TemporaryDirectory(prefix="lagk_pysearch_") as td:
+        home = Path(td) / "home"
+        (home / "state").mkdir(parents=True, exist_ok=True)
+        (home / "logs").mkdir(parents=True, exist_ok=True)
+        tok = secrets.token_hex(32)
+        port = _free_port()
+        env_file = home / "gateway.env"
+        env_file.write_text(
+            f"TASK_GATEWAY_TOKEN={tok}\n"
+            f"TASK_GATEWAY_PORT={port}\n"
+            f"TASK_GATEWAY_WORKSPACE_ROOT={workspace_root}\n"
+            f"TASK_GATEWAY_SEARCH_ENGINE=python\n"
+            f"LAGK_HOME={home}\n",
+            encoding="utf-8",
+        )
+        sub_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k.upper()
+            not in (
+                "TASK_GATEWAY_TOKEN",
+                "TASK_GATEWAY_WORKSPACE_ROOT",
+                "TASK_GATEWAY_PORT",
+                "TASK_GATEWAY_SEARCH_ENGINE",
+                "LAGK_HOME",
+                "LAGK_ENV_FILE",
+                "TASK_GATEWAY_TRUSTED_PROXY_HOPS",
+            )
+        }
+        sub_env["LAGK_HOME"] = str(home)
+        sub_env["LAGK_ENV_FILE"] = str(env_file)
+        sub_env["TASK_GATEWAY_PORT"] = str(port)
+        sub_env["TASK_GATEWAY_WORKSPACE_ROOT"] = str(workspace_root)
+        sub_env["TASK_GATEWAY_SEARCH_ENGINE"] = "python"
+
+        probe_file = workspace_root / "_lagk_pysearch_probe.txt"
+        probe_file.write_text(
+            "secret_line=sk-proj-abcdefghijklmnopqrstuvwxyz123456\n"
+            "-----BEGIN PRIVATE KEY-----\n"
+            "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC\n"
+            "-----END PRIVATE KEY-----\n",
+            encoding="utf-8",
+        )
+        proc: subprocess.Popen[bytes] | None = None
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, str(GATEWAY_DIR / "task_gateway.py")],
+                cwd=str(home),
+                env=sub_env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=CREATE_NO_WINDOW,
+            )
+            base = f"http://127.0.0.1:{port}"
+            if not _wait_health(base):
+                return False, "fallback gateway failed to start"
+
+            st_spec, spec_b, _ = _req(base, tok, "GET", "/v1/spec")
+            if st_spec != 200 or spec_b.get("search_engine") != "python":
+                return False, f"spec={st_spec}/{spec_b.get('search_engine')}"
+
+            st_hit, hit_b, hit_raw = _req(
+                base,
+                tok,
+                "POST",
+                "/v1/files/search",
+                {"pattern": "http://example.com", "path": ".", "glob": "sample-repo/*.{txt,md}"},
+            )
+            if not (st_hit == 200 and hit_b.get("engine") == "python" and hit_b.get("count") == 1 and "sample-repo/hello.txt:1:" in hit_raw):
+                return False, f"hit={st_hit}/{hit_b}"
+
+            st_file, file_b, _ = _req(
+                base,
+                tok,
+                "POST",
+                "/v1/files/search",
+                {"pattern": "hello=world", "path": "sample-repo/hello.txt"},
+            )
+            if not (st_file == 200 and file_b.get("engine") == "python" and file_b.get("count") == 1):
+                return False, f"single_file={st_file}/{file_b}"
+
+            st_exc, exc_b, exc_raw = _req(
+                base,
+                tok,
+                "POST",
+                "/v1/files/search",
+                {"pattern": "LAGK_SENTINEL_", "path": ".", "glob": "*"},
+            )
+            if not (
+                st_exc == 200
+                and exc_b.get("engine") == "python"
+                and "LAGK_SENTINEL_ENV_9911" not in exc_raw
+                and "LAGK_SENTINEL_GITCFG_9922" not in exc_raw
+            ):
+                return False, f"exclude={st_exc}/{exc_raw[:160]}"
+
+            st_red, red_b, red_raw = _req(
+                base,
+                tok,
+                "POST",
+                "/v1/files/search",
+                {"pattern": "secret_line=", "path": "."},
+            )
+            if not (
+                st_red == 200
+                and red_b.get("count", 0) >= 1
+                and "sk-proj-abcdefghijklmnopqrstuvwxyz123456" not in red_raw
+                and "[REDACTED_SECRET]" in red_raw
+            ):
+                return False, f"redact={st_red}/{red_raw[:160]}"
+
+            st_pem, pem_b, pem_raw = _req(
+                base,
+                tok,
+                "POST",
+                "/v1/files/search",
+                {"pattern": "MIIEvQIBADAN", "path": "."},
+            )
+            if not (st_pem == 200 and pem_b.get("count") == 0 and "MIIEvQIBADAN" not in pem_raw):
+                return False, f"pem_leak={st_pem}/{pem_raw[:160]}"
+
+            st_bad, _, _ = _req(base, tok, "POST", "/v1/files/search", {"pattern": "[unclosed", "path": "."})
+            if st_bad != 400:
+                return False, f"bad_regex={st_bad}"
+
+            return True, "spec+hit+brace_glob+single_file+exclude+redact+pem+bad_regex"
+        finally:
+            try:
+                probe_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+            if proc is not None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=3)
+
+
 def _check_rg_shim(shim_exe: Path) -> tuple[bool, str]:
     real_rg = cfg.find_real_rg(shim_exe.parent)
     if not real_rg:
@@ -433,18 +575,40 @@ def main(argv: list[str] | None = None) -> None:
         if is_temp:
             st, body, _ = _req(base, token, "POST", "/v1/exec", {"tool": "git", "args": ["-C", "sample-repo", "status"]})
             check("exec_git_dash_c_inside_200", st == 200 and body.get("exit_code") == 0, f"status={st} rc={body.get('exit_code')}")
-            st, body, _ = _req(base, token, "POST", "/v1/exec", {"tool": "rg", "args": ["http://example.com", "sample-repo"]})
+            has_rg = bool(cfg.find_real_rg(orig_home / "bin"))
+            st, body, raw_rg = _req(base, token, "POST", "/v1/exec", {"tool": "rg", "args": ["http://example.com", "sample-repo"]})
+            if has_rg:
+                check(
+                    "exec_rg_colon_pattern_200",
+                    st == 200 and body.get("exit_code") == 0 and "http://example.com" in (body.get("stdout") or ""),
+                    f"status={st} rc={body.get('exit_code')}",
+                )
+            else:
+                check(
+                    "exec_rg_missing_hint_400",
+                    st == 400 and "/v1/files/search" in raw_rg,
+                    f"status={st} (rg not installed; fallback hint verified)",
+                )
+            st_hit, hit_body, hit_raw = _req(base, token, "POST", "/v1/files/search", {"pattern": "http://example.com", "path": "."})
             check(
-                "exec_rg_colon_pattern_200",
-                st == 200 and body.get("exit_code") == 0 and "http://example.com" in (body.get("stdout") or ""),
-                f"status={st} rc={body.get('exit_code')}",
+                "files_search_positive_hit_200",
+                st_hit == 200
+                and hit_body.get("engine") in ("rg", "python")
+                and hit_body.get("count", 0) >= 1
+                and "http://example.com" in hit_raw,
+                f"status={st_hit} engine={hit_body.get('engine')} count={hit_body.get('count')}",
             )
             st, body, raw = _req(base, token, "POST", "/v1/files/search", {"pattern": "LAGK_SENTINEL_", "path": ".", "glob": "*"})
             check(
                 "files_search_excludes_git_and_env",
-                st == 200 and "LAGK_SENTINEL_ENV_9911" not in raw and "LAGK_SENTINEL_GITCFG_9922" not in raw,
-                f"status={st} count={body.get('count')}",
+                st == 200
+                and body.get("engine") in ("rg", "python")
+                and "LAGK_SENTINEL_ENV_9911" not in raw
+                and "LAGK_SENTINEL_GITCFG_9922" not in raw,
+                f"status={st} engine={body.get('engine')} count={body.get('count')}",
             )
+            ok_py, detail_py = _check_python_search_fallback(workspace_root)
+            check("files_search_python_fallback_e2e", ok_py, detail_py)
 
         # --- 5. File write + secret redaction on read + cleanup ---
         probe_name = "_lagk_verify_probe.txt"

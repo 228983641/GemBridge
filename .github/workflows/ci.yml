@@ -192,9 +192,45 @@ jobs:
               m = re.search(r"SUMMARY:\s*(\d+)/(\d+)\s+PASSED", ver.stdout)
               assert m, f"Missing SUMMARY in verify.py output:\n{ver.stdout}"
               passed, total = int(m.group(1)), int(m.group(2))
-              assert passed == total and total >= 25, f"Unexpected verify.py result {passed}/{total}:\n{ver.stdout}"
+              assert passed == total and total >= 28, f"Unexpected verify.py result {passed}/{total}:\n{ver.stdout}"
+              assert "[PASS] files_search_positive_hit_200" in ver.stdout
+              assert "[PASS] files_search_python_fallback_e2e" in ver.stdout
               if sys.platform == "win32":
                   assert "[PASS] native_rg_shim_120kb_json_guard" in ver.stdout
+
+              # Verify automatic fallback (SEARCH_ENGINE_PREF='auto') when _find_rg_exec() returns None
+              auto_env = os.environ.copy()
+              auto_env["LAGK_HOME"] = str(home)
+              auto_env["LAGK_ENV_FILE"] = str(home / "gateway.env")
+              auto_env["TASK_GATEWAY_WORKSPACE_ROOT"] = str(ws)
+              auto_env.pop("TASK_GATEWAY_SEARCH_ENGINE", None)
+              (ws / "auto_fallback_probe.txt").write_text("auto_fallback_magic_4242\n", encoding="utf-8")
+              auto_code = (
+                  "import asyncio, json, sys; from pathlib import Path; "
+                  "sys.path.insert(0, str(Path('gateway').resolve())); "
+                  "from starlette.requests import Request; "
+                  "import task_gateway as tg; "
+                  "tg._find_rg_exec = lambda: None; "
+                  "body = json.dumps({'pattern': 'auto_fallback_magic_4242', 'path': '.'}).encode('utf-8'); "
+                  "sent = False\n"
+                  "async def _run():\n"
+                  "    async def _recv():\n"
+                  "        nonlocal sent\n"
+                  "        if not sent:\n"
+                  "            sent = True\n"
+                  "            return {'type': 'http.request', 'body': body, 'more_body': False}\n"
+                  "        return {'type': 'http.request', 'body': b'', 'more_body': False}\n"
+                  "    headers = [(b'authorization', f'Bearer {tg.API_TOKEN}'.encode()), (b'content-type', b'application/json')]\n"
+                  "    scope = {'type': 'http', 'http_version': '1.1', 'method': 'POST', 'path': '/v1/files/search', 'raw_path': b'/v1/files/search', 'query_string': b'', 'headers': headers, 'client': ('127.0.0.1', 12345), 'server': ('127.0.0.1', 8787), 'scheme': 'http'}\n"
+                  "    r = await tg.handle_files_search(Request(scope, _recv))\n"
+                  "    d = json.loads(r.body.decode('utf-8'))\n"
+                  "    assert r.status_code == 200 and d['engine'] == 'python' and d['count'] == 1, (r.status_code, d)\n"
+                  "    s = await tg.handle_spec(Request({**scope, 'method': 'GET', 'path': '/v1/spec', 'raw_path': b'/v1/spec'}))\n"
+                  "    sd = json.loads(s.body.decode('utf-8'))\n"
+                  "    assert s.status_code == 200 and sd['search_engine'] == 'python', (s.status_code, sd)\n"
+                  "asyncio.run(_run())\n"
+              )
+              subprocess.run([sys.executable, "-c", auto_code], env=auto_env, check=True)
 
               # Multi-repo session_sync + wt E2E
               env = os.environ.copy()

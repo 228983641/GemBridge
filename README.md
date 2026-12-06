@@ -21,7 +21,7 @@ No domain purchase required. Two Python runtime dependencies (`starlette`, `uvic
 
 ## Core Components
 
-- **`gateway/task_gateway.py`**: Loopback-only ASGI gateway with strong 64-hex constant-time Bearer auth, rightmost trusted-proxy IP rate limiting (`10 fails / 5m -> 429` with throttled valid-token recovery & audited `/health` auth checks), workspace path guardrails (blocks `..`, escaping symlinks/junctions, hardlinks, trailing-dot/ADS tricks, `.git` internals, `.env*`/`*.key`/`*secret*`, and root `AGENTS.md`/`ACTIVE_SESSIONS.md`/`CLAUDE.md`), 10 allowlisted tools (`git` with safe `-C`/`--no-pager`, `rg`, `pytest`, `python_check`, `npm_test`, `bun_test`, `go_test`, `cargo_check`, `session_sync`, `wt`) with hardened flag filters & OS/toolchain env allowlist, state-tracked secret redaction, streaming 1 MiB body cap, split sync/async concurrency semaphores, and SQLite WAL `/jobs`.
+- **`gateway/task_gateway.py`**: Loopback-only ASGI gateway with strong 64-hex constant-time Bearer auth, rightmost trusted-proxy IP rate limiting (`10 fails / 5m -> 429` with throttled valid-token recovery & audited `/health` auth checks), workspace path guardrails (blocks `..`, escaping symlinks/junctions, hardlinks, trailing-dot/ADS tricks, `.git` internals, `.env*`/`*.key`/`*secret*`, and root `AGENTS.md`/`ACTIVE_SESSIONS.md`/`CLAUDE.md`), built-in pure-Python fallback search when `ripgrep` (`rg`) is not installed, 10 allowlisted tools (`git` with safe `-C`/`--no-pager`, `rg`, `pytest`, `python_check`, `npm_test`, `bun_test`, `go_test`, `cargo_check`, `session_sync`, `wt`) with hardened flag filters & OS/toolchain env allowlist, state-tracked secret redaction, streaming 1 MiB body cap, split sync/async concurrency semaphores, and SQLite WAL `/jobs`.
 - **`gateway/task_gateway_ctl.py`**: Cross-platform supervisor with crash stderr logging (`logs/task_gateway_stderr.log`, surfaced automatically by `status`), loopback proxy bypass (`ProxyHandler({})`), Win32 `CREATE_SUSPENDED` + Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) + Named Mutex on Windows, and `fcntl` lock + clean `SIGTERM`/`SIGINT` process-group teardown on Linux/macOS.
 - **`gateway/session_sync.py` & `gateway/wt.py`**: Atomic SQLite WAL session store rendering read-only `ACTIVE_SESSIONS.md` plus collision-safe Git worktrees (`wt/<task>` — placed in `<repo>-worktrees/<task>` for multi-repo workspaces or `.worktrees/<task>` with auto `info/exclude` when `repo == workspace_root`).
 - **`native/rg_shim.c`**: Native Windows Unicode C `rg.exe` guard with O(1)-RAM head+tail streaming and file-ID self-skip, solving upstream `ripgrep --json` ignoring `--max-columns` (prevents Python `asyncio.StreamReader.readline()` 64 KiB crashes on minified `.json`/`.min.js`/`.jsonl` files across `match`/`context`/`bytes` records).
@@ -40,9 +40,9 @@ The repo ships an [`AGENTS.md`](AGENTS.md) setup contract and a hard guardrail i
 ### Option B: Manual Setup
 
 #### Prerequisites
-- Python 3.11+, `git`, `ripgrep` (`rg`)
-- [Tailscale](https://tailscale.com/) signed in (running `tailscale funnel --bg 8787` prints a one-click web URL to enable Funnel if not enabled yet)
-- *(Optional on Windows)* MinGW-w64 `gcc` to auto-compile `native/rg_shim.c`
+- **Python 3.11+** (only 2 pip packages: `starlette`, `uvicorn`)
+- **[Tailscale](https://tailscale.com/)** signed in (when exposing HTTPS to cloud agents; running `tailscale funnel --bg 8787` prints a one-click web URL to enable Funnel if not enabled yet)
+- *(Optional)* `git` (for `git` / `wt` tools), `ripgrep` (`rg` — faster search & `tool="rg"`; `/v1/files/search` automatically falls back to built-in pure-Python search when `rg` is absent), and MinGW-w64 `gcc` on Windows (for optional `native/rg_shim.c`)
 
 #### 1. Clone, Install & Choose Your Target Code Folder
 ```bash

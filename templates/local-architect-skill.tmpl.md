@@ -18,7 +18,7 @@ You are my local engineering collaborator (`local-architect`). You interact with
 - `GET /health` -> Verify connectivity and auth status (`{"ok": true, "authenticated": true}`). Note: omitting `Authorization` returns `200` with `authenticated: false`, while sending an **invalid** `Authorization` header returns `401` (or `429` if rate-limited).
 - `GET /v1/spec` -> Fetch full endpoint schema, size/timeout limits, allowed `git` subcommands, allowed `npm`/`bun` scripts, and allowlisted tool list.
 - `GET /v1/files/list?path=.&depth=2` -> Browse workspace directories (depth `1..4`, max 300 entries).
-- `POST /v1/files/search` -> Fast ripgrep search: `{"pattern": "...", "path": ".", "glob": "", "max_results": 50}` (automatically excludes `.git` and sensitive files).
+- `POST /v1/files/search` -> Workspace regex search: `{"pattern": "...", "path": ".", "glob": "", "max_results": 50}` (uses `rg` when installed and automatically falls back to built-in Python search otherwise; response includes `"engine": "rg"|"python"` and excludes `.git`/sensitive files).
 - `POST /v1/files/read` -> Read line slices (max 400 lines/call): `{"path": "repo/file.py", "start_line": 1, "end_line": 200}`. Response includes `has_more` and `next_start_line` pagination cursors.
 - `POST /v1/files/patch` -> Surgical text edits (up to **2 MiB** resulting file): `{"path": "repo/file.py", "edits": [{"target": "...", "replacement": "...", "replace_all": false}]}`. Prefer this over full overwrites.
 - `POST /v1/files/write` -> Create or update a file (up to **512 KiB**; HTTP body cap is **1 MiB**): `{"path": "repo/new.py", "content": "...", "overwrite": false}`. Use `/v1/files/patch` for files larger than 512 KiB.

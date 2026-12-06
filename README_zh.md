@@ -21,7 +21,7 @@
 
 ## 核心组件
 
-- **`gateway/task_gateway.py`**：仅监听 `127.0.0.1:8787` 的本地 ASGI 网关。内置强熵 64-hex 常量时间 Bearer 鉴权、基于可信代理最右侧 IP 的防爆破限流（`10 次失败 / 5 分钟 -> 429`，支持限速合法 Token 自愈与 `/health` 鉴权审计）；工作区路径护栏拦截 `..`、越界符号链接/联接点、硬链接、Windows 尾点/ADS、`.git` 内部文件、`.env*`/`*.key`/`*secret*` 与根目录治理文件（`AGENTS.md`/`ACTIVE_SESSIONS.md`/`CLAUDE.md`）；放行 10 个结构化白名单工具（支持安全 `git -C`/`--no-pager`、`rg`、`pytest`、`python_check`、`npm_test`、`bun_test`、`go_test`、`cargo_check`、`session_sync`、`wt`）并内置危险参数拦截与 OS/工具链环境变量白名单、跨行状态密钥脱敏、流式 1 MiB 请求体上限、同步/异步双并发信号量及 SQLite WAL `/jobs` 队列。
+- **`gateway/task_gateway.py`**：仅监听 `127.0.0.1:8787` 的本地 ASGI 网关。内置强熵 64-hex 常量时间 Bearer 鉴权、基于可信代理最右侧 IP 的防爆破限流（`10 次失败 / 5 分钟 -> 429`，支持限速合法 Token 自愈与 `/health` 鉴权审计）；工作区路径护栏拦截 `..`、越界符号链接/联接点、硬链接、Windows 尾点/ADS、`.git` 内部文件、`.env*`/`*.key`/`*secret*` 与根目录治理文件（`AGENTS.md`/`ACTIVE_SESSIONS.md`/`CLAUDE.md`）；内置无 `ripgrep` (`rg`) 自动降级纯 Python 搜索；放行 10 个结构化白名单工具（支持安全 `git -C`/`--no-pager`、`rg`、`pytest`、`python_check`、`npm_test`、`bun_test`、`go_test`、`cargo_check`、`session_sync`、`wt`）并内置危险参数拦截与 OS/工具链环境变量白名单、跨行状态密钥脱敏、流式 1 MiB 请求体上限、同步/异步双并发信号量及 SQLite WAL `/jobs` 队列。
 - **`gateway/task_gateway_ctl.py`**：跨平台守护进程。内置启动崩溃日志留痕（`logs/task_gateway_stderr.log`，`status` 异常时自动回显）、回环健康检查直连绕过系统代理（`ProxyHandler({})`）；Windows 侧采用 `CREATE_SUSPENDED` + Win32 Job Object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）+ 命名互斥锁，Linux/macOS 侧采用 `fcntl` 锁与 `SIGTERM`/`SIGINT` 进程组干净回收。
 - **`gateway/session_sync.py` 与 `gateway/wt.py`**：基于 SQLite WAL 的跨端会话唯一真相源，自动原子渲染只读 `ACTIVE_SESSIONS.md`；配合防冲突 Git Worktree（`wt/<task>`：多仓工作区置于 `<repo>-worktrees/<task>`，单仓根工作区自动置于 `.worktrees/<task>` 并写入 `info/exclude`）。
 - **`native/rg_shim.c`**：原生 Windows Unicode C 编写的 `rg.exe` 防护层（O(1) 内存首尾滚动缓冲 + 文件 ID 防自递归），解决上游 `ripgrep --json` 忽略 `--max-columns` 导致 Python `asyncio.StreamReader.readline()` 报 64 KiB 管道崩溃的问题，完整兼容 `match`/`context`/`bytes` JSON 记录。
@@ -40,9 +40,9 @@
 ### 方式 B：手动命令行安装
 
 #### 环境前提
-- Python 3.11+、`git`、`ripgrep` (`rg`)
-- 已登录 [Tailscale](https://tailscale.com/)（首次执行 `tailscale funnel --bg 8787` 时，CLI 会自动给出一个网页链接，点一下即可一键开启 Funnel）
-- *（Windows 可选）* MinGW-w64 `gcc`，供 `init.py` 自动编译 `native/rg_shim.c`
+- **Python 3.11+**（仅依赖 2 个 pip 包：`starlette`、`uvicorn`）
+- 已登录 **[Tailscale](https://tailscale.com/)**（需要云端公网访问时；首次执行 `tailscale funnel --bg 8787` 时 CLI 会给出网页链接，点一下即可一键开启 Funnel）
+- *（均为可选）* `git`（仅使用 `git` / `wt` 时需要）、`ripgrep` (`rg`，用于高速搜索与 `tool="rg"`；未安装时 `/v1/files/search` 会自动降级为内置纯 Python 文本搜索，零额外依赖开箱即用）、Windows 下 MinGW-w64 `gcc`（自动编译可选 `native/rg_shim.c`）
 
 #### 1. 克隆、安装并指定作用的代码目录
 ```bash
