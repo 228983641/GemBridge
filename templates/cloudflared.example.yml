@@ -1,0 +1,15 @@
+# Strict allowlist-only Cloudflare Named Tunnel config for optional Track-2 local-shell-mcp
+# Only exposes OAuth discovery/token endpoints, /mcp, and /healthz. Everything else returns 404.
+tunnel: {{CF_TUNNEL_ID}}
+credentials-file: {{CF_CREDENTIALS_FILE}}
+
+ingress:
+  - hostname: {{CF_HOSTNAME}}
+    path: '^/(\.well-known/|oauth/|mcp$|healthz$)'
+    service: http://127.0.0.1:8765
+    originRequest:
+      connectTimeout: 30s
+      keepAliveTimeout: 5m
+      tcpKeepAlive: 30s
+      noHappyEyeballs: true
+  - service: http_status:404

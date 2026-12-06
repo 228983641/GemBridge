@@ -1,0 +1,29 @@
+# Runtime secrets & local configuration (never commit!)
+.env
+*.env
+gateway.env
+!*.example
+!templates/*.env.example
+config.yaml
+cloudflared.yml
+.ripgreprc
+
+# Runtime state, logs, compiled shims & rendered operator artifacts
+state/
+logs/
+bin/
+generated/
+__pycache__/
+*.py[cod]
+*.db
+*.db-wal
+*.db-shm
+*.pid
+*.log
+*.tmp
+
+# Virtual environments & OS files
+.venv/
+venv/
+.DS_Store
+Thumbs.db

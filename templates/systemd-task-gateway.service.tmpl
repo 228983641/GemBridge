@@ -1,0 +1,17 @@
+# Basic Linux systemd user unit template (place at ~/.config/systemd/user/local-agent-task-gateway.service)
+# Enable with: systemctl --user daemon-reload && systemctl --user enable --now local-agent-task-gateway
+[Unit]
+Description=Local Agent Gateway Kit - Task Gateway (127.0.0.1:{{PORT}})
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory={{HOME_DIR}}
+Environment=LAGK_HOME={{HOME_DIR}}
+Environment=LAGK_ENV_FILE={{ENV_FILE}}
+ExecStart={{PYTHON_EXE}} {{REPO_ROOT}}/gateway/task_gateway_ctl.py run
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

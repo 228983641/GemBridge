@@ -1,0 +1,3 @@
+# Default ripgrep guards for large workspaces
+--max-columns=2048
+--max-columns-preview
