@@ -8,6 +8,101 @@ on:
   workflow_dispatch:
 
 jobs:
+  unit-and-lint:
+    name: Unit & Lint (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install Python dependencies
+        shell: bash
+        run: python -m pip install --upgrade pip && pip install -r requirements.txt
+
+      - name: Compile check, version sync, and /ui JS syntax gate
+        shell: bash
+        run: |
+          node --version
+          python - <<'PY'
+          import inspect, json, py_compile, re, subprocess, sys, tempfile, tomllib
+          from pathlib import Path
+
+          repo = Path.cwd()
+          py_files = sorted([repo / "init.py", repo / "verify.py", *(repo / "gateway").glob("*.py")])
+          tests_dir = repo / "tests"
+          if tests_dir.is_dir():
+              py_files.extend(sorted(tests_dir.rglob("*.py")))
+          for p in py_files:
+              py_compile.compile(str(p), doraise=True)
+          print(f"[OK] py_compile passed for {len(py_files)} Python files")
+
+          # Version sync: pyproject.toml == gateway.__version__
+          pyproject = tomllib.loads((repo / "pyproject.toml").read_text(encoding="utf-8"))
+          pyproject_ver = str(pyproject["project"]["version"]).strip()
+          sys.path.insert(0, str(repo))
+          import gateway
+          pkg_ver = str(getattr(gateway, "__version__", "")).strip()
+          assert pkg_ver == pyproject_ver, f"Version mismatch: pyproject.toml={pyproject_ver!r} != gateway.__version__={pkg_ver!r}"
+          print(f"[OK] version sync verified: {pkg_ver}")
+
+          # JS syntax gate via `node --check` over ui_assets/*.js (if split) and rendered /ui <script> blocks
+          checked_blocks = 0
+          with tempfile.TemporaryDirectory(prefix="gb_js_check_") as td:
+              tmp = Path(td)
+              assets_dir = repo / "gateway" / "ui_assets"
+              if assets_dir.is_dir():
+                  for js_file in sorted(assets_dir.glob("*.js")):
+                      src = js_file.read_text(encoding="utf-8").replace("__UI_CSRF_JSON__", json.dumps("ci-csrf"))
+                      target = tmp / js_file.name
+                      target.write_text(src, encoding="utf-8")
+                      res = subprocess.run(["node", "--check", str(target)], capture_output=True, text=True)
+                      assert res.returncode == 0, f"node --check failed for {js_file}:\n{res.stderr}"
+                      checked_blocks += 1
+
+              from gateway import local_ui
+              if hasattr(local_ui, "_render_dashboard_html"):
+                  sig = inspect.signature(local_ui._render_dashboard_html)
+                  req = [
+                      p for p in sig.parameters.values()
+                      if p.default is inspect.Parameter.empty
+                      and p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+                  ]
+                  if len(req) <= 1:
+                      rendered = local_ui._render_dashboard_html("ci-csrf")
+                  else:
+                      rendered = local_ui._render_dashboard_html("ci-csrf", "ci-nonce")
+              else:
+                  rendered = local_ui._DASHBOARD_TEMPLATE.replace("__UI_CSRF_JSON__", json.dumps("ci-csrf"))
+
+              scripts = [
+                  m.group(1)
+                  for m in re.finditer(r"<script\b[^>]*>(.*?)</script>", rendered, flags=re.S | re.I)
+                  if m.group(1).strip()
+              ]
+              assert scripts, "Expected at least one inline <script> block in rendered /ui HTML"
+              for idx, block in enumerate(scripts):
+                  target = tmp / f"rendered_ui_script_{idx}.js"
+                  target.write_text(block, encoding="utf-8")
+                  res = subprocess.run(["node", "--check", str(target)], capture_output=True, text=True)
+                  assert res.returncode == 0, f"node --check failed for rendered /ui <script> #{idx}:\n{res.stderr}"
+                  checked_blocks += 1
+          print(f"[OK] node --check passed for {checked_blocks} JS asset/script blocks")
+          PY
+
+      - name: Run unit tests
+        shell: bash
+        run: python -m unittest discover -s tests -v
+
   verify:
     name: E2E (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -18,10 +113,10 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 

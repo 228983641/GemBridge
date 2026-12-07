@@ -27,10 +27,12 @@ import html
 import inspect
 import json
 import logging
+import math
 import os
 import re
 import secrets
 import sqlite3
+import sys
 import threading
 import time
 from pathlib import Path
@@ -45,13 +47,25 @@ SUPPORTED_MCP_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"
 DEFAULT_MCP_VERSION = SUPPORTED_MCP_VERSIONS[0]
 MCP_SERVER_NAME = "gembridge"
 log = logging.getLogger("gembridge.mcp")
-MCP_SERVER_VERSION = "0.6.2"
+try:
+    from . import __version__ as _PKG_VERSION
+except ImportError:
+    try:
+        from gateway import __version__ as _PKG_VERSION
+    except ImportError:
+        _PKG_VERSION = "0.7.0"
+MCP_SERVER_VERSION = str(_PKG_VERSION or "0.7.0")
 
 OAUTH_ACCESS_TTL_S = 86400  # 24 hours
 OAUTH_REFRESH_TTL_S = 30 * 86400  # 30 days
 OAUTH_REFRESH_GRACE_S = 10.0  # 10s multi-tab refresh rotation grace window
+OAUTH_ROTATED_REPLAY_RETENTION_S = 86400.0  # keep rotated rows 24h for family replay detection
 OAUTH_CODE_TTL_S = 300  # 5 minutes
 OAUTH_CSRF_TTL_S = 600  # 10 minutes
+OAUTH_PAIRING_TTL_S = 120  # 2 minutes
+MAX_ACTIVE_PAIRING_CODES = 5
+PAIRING_CODE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+_PAIRING_CODE_RE = re.compile(r"^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{8}$")
 MAX_OAUTH_CLIENTS = 200
 MAX_OAUTH_TOKENS = 500
 MAX_DCR_PER_IP_5M = 20
@@ -63,7 +77,40 @@ SSE_PING_INTERVAL_S = 15.0
 _SAFE_HOST_RE = re.compile(r"^[A-Za-z0-9.\-:\[\]]{1,253}$")
 _SAFE_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 _SAFE_SCHEME_RE = re.compile(r"^[a-z][a-z0-9+.-]{1,31}$")
-_FORBIDDEN_REDIRECT_SCHEMES = frozenset({"javascript", "data", "vbscript", "file", "blob", "about"})
+_FORBIDDEN_REDIRECT_SCHEMES = frozenset(
+    {
+        "javascript",
+        "data",
+        "vbscript",
+        "file",
+        "blob",
+        "about",
+        "ms-msdt",
+        "search-ms",
+        "smb",
+        "ftp",
+        "ftps",
+        "sftp",
+        "cmd",
+        "shell",
+        "rlogin",
+        "telnet",
+        "ldap",
+        "ldaps",
+        "mailto",
+        "tel",
+        "sms",
+        "ws",
+        "wss",
+        "gopher",
+        "jar",
+        "ms-officecmd",
+        "ms-word",
+        "ms-excel",
+        "ms-powerpoint",
+        "mhtml",
+    }
+)
 
 
 def _sha256_hex(val: str) -> str:
@@ -79,17 +126,27 @@ def _validate_redirect_uri(uri: str) -> bool:
     if not isinstance(uri, str):
         return False
     s = uri.strip()
-    if not s or len(s) > 512 or any(ch in s for ch in ("\r", "\n", "\x00", " ", "\t")):
+    if not s or len(s) > 512 or any(ord(ch) < 32 or ord(ch) == 127 or ch in (" ", "\\") for ch in s):
         return False
     parsed = urlparse(s)
     if parsed.fragment:
+        return False
+    if parsed.username is not None or parsed.password is not None or "@" in (parsed.netloc or ""):
         return False
     scheme = (parsed.scheme or "").lower()
     if not scheme or scheme in _FORBIDDEN_REDIRECT_SCHEMES or not _SAFE_SCHEME_RE.match(scheme):
         return False
     if scheme == "https":
-        return bool(parsed.netloc)
+        try:
+            _ = parsed.port
+        except ValueError:
+            return False
+        return bool(parsed.hostname)
     if scheme == "http":
+        try:
+            _ = parsed.port
+        except ValueError:
+            return False
         host = (parsed.hostname or "").lower()
         return host in ("localhost", "127.0.0.1", "::1")
     # Native app custom schemes (e.g., vscode://, cursor://)
@@ -111,14 +168,42 @@ class OAuthStore:
         self.refresh_grace_sec = max(0.0, float(refresh_grace_sec))
         self._lock = threading.Lock()
         self._dcr_hits: dict[str, collections.deque[float]] = {}
-        # In-memory bounded grace cache: old_refresh_hash -> (expires_at, client_id, api_token_fp, token_resp)
-        self._grace_cache: dict[str, tuple[float, str, str, dict[str, Any]]] = {}
+        # In-memory bounded grace cache: old_refresh_hash -> (expires_at, client_id, api_token_fp, family_id, token_resp)
+        self._grace_cache: dict[str, tuple[float, str, str, str, dict[str, Any]]] = {}
+        self._on_revoke_callbacks: list[Callable[[], Any]] = []
         self._init_db()
+
+    def add_on_revoke_callback(self, cb: Callable[[], Any]) -> None:
+        if not callable(cb):
+            return
+        with self._lock:
+            if cb not in self._on_revoke_callbacks:
+                self._on_revoke_callbacks.append(cb)
+
+    def _fire_on_revoke(self) -> None:
+        with self._lock:
+            cbs = list(self._on_revoke_callbacks)
+        for cb in cbs:
+            try:
+                cb()
+            except Exception:
+                pass
 
     def set_api_token(self, api_token: str) -> None:
         with self._lock:
             self.api_token_fp = _sha256_hex(api_token)
             self._grace_cache.clear()
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute("DELETE FROM pairing_codes")
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+        self._fire_on_revoke()
 
     def _connect(self) -> sqlite3.Connection:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -165,7 +250,12 @@ class OAuthStore:
                     created_at REAL NOT NULL,
                     access_expires_at REAL NOT NULL,
                     refresh_expires_at REAL NOT NULL,
-                    rotated_at REAL NOT NULL DEFAULT 0
+                    rotated_at REAL NOT NULL DEFAULT 0,
+                    family_id TEXT NOT NULL DEFAULT ''
+                );
+                CREATE TABLE IF NOT EXISTS pairing_codes (
+                    code_hash TEXT PRIMARY KEY,
+                    expires_at INTEGER NOT NULL
                 );
                 """
             )
@@ -175,6 +265,9 @@ class OAuthStore:
             tcols = {row[1] for row in conn.execute("PRAGMA table_info(oauth_tokens)").fetchall()}
             if "rotated_at" not in tcols:
                 conn.execute("ALTER TABLE oauth_tokens ADD COLUMN rotated_at REAL NOT NULL DEFAULT 0")
+            if "family_id" not in tcols:
+                conn.execute("ALTER TABLE oauth_tokens ADD COLUMN family_id TEXT NOT NULL DEFAULT ''")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_oauth_tokens_family ON oauth_tokens(family_id)")
             conn.commit()
         finally:
             conn.close()
@@ -249,20 +342,85 @@ class OAuthStore:
         finally:
             conn.close()
 
+    def create_pairing_code(self, ttl_sec: int = OAUTH_PAIRING_TTL_S) -> dict[str, Any]:
+        ttl = max(1, min(600, int(ttl_sec)))
+        raw_chars = "".join(secrets.choice(PAIRING_CODE_ALPHABET) for _ in range(8))
+        formatted = f"{raw_chars[:4]}-{raw_chars[4:]}"
+        now = time.time()
+        expires_at = int(math.ceil(now + ttl))
+        code_hash = _sha256_hex(raw_chars)
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute("DELETE FROM pairing_codes WHERE expires_at < ?", (now,))
+                conn.execute(
+                    "INSERT OR REPLACE INTO pairing_codes (code_hash, expires_at) VALUES (?, ?)",
+                    (code_hash, expires_at),
+                )
+                conn.execute(
+                    """
+                    DELETE FROM pairing_codes
+                    WHERE code_hash NOT IN (
+                        SELECT code_hash FROM pairing_codes ORDER BY expires_at DESC, rowid DESC LIMIT ?
+                    )
+                    """,
+                    (MAX_ACTIVE_PAIRING_CODES,),
+                )
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+        return {"code": formatted, "expires_at": expires_at, "ttl_sec": ttl}
+
+    def consume_pairing_code(self, raw: str) -> bool:
+        if not isinstance(raw, str):
+            return False
+        cleaned = re.sub(r"[\s\-]+", "", raw).upper()
+        if not _PAIRING_CODE_RE.match(cleaned):
+            return False
+        now = time.time()
+        code_hash = _sha256_hex(cleaned)
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    "SELECT expires_at FROM pairing_codes WHERE code_hash = ?",
+                    (code_hash,),
+                ).fetchone()
+                conn.execute("DELETE FROM pairing_codes WHERE code_hash = ? OR expires_at < ?", (code_hash, now))
+                conn.commit()
+                if not row:
+                    return False
+                return float(row["expires_at"]) >= now
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+
     def create_csrf(self, client_id: str, redirect_uri: str = "", code_challenge: str = "") -> str:
         raw = secrets.token_urlsafe(24)
         now = time.time()
         binding_hash = _sha256_hex(f"{client_id}\n{redirect_uri}\n{code_challenge}")
-        conn = self._connect()
-        try:
-            conn.execute("DELETE FROM oauth_csrf WHERE expires_at < ?", (now,))
-            conn.execute(
-                "INSERT INTO oauth_csrf (csrf_hash, client_id, binding_hash, expires_at) VALUES (?,?,?,?)",
-                (_sha256_hex(raw), client_id, binding_hash, now + OAUTH_CSRF_TTL_S),
-            )
-            conn.commit()
-        finally:
-            conn.close()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute("DELETE FROM oauth_csrf WHERE expires_at < ?", (now,))
+                conn.execute(
+                    "INSERT INTO oauth_csrf (csrf_hash, client_id, binding_hash, expires_at) VALUES (?,?,?,?)",
+                    (_sha256_hex(raw), client_id, binding_hash, now + OAUTH_CSRF_TTL_S),
+                )
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
         return raw
 
     def consume_csrf(self, raw: str, client_id: str, redirect_uri: str = "", code_challenge: str = "") -> bool:
@@ -271,23 +429,28 @@ class OAuthStore:
         now = time.time()
         h = _sha256_hex(raw)
         expected_binding = _sha256_hex(f"{client_id}\n{redirect_uri}\n{code_challenge}")
-        conn = self._connect()
-        try:
-            row = conn.execute(
-                "SELECT client_id, binding_hash, expires_at FROM oauth_csrf WHERE csrf_hash=?",
-                (h,),
-            ).fetchone()
-            conn.execute("DELETE FROM oauth_csrf WHERE csrf_hash=? OR expires_at < ?", (h, now))
-            conn.commit()
-            if not row:
-                return False
-            return (
-                row["client_id"] == client_id
-                and hmac.compare_digest(str(row["binding_hash"]), expected_binding)
-                and float(row["expires_at"]) >= now
-            )
-        finally:
-            conn.close()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    "SELECT client_id, binding_hash, expires_at FROM oauth_csrf WHERE csrf_hash=?",
+                    (h,),
+                ).fetchone()
+                conn.execute("DELETE FROM oauth_csrf WHERE csrf_hash=? OR expires_at < ?", (h, now))
+                conn.commit()
+                if not row:
+                    return False
+                return (
+                    row["client_id"] == client_id
+                    and hmac.compare_digest(str(row["binding_hash"]), expected_binding)
+                    and float(row["expires_at"]) >= now
+                )
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
 
     def create_code(
         self,
@@ -300,29 +463,34 @@ class OAuthStore:
     ) -> str:
         raw = secrets.token_urlsafe(32)
         now = time.time()
-        conn = self._connect()
-        try:
-            conn.execute("DELETE FROM oauth_codes WHERE expires_at < ?", (now,))
-            conn.execute(
-                """
-                INSERT INTO oauth_codes
-                  (code_hash, client_id, redirect_uri, code_challenge, resource, scope, api_token_fp, expires_at)
-                VALUES (?,?,?,?,?,?,?,?)
-                """,
-                (
-                    _sha256_hex(raw),
-                    client_id,
-                    redirect_uri,
-                    code_challenge,
-                    resource,
-                    scope,
-                    self.api_token_fp,
-                    now + OAUTH_CODE_TTL_S,
-                ),
-            )
-            conn.commit()
-        finally:
-            conn.close()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute("DELETE FROM oauth_codes WHERE expires_at < ?", (now,))
+                conn.execute(
+                    """
+                    INSERT INTO oauth_codes
+                      (code_hash, client_id, redirect_uri, code_challenge, resource, scope, api_token_fp, expires_at)
+                    VALUES (?,?,?,?,?,?,?,?)
+                    """,
+                    (
+                        _sha256_hex(raw),
+                        client_id,
+                        redirect_uri,
+                        code_challenge,
+                        resource,
+                        scope,
+                        self.api_token_fp,
+                        now + OAUTH_CODE_TTL_S,
+                    ),
+                )
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
         return raw
 
     def exchange_code(
@@ -342,60 +510,67 @@ class OAuthStore:
 
         now = time.time()
         h = _sha256_hex(code)
-        conn = self._connect()
-        try:
-            row = conn.execute("SELECT * FROM oauth_codes WHERE code_hash=?", (h,)).fetchone()
-            conn.execute("DELETE FROM oauth_codes WHERE code_hash=? OR expires_at < ?", (h, now))
-            if not row:
-                conn.commit()
-                return None
-            if float(row["expires_at"]) < now:
-                conn.commit()
-                return None
-            if row["api_token_fp"] != self.api_token_fp:
-                conn.commit()
-                return None
-            if not client_id or row["client_id"] != client_id:
-                conn.commit()
-                return None
-            if not redirect_uri or row["redirect_uri"] != redirect_uri:
-                conn.commit()
-                return None
-            if not hmac.compare_digest(computed, row["code_challenge"]):
-                conn.commit()
-                return None
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute("SELECT * FROM oauth_codes WHERE code_hash=?", (h,)).fetchone()
+                conn.execute("DELETE FROM oauth_codes WHERE code_hash=? OR expires_at < ?", (h, now))
+                if not row:
+                    conn.commit()
+                    return None
+                if float(row["expires_at"]) < now:
+                    conn.commit()
+                    return None
+                if row["api_token_fp"] != self.api_token_fp:
+                    conn.commit()
+                    return None
+                if not client_id or row["client_id"] != client_id:
+                    conn.commit()
+                    return None
+                if not redirect_uri or row["redirect_uri"] != redirect_uri:
+                    conn.commit()
+                    return None
+                if not hmac.compare_digest(computed, row["code_challenge"]):
+                    conn.commit()
+                    return None
 
-            access_token = f"lagk_at_{secrets.token_hex(32)}"
-            refresh_token = f"lagk_rt_{secrets.token_hex(32)}"
-            conn.execute(
-                """
-                INSERT INTO oauth_tokens
-                  (access_hash, refresh_hash, client_id, scope, resource, api_token_fp, created_at, access_expires_at, refresh_expires_at)
-                VALUES (?,?,?,?,?,?,?,?,?)
-                """,
-                (
-                    _sha256_hex(access_token),
-                    _sha256_hex(refresh_token),
-                    row["client_id"],
-                    row["scope"],
-                    row["resource"],
-                    self.api_token_fp,
-                    now,
-                    now + OAUTH_ACCESS_TTL_S,
-                    now + OAUTH_REFRESH_TTL_S,
-                ),
-            )
-            self._prune_tokens_locked(conn, now)
-            conn.commit()
-            return {
-                "access_token": access_token,
-                "token_type": "Bearer",
-                "expires_in": OAUTH_ACCESS_TTL_S,
-                "refresh_token": refresh_token,
-                "scope": row["scope"] or "mcp:tools",
-            }
-        finally:
-            conn.close()
+                access_token = f"lagk_at_{secrets.token_hex(32)}"
+                refresh_token = f"lagk_rt_{secrets.token_hex(32)}"
+                family_id = f"fam_{secrets.token_hex(12)}"
+                conn.execute(
+                    """
+                    INSERT INTO oauth_tokens
+                      (access_hash, refresh_hash, client_id, scope, resource, api_token_fp, created_at, access_expires_at, refresh_expires_at, rotated_at, family_id)
+                    VALUES (?,?,?,?,?,?,?,?,?,0,?)
+                    """,
+                    (
+                        _sha256_hex(access_token),
+                        _sha256_hex(refresh_token),
+                        row["client_id"],
+                        row["scope"],
+                        row["resource"],
+                        self.api_token_fp,
+                        now,
+                        now + OAUTH_ACCESS_TTL_S,
+                        now + OAUTH_REFRESH_TTL_S,
+                        family_id,
+                    ),
+                )
+                self._prune_tokens_locked(conn, now)
+                conn.commit()
+                return {
+                    "access_token": access_token,
+                    "token_type": "Bearer",
+                    "expires_in": OAUTH_ACCESS_TTL_S,
+                    "refresh_token": refresh_token,
+                    "scope": row["scope"] or "mcp:tools",
+                }
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
 
     def refresh(
         self,
@@ -409,12 +584,15 @@ class OAuthStore:
         now = time.time()
         rh = _sha256_hex(refresh_token)
         eff_grace = self.refresh_grace_sec if grace_sec is None else max(0.0, float(grace_sec))
+        revoked_family = False
 
         with self._lock:
             conn = self._connect()
             try:
+                conn.execute("BEGIN IMMEDIATE")
                 row = conn.execute("SELECT * FROM oauth_tokens WHERE refresh_hash=?", (rh,)).fetchone()
                 if not row:
+                    conn.commit()
                     return None
                 if float(row["refresh_expires_at"]) < now or row["api_token_fp"] != self.api_token_fp:
                     conn.execute("DELETE FROM oauth_tokens WHERE refresh_hash=?", (rh,))
@@ -423,8 +601,10 @@ class OAuthStore:
                     return None
                 # Verify client_id BEFORE modifying or deleting the refresh token
                 if client_id and row["client_id"] != client_id:
+                    conn.commit()
                     return None
 
+                family_id = str(row["family_id"] or "").strip()
                 rotated_at = float(row["rotated_at"] or 0.0)
                 if rotated_at > 0.0:
                     if eff_grace > 0.0 and (now - rotated_at) <= eff_grace:
@@ -435,16 +615,20 @@ class OAuthStore:
                             and cached[1] == str(row["client_id"])
                             and cached[2] == self.api_token_fp
                         ):
-                            return dict(cached[3])
+                            conn.commit()
+                            return dict(cached[4])
                         # Cache miss (e.g. gateway restart within grace window): mint a fresh pair
-                        # without extending the original rotated_at deadline.
+                        # in the same family without extending the original rotated_at deadline.
+                        if not family_id:
+                            family_id = f"fam_{secrets.token_hex(12)}"
+                            conn.execute("UPDATE oauth_tokens SET family_id=? WHERE refresh_hash=?", (family_id, rh))
                         new_access = f"lagk_at_{secrets.token_hex(32)}"
                         new_refresh = f"lagk_rt_{secrets.token_hex(32)}"
                         conn.execute(
                             """
                             INSERT INTO oauth_tokens
-                              (access_hash, refresh_hash, client_id, scope, resource, api_token_fp, created_at, access_expires_at, refresh_expires_at, rotated_at)
-                            VALUES (?,?,?,?,?,?,?,?,?,0)
+                              (access_hash, refresh_hash, client_id, scope, resource, api_token_fp, created_at, access_expires_at, refresh_expires_at, rotated_at, family_id)
+                            VALUES (?,?,?,?,?,?,?,?,?,0,?)
                             """,
                             (
                                 _sha256_hex(new_access),
@@ -456,6 +640,7 @@ class OAuthStore:
                                 now,
                                 now + OAUTH_ACCESS_TTL_S,
                                 now + OAUTH_REFRESH_TTL_S,
+                                family_id,
                             ),
                         )
                         result = {
@@ -465,59 +650,94 @@ class OAuthStore:
                             "refresh_token": new_refresh,
                             "scope": row["scope"] or "mcp:tools",
                         }
-                        self._grace_cache[rh] = (rotated_at + eff_grace, str(row["client_id"]), self.api_token_fp, dict(result))
+                        self._grace_cache[rh] = (
+                            rotated_at + eff_grace,
+                            str(row["client_id"]),
+                            self.api_token_fp,
+                            family_id,
+                            dict(result),
+                        )
                         self._prune_tokens_locked(conn, now)
                         conn.commit()
                         return result
 
-                    # Replay after grace window expired -> hard delete old row and reject
-                    conn.execute("DELETE FROM oauth_tokens WHERE refresh_hash=?", (rh,))
+                    # Post-grace refresh token replay detected -> revoke entire token family (OAuth 2.1 §4.3.1)
+                    if family_id:
+                        conn.execute("DELETE FROM oauth_tokens WHERE family_id=?", (family_id,))
+                        for k in [k for k, v in self._grace_cache.items() if v[3] == family_id]:
+                            self._grace_cache.pop(k, None)
+                    else:
+                        conn.execute(
+                            "DELETE FROM oauth_tokens WHERE refresh_hash=? OR (client_id=? AND api_token_fp=?)",
+                            (rh, row["client_id"], self.api_token_fp),
+                        )
+                        for k in [k for k, v in self._grace_cache.items() if v[1] == str(row["client_id"]) and v[2] == self.api_token_fp]:
+                            self._grace_cache.pop(k, None)
                     self._grace_cache.pop(rh, None)
                     conn.commit()
-                    return None
-
-                new_access = f"lagk_at_{secrets.token_hex(32)}"
-                new_refresh = f"lagk_rt_{secrets.token_hex(32)}"
-                conn.execute(
-                    """
-                    INSERT INTO oauth_tokens
-                      (access_hash, refresh_hash, client_id, scope, resource, api_token_fp, created_at, access_expires_at, refresh_expires_at, rotated_at)
-                    VALUES (?,?,?,?,?,?,?,?,?,0)
-                    """,
-                    (
-                        _sha256_hex(new_access),
-                        _sha256_hex(new_refresh),
-                        row["client_id"],
-                        row["scope"],
-                        row["resource"],
-                        self.api_token_fp,
-                        now,
-                        now + OAUTH_ACCESS_TTL_S,
-                        now + OAUTH_REFRESH_TTL_S,
-                    ),
-                )
-                result = {
-                    "access_token": new_access,
-                    "token_type": "Bearer",
-                    "expires_in": OAUTH_ACCESS_TTL_S,
-                    "refresh_token": new_refresh,
-                    "scope": row["scope"] or "mcp:tools",
-                }
-                if eff_grace > 0.0:
-                    conn.execute("UPDATE oauth_tokens SET rotated_at=? WHERE refresh_hash=?", (now, rh))
-                    self._grace_cache[rh] = (now + eff_grace, str(row["client_id"]), self.api_token_fp, dict(result))
-                    if len(self._grace_cache) > 128:
-                        stale = [k for k, v in self._grace_cache.items() if v[0] < now]
-                        for k in stale:
-                            self._grace_cache.pop(k, None)
+                    revoked_family = True
                 else:
-                    conn.execute("DELETE FROM oauth_tokens WHERE refresh_hash=?", (rh,))
-                    self._grace_cache.pop(rh, None)
-                self._prune_tokens_locked(conn, now)
-                conn.commit()
-                return result
+                    if not family_id:
+                        family_id = f"fam_{secrets.token_hex(12)}"
+                    new_access = f"lagk_at_{secrets.token_hex(32)}"
+                    new_refresh = f"lagk_rt_{secrets.token_hex(32)}"
+                    conn.execute(
+                        """
+                        INSERT INTO oauth_tokens
+                          (access_hash, refresh_hash, client_id, scope, resource, api_token_fp, created_at, access_expires_at, refresh_expires_at, rotated_at, family_id)
+                        VALUES (?,?,?,?,?,?,?,?,?,0,?)
+                        """,
+                        (
+                            _sha256_hex(new_access),
+                            _sha256_hex(new_refresh),
+                            row["client_id"],
+                            row["scope"],
+                            row["resource"],
+                            self.api_token_fp,
+                            now,
+                            now + OAUTH_ACCESS_TTL_S,
+                            now + OAUTH_REFRESH_TTL_S,
+                            family_id,
+                        ),
+                    )
+                    result = {
+                        "access_token": new_access,
+                        "token_type": "Bearer",
+                        "expires_in": OAUTH_ACCESS_TTL_S,
+                        "refresh_token": new_refresh,
+                        "scope": row["scope"] or "mcp:tools",
+                    }
+                    # Keep rotated row as a replay-detection tombstone with shared family_id
+                    conn.execute(
+                        "UPDATE oauth_tokens SET rotated_at=?, family_id=? WHERE refresh_hash=?",
+                        (now, family_id, rh),
+                    )
+                    if eff_grace > 0.0:
+                        self._grace_cache[rh] = (
+                            now + eff_grace,
+                            str(row["client_id"]),
+                            self.api_token_fp,
+                            family_id,
+                            dict(result),
+                        )
+                        if len(self._grace_cache) > 128:
+                            stale = [k for k, v in self._grace_cache.items() if v[0] < now]
+                            for k in stale:
+                                self._grace_cache.pop(k, None)
+                    else:
+                        self._grace_cache.pop(rh, None)
+                    self._prune_tokens_locked(conn, now)
+                    conn.commit()
+                    return result
+            except Exception:
+                conn.rollback()
+                raise
             finally:
                 conn.close()
+
+        if revoked_family:
+            self._fire_on_revoke()
+        return None
 
     def verify_access_token(self, token: str) -> bool:
         if not token or not token.startswith("lagk_at_"):
@@ -533,7 +753,7 @@ class OAuthStore:
             if not row:
                 return False
             rotated_at = float(row["rotated_at"] or 0.0)
-            if rotated_at > 0.0 and (now - rotated_at) > self.refresh_grace_sec:
+            if rotated_at > 0.0 and (self.refresh_grace_sec <= 0.0 or (now - rotated_at) > self.refresh_grace_sec):
                 return False
             return float(row["access_expires_at"]) >= now and hmac.compare_digest(
                 str(row["api_token_fp"]), self.api_token_fp
@@ -542,16 +762,16 @@ class OAuthStore:
             conn.close()
 
     def _prune_tokens_locked(self, conn: sqlite3.Connection, now: float) -> None:
-        grace_cutoff = now - max(self.refresh_grace_sec, OAUTH_REFRESH_GRACE_S)
+        replay_cutoff = now - max(self.refresh_grace_sec, OAUTH_ROTATED_REPLAY_RETENTION_S)
         conn.execute(
             "DELETE FROM oauth_tokens WHERE refresh_expires_at < ? OR api_token_fp != ? OR (rotated_at > 0 AND rotated_at < ?)",
-            (now, self.api_token_fp, grace_cutoff),
+            (now, self.api_token_fp, replay_cutoff),
         )
         conn.execute(
             """
             DELETE FROM oauth_tokens
             WHERE access_hash NOT IN (
-                SELECT access_hash FROM oauth_tokens ORDER BY created_at DESC LIMIT ?
+                SELECT access_hash FROM oauth_tokens ORDER BY (rotated_at = 0) DESC, created_at DESC LIMIT ?
             )
             """,
             (MAX_OAUTH_TOKENS,),
@@ -595,12 +815,19 @@ class OAuthStore:
             self._grace_cache.clear()
             conn = self._connect()
             try:
+                conn.execute("BEGIN IMMEDIATE")
                 cur = conn.execute("DELETE FROM oauth_tokens")
                 conn.execute("DELETE FROM oauth_codes")
+                conn.execute("DELETE FROM pairing_codes")
                 conn.commit()
-                return int(cur.rowcount or 0)
+                deleted = int(cur.rowcount or 0)
+            except Exception:
+                conn.rollback()
+                raise
             finally:
                 conn.close()
+        self._fire_on_revoke()
+        return deleted
 
 
 class MCPNotificationHub:
@@ -670,23 +897,98 @@ class MCPNotificationHub:
                 pass
         return sent
 
-    def close_all(self) -> None:
+    def close_session(self, session_id: str) -> int:
+        key = (session_id or "").strip()
+        if not key:
+            return 0
+        accepted_keys = {key}
+        if not key.startswith(("sid:", "ip:")):
+            accepted_keys.add(f"sid:{key}")
         with self._lock:
-            targets = list(self._subscribers)
+            targets = [item for item in self._subscribers if item[2] in accepted_keys]
+            if targets:
+                target_ids = {id(item[1]) for item in targets}
+                self._subscribers = [item for item in self._subscribers if id(item[1]) not in target_ids]
+        closed = 0
         for loop, q, _ in targets:
             if loop.is_closed():
                 continue
             try:
                 loop.call_soon_threadsafe(self._enqueue, q, None)
+                closed += 1
             except RuntimeError:
                 pass
+        return closed
+
+    def close_all(self) -> int:
+        with self._lock:
+            targets = list(self._subscribers)
+            self._subscribers.clear()
+        closed = 0
+        for loop, q, _ in targets:
+            if loop.is_closed():
+                continue
+            try:
+                loop.call_soon_threadsafe(self._enqueue, q, None)
+                closed += 1
+            except RuntimeError:
+                pass
+        return closed
+
+
+class _ManagedSSEResponse(StreamingResponse):
+    """StreamingResponse guaranteeing hub unsubscription even if client aborts before first __anext__."""
+
+    def __init__(
+        self,
+        *args: Any,
+        on_cleanup: Callable[[], None],
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self._on_cleanup = on_cleanup
+        self._cleaned = False
+
+    def _run_cleanup(self) -> None:
+        if not self._cleaned:
+            self._cleaned = True
+            try:
+                self._on_cleanup()
+            except Exception:
+                pass
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self._run_cleanup()
+
+    def __del__(self) -> None:
+        self._run_cleanup()
 
 
 MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "workspace_spec",
-        "description": "Return workspace root, active search engine ('rg' or built-in 'python'), allowlisted tools, and size/timeout limits.",
-        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+        "description": "Return workspace root, OS/shell dialect, active search engine ('rg' or built-in 'python'), allowlisted tools, and size/timeout limits. Pass include=['tree','git','runtime','ports','hub'] for 1-shot cold-start orientation.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "include": {
+                    "type": "array",
+                    "maxItems": 5,
+                    "items": {"type": "string", "enum": ["tree", "git", "runtime", "ports", "hub"]},
+                    "description": "Optional extra orientation sections gathered concurrently (bounded 1.5s/section): 'tree' (BFS shallow listing; depth 1 on broad drive roots, depth 2 on project roots), 'git' (branch/status/commits), 'runtime' (active procs, recent jobs & desktop CLIs), 'ports' (safe loopback dev listeners excluding gateway port), 'hub' (enabled bridged MCP servers).",
+                },
+                "tree_max_entries": {
+                    "type": "integer",
+                    "minimum": 10,
+                    "maximum": 120,
+                    "description": "Optional max entries for the 'tree' section (default 60, range 10..120).",
+                },
+            },
+            "additionalProperties": False,
+        },
         "annotations": {"title": "Workspace Spec", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
     },
     {
@@ -719,7 +1021,7 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "files_search",
-        "description": "Regex search across workspace files (uses ripgrep when installed, or built-in pure-Python fallback automatically; excludes .git and secrets).",
+        "description": "Regex search across workspace files (uses ripgrep when installed, or built-in pure-Python fallback automatically; excludes .git and secrets). Supports output_mode ('content', 'files_with_matches', 'count') and context_lines (0..3). Prefer files_search_batch for multiple queries.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -727,11 +1029,79 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "path": {"type": "string", "description": "Relative directory or file inside workspace or '@mount/...' (default '.').", "default": "."},
                 "glob": {"type": "string", "description": "Optional filename/path glob filter (e.g. '*.py', 'src/**/*.{ts,tsx}').", "default": ""},
                 "max_results": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50},
+                "output_mode": {
+                    "type": "string",
+                    "enum": ["content", "files_with_matches", "count"],
+                    "default": "content",
+                    "description": "Result format: 'content' (matching lines), 'files_with_matches' (matching file paths only), or 'count' (match count per file).",
+                },
+                "context_lines": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 3,
+                    "default": 0,
+                    "description": "Optional surrounding context lines (0..3) when output_mode='content'.",
+                },
             },
             "required": ["pattern"],
             "additionalProperties": False,
         },
         "annotations": {"title": "Search Workspace Files", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+    },
+    {
+        "name": "files_search_batch",
+        "description": "Run 1..8 workspace search, glob, or outline queries concurrently in a single MCP roundtrip with per-item error isolation, secret redaction, and a shared output budget. Prefer this over sequential files_search/files_glob/files_outline calls.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "queries": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 8,
+                    "description": "Ordered batch of 1..8 search, glob, or outline queries executed concurrently.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "type": {
+                                "type": "string",
+                                "enum": ["search", "glob", "outline"],
+                                "default": "search",
+                                "description": "Query kind: 'search' (regex content search), 'glob' (filename glob), or 'outline' (symbol outline of a file).",
+                            },
+                            "pattern": {"type": "string", "description": "Regex or glob pattern (required for type='search' or 'glob')."},
+                            "path": {"type": "string", "default": ".", "description": "Relative directory or file inside workspace or '@mount/...' (default '.')."},
+                            "glob": {"type": "string", "default": "", "description": "Optional filename/path glob filter for type='search'."},
+                            "max_results": {"type": "integer", "minimum": 1, "maximum": 200, "default": 30},
+                            "case_sensitive": {"type": "boolean", "description": "Optional case-sensitivity toggle for type='search'."},
+                            "output_mode": {
+                                "type": "string",
+                                "enum": ["content", "files_with_matches", "count"],
+                                "default": "content",
+                                "description": "Result format for type='search'.",
+                            },
+                            "context_lines": {
+                                "type": "integer",
+                                "minimum": 0,
+                                "maximum": 3,
+                                "default": 0,
+                                "description": "Optional surrounding context lines (0..3) for type='search' with output_mode='content'.",
+                            },
+                        },
+                        "additionalProperties": False,
+                    },
+                },
+                "max_total_chars": {
+                    "type": "integer",
+                    "minimum": 2000,
+                    "maximum": 120000,
+                    "default": 60000,
+                    "description": "Shared maximum character budget across all query results in the batch.",
+                },
+            },
+            "required": ["queries"],
+            "additionalProperties": False,
+        },
+        "annotations": {"title": "Batch Search/Glob/Outline", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
     },
     {
         "name": "files_outline",
@@ -749,13 +1119,14 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "files_read",
-        "description": "Read a line slice of a text file inside the workspace (up to 400 lines/call, with pagination cursors and secret redaction).",
+        "description": "Read a line slice of a text file inside the workspace (up to 800 lines/call, with pagination cursors, optional line_numbers prefixing, and secret redaction).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "path": {"type": "string", "description": "Relative file path inside workspace or '@mount/...'."},
                 "start_line": {"type": "integer", "minimum": 1, "default": 1},
                 "end_line": {"type": "integer", "minimum": 1, "default": 200},
+                "line_numbers": {"type": "boolean", "default": False, "description": "Set true to prefix each returned line with 'L<n>: '."},
             },
             "required": ["path"],
             "additionalProperties": False,
@@ -764,7 +1135,7 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "files_read_batch",
-        "description": "Read up to 10 workspace file slices in a single MCP roundtrip (total 800 lines budget, per-item error isolation & secret redaction). Prefer this when inspecting multiple files.",
+        "description": "Read up to 10 workspace file slices in a single MCP roundtrip (total 2000 lines budget, per-item error isolation, optional line_numbers, & secret redaction). Prefer this when inspecting multiple files.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -778,11 +1149,13 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                             "path": {"type": "string", "description": "Relative file path inside workspace or '@mount/...'."},
                             "start_line": {"type": "integer", "minimum": 1, "default": 1},
                             "end_line": {"type": "integer", "minimum": 1, "default": 120},
+                            "line_numbers": {"type": "boolean", "description": "Optional per-item override to prefix lines with 'L<n>: '."},
                         },
                         "required": ["path"],
                         "additionalProperties": False,
                     },
                 },
+                "line_numbers": {"type": "boolean", "default": False, "description": "Set true to prefix returned lines with 'L<n>: ' across batch items."},
             },
             "required": ["items"],
             "additionalProperties": False,
@@ -804,7 +1177,7 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "files_patch",
-        "description": "Apply exact surgical text replacements to one existing file (`path` + `edits`) or atomically across multiple files (`files: [{path, edits}]`) inside the workspace (up to 2 MiB/file, EOL/BOM preserved). Prefer this over files_write for existing files.",
+        "description": "Apply exact surgical text replacements to one existing file (`path` + `edits`) or atomically across multiple files (`files: [{path, edits}]`, up to 20 files with rollback on mid-commit failure) inside the workspace (up to 4 MiB/file, EOL/BOM preserved). Prefer this over files_write for existing files.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -827,8 +1200,8 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "files": {
                     "type": "array",
                     "minItems": 1,
-                    "maxItems": 50,
-                    "description": "Multi-file atomic patch batch: validates all edits in memory before writing any file.",
+                    "maxItems": 20,
+                    "description": "Multi-file atomic patch batch (up to 20 files): validates all edits in memory before writing and rolls back on mid-commit failure.",
                     "items": {
                         "type": "object",
                         "properties": {
@@ -859,7 +1232,7 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "files_write",
-        "description": "Create or overwrite a text file inside the workspace (up to 512 KiB; set overwrite=true to replace an existing file).",
+        "description": "Create or overwrite a text file inside the workspace (up to 2 MiB; set overwrite=true to replace an existing file).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -922,7 +1295,7 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "exec_tool",
-        "description": "Run a short synchronous allowlisted tool inside the workspace (<=30s): git, rg, pytest, python_check, npm_test, bun_test, go_test, cargo_check, session_sync, or wt. Use job_submit for commands >15s.",
+        "description": "Run a short synchronous allowlisted tool inside the workspace (<=30s): git (safe subcommands; guarded non-force 'git push' allowed in Power mode only, blocking force/delete/mirror on protected branches), rg, pytest, python_check, npm_test, bun_test, go_test, cargo_check, session_sync, or wt. Use job_submit for commands >15s.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -941,7 +1314,7 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "job_submit",
-        "description": "Submit a long-running allowlisted build/test command asynchronously (<=600s) so MCP calls never time out. Pass wait_sec=15 to get the result in one call if it finishes quickly, then poll with job_status(job_id, wait_sec=15) instead of sleeping in shell_exec.",
+        "description": "Submit a long-running allowlisted build/test command asynchronously (<=600s) so MCP calls never time out. Pass wait_sec=25 (0..25) to get the result in one call if it finishes quickly, then poll with job_status(job_id, wait_sec=25) instead of sleeping in shell_exec.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -952,7 +1325,7 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "args": {"type": "array", "items": {"type": "string"}, "default": []},
                 "cwd": {"type": "string", "default": "."},
                 "timeout_sec": {"type": "integer", "minimum": 1, "maximum": 600, "default": 300},
-                "wait_sec": {"type": "number", "minimum": 0, "maximum": 20, "default": 0, "description": "Optional initial long-poll wait in seconds (0..20). Returns full output immediately if the job completes in time."},
+                "wait_sec": {"type": "number", "minimum": 0, "maximum": 25, "default": 0, "description": "Optional initial long-poll wait in seconds (0..25). Wakes immediately on job completion."},
             },
             "required": ["tool"],
             "additionalProperties": False,
@@ -961,13 +1334,15 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "job_status",
-        "description": "Poll live streaming status and redacted stdout/stderr of an asynchronous background job. Set wait_sec (up to 20) to long-poll and return immediately when the job finishes instead of sleeping in shell_exec.",
+        "description": "Poll live streaming status and redacted stdout/stderr of an asynchronous background job. Set wait_sec (up to 25) to long-poll and wake immediately when the job finishes instead of sleeping in shell_exec; pass stdout_offset/stderr_offset for incremental delta logs.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "job_id": {"type": "string", "description": "Job ID returned by job_submit."},
                 "tail_chars": {"type": "integer", "minimum": 100, "maximum": 32000, "description": "Optional trailing character window for live logs."},
-                "wait_sec": {"type": "number", "minimum": 0, "maximum": 20, "default": 0, "description": "Optional long-poll wait in seconds (0..20). Returns immediately as soon as the job reaches a terminal state."},
+                "wait_sec": {"type": "number", "minimum": 0, "maximum": 25, "default": 0, "description": "Optional long-poll wait in seconds (0..25). Wakes immediately as soon as the job reaches a terminal state."},
+                "stdout_offset": {"type": "integer", "minimum": 0, "description": "Optional character offset to fetch only new stdout delta since the previous poll."},
+                "stderr_offset": {"type": "integer", "minimum": 0, "description": "Optional character offset to fetch only new stderr delta since the previous poll."},
             },
             "required": ["job_id"],
             "additionalProperties": False,
@@ -999,6 +1374,34 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
         },
         "annotations": {"title": "Cancel Async Job", "readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": False},
     },
+    {
+        "name": "checkpoints_manage",
+        "description": "List, inspect diffs, or atomically restore automatic pre-mutation file checkpoints created before files_patch, files_write, files_move, or files_delete.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["list", "diff", "restore"],
+                    "description": "list: list recent checkpoints; diff: inspect unified diff for cp_id; restore: atomically roll back files captured in cp_id.",
+                },
+                "cp_id": {
+                    "type": "string",
+                    "description": "Checkpoint ID (required for action='diff' or 'restore').",
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 100,
+                    "default": 20,
+                    "description": "Maximum number of checkpoints to return for action='list' (default 20).",
+                },
+            },
+            "required": ["action"],
+            "additionalProperties": False,
+        },
+        "annotations": {"title": "Manage File Checkpoints", "readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False},
+    },
 ]
 
 MCP_SHELL_TOOL_DEFINITION: dict[str, Any] = {
@@ -1028,7 +1431,8 @@ MCP_PROC_TOOL_DEFINITION: dict[str, Any] = {
     "description": (
         "Start, read, write stdin / Ctrl+C, list, or stop long-lived workspace-jailed background processes "
         "(dev servers, watchers, REPLs) in Power mode. Separate from async /jobs; supports optional "
-        "ready_pattern or wait_port polling on start and incremental cursor reads."
+        "ready_pattern or wait_port polling on start, incremental cursor reads, and wait_sec/wait_pattern long-polling "
+        "on read (0..25s) and write (0..15s) instead of sleeping."
     ),
     "inputSchema": {
         "type": "object",
@@ -1045,10 +1449,12 @@ MCP_PROC_TOOL_DEFINITION: dict[str, Any] = {
             "input": {"type": "string", "default": "", "description": "UTF-8 text to write to stdin (for action='write')."},
             "send_ctrl_c": {"type": "boolean", "default": False, "description": "Send Ctrl+C / SIGINT to the process group (for action='write')."},
             "cursor": {"type": "integer", "minimum": 0, "default": 0, "description": "Monotonic character cursor for incremental output reads (for action='read')."},
-            "max_chars": {"type": "integer", "minimum": 100, "maximum": 64000, "default": 16000, "description": "Maximum characters to return (for action='read')."},
+            "max_chars": {"type": "integer", "minimum": 100, "maximum": 64000, "default": 16000, "description": "Maximum characters to return (for action='read', or action='write' with wait_sec > 0)."},
             "ready_pattern": {"type": "string", "default": "", "description": "Optional regex to wait for in process output before returning (for action='start')."},
             "wait_port": {"type": "integer", "minimum": 0, "maximum": 65535, "default": 0, "description": "Optional 127.0.0.1 TCP port to wait for before returning (for action='start')."},
             "wait_timeout_sec": {"type": "number", "minimum": 0, "maximum": 15, "default": 0, "description": "Seconds to wait for ready_pattern/wait_port (capped at 15s; for action='start')."},
+            "wait_sec": {"type": "number", "minimum": 0, "maximum": 25, "default": 0, "description": "Optional long-poll wait in seconds (0..25 for action='read', 0..15 for action='write'). Wakes immediately on wait_pattern match, new output, or process exit."},
+            "wait_pattern": {"type": "string", "default": "", "description": "Optional regex pattern to wait for in process output before returning (for action='read' or action='write')."},
         },
         "required": ["action"],
         "additionalProperties": False,
@@ -1057,14 +1463,64 @@ MCP_PROC_TOOL_DEFINITION: dict[str, Any] = {
 }
 
 
-_MUTATING_MCP_TOOLS = frozenset({"files_patch", "files_write", "files_move", "files_delete", "job_submit", "job_cancel", "shell_exec", "proc_manage"})
+MCP_DESKTOP_HANDOFF_TOOL_DEFINITION: dict[str, Any] = {
+    "name": "desktop_handoff",
+    "description": (
+        "Opt-in local desktop handoff (only exposed when TASK_GATEWAY_ALLOW_DESKTOP_HANDOFF=1 and not in read-only mode): "
+        "open an http(s) URL in the default browser, open a non-executable workspace file in its default viewer, "
+        "send a rate-limited OS notification, write UTF-8 text to the clipboard (<=64 KiB), or read redacted clipboard text "
+        "(<=16 KiB; requires TASK_GATEWAY_ALLOW_CLIPBOARD_READ=1)."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "action": {
+                "type": "string",
+                "enum": ["open_url", "open_file", "notify", "clipboard_write", "clipboard_read"],
+                "description": "Local desktop handoff action to perform.",
+            },
+            "url": {"type": "string", "description": "HTTP(S) URL to open in the local browser (for action='open_url')."},
+            "path": {"type": "string", "description": "Relative non-executable file path inside workspace or '@mount/...' (for action='open_file')."},
+            "title": {"type": "string", "description": "Notification title (<=200 chars; for action='notify')."},
+            "body": {"type": "string", "description": "Notification body text (<=200 chars; for action='notify')."},
+            "message": {"type": "string", "description": "Alias for notification body text (for action='notify')."},
+            "text": {"type": "string", "description": "UTF-8 text to copy to the local clipboard (<=64 KiB; for action='clipboard_write')."},
+        },
+        "required": ["action"],
+        "additionalProperties": False,
+    },
+    "annotations": {"title": "Local Desktop Handoff (Opt-In)", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
+}
 
 
-def list_effective_tool_names(*, allow_shell: bool = False, read_only: bool = False) -> list[str]:
+_MUTATING_MCP_TOOLS = frozenset(
+    {
+        "files_patch",
+        "files_write",
+        "files_move",
+        "files_delete",
+        "checkpoints_manage",
+        "job_submit",
+        "job_cancel",
+        "shell_exec",
+        "proc_manage",
+        "desktop_handoff",
+    }
+)
+
+
+def list_effective_tool_names(
+    *,
+    allow_shell: bool = False,
+    read_only: bool = False,
+    allow_desktop_handoff: bool = False,
+) -> list[str]:
     names = [t["name"] for t in MCP_TOOL_DEFINITIONS if (not read_only or t["name"] not in _MUTATING_MCP_TOOLS)]
     if allow_shell and not read_only:
         names.append(MCP_SHELL_TOOL_DEFINITION["name"])
         names.append(MCP_PROC_TOOL_DEFINITION["name"])
+    if allow_desktop_handoff and not read_only:
+        names.append(MCP_DESKTOP_HANDOFF_TOOL_DEFINITION["name"])
     return names
 
 
@@ -1077,6 +1533,7 @@ def _render_consent_html(
     error_msg: str = "",
     allow_shell: bool = False,
     read_only: bool = False,
+    allow_desktop_handoff: bool = False,
     bind_port: int = 8787,
 ) -> str:
     hidden_html = "\n".join(
@@ -1085,8 +1542,15 @@ def _render_consent_html(
     )
     err_html = f'<div class="err">{html.escape(error_msg)}</div>' if error_msg else ""
     ui_url = f"http://127.0.0.1:{int(bind_port)}/ui"
+    tool_cnt = len(
+        list_effective_tool_names(
+            allow_shell=allow_shell,
+            read_only=read_only,
+            allow_desktop_handoff=allow_desktop_handoff,
+        )
+    )
     if read_only:
-        profile_badge = '<span class="badge warn">Read-only · 12 tools</span>'
+        profile_badge = f'<span class="badge warn">Read-only · {tool_cnt} tools</span>'
         scope_bullets = (
             "<li><strong>Read-Only Audit Mode (TASK_GATEWAY_READ_ONLY=1):</strong> browse, glob, search, outline, read code &amp; inspect images strictly inside the workspace</li>"
             "<li>Run read-only dev inspections (git status/diff/log, rg, local loopback GET probes)</li>"
@@ -1094,20 +1558,27 @@ def _render_consent_html(
         )
     else:
         profile_badge = (
-            '<span class="badge">Power · 20 tools</span>'
+            f'<span class="badge">Power · {tool_cnt} tools</span>'
             if allow_shell
-            else '<span class="badge">Standard · 18 tools</span>'
+            else f'<span class="badge">Standard · {tool_cnt} tools</span>'
         )
         shell_bullet = (
             '<li class="warn-li"><strong>Power Mode enabled (TASK_GATEWAY_ALLOW_SHELL=1):</strong> '
             "workspace-jailed shell commands (sync &lt;=30s, async jobs &lt;=600s) and persistent processes with clean env, secret redaction &amp; automatic file snapshots</li>"
             if allow_shell
-            else "<li>No arbitrary shell, no desktop GUI control, and automatic .env/.git isolation</li>"
+            else "<li>No arbitrary shell and automatic .env/.git isolation</li>"
+        )
+        desktop_bullet = (
+            '<li class="warn-li"><strong>Desktop Handoff enabled (TASK_GATEWAY_ALLOW_DESKTOP_HANDOFF=1):</strong> '
+            "open http(s) URLs or non-executable workspace files locally, show OS notifications, and clipboard handoff</li>"
+            if allow_desktop_handoff
+            else ("" if allow_shell else "<li>Zero desktop GUI control</li>")
         )
         scope_bullets = (
             "<li>Read, glob, search, outline, inspect images, patch, write, move, and delete files strictly inside the configured workspace</li>"
             "<li>Run allowlisted dev tools (git, tests, build checks, worktrees), live async jobs &amp; loopback HTTP probes</li>"
             + shell_bullet
+            + desktop_bullet
         )
     return f"""<!DOCTYPE html>
 <html lang="en" translate="no">
@@ -1354,9 +1825,9 @@ def _render_consent_html(
     {err_html}
     <form method="post" action="/oauth/authorize">
       {hidden_html}
-      <label for="gateway_token">Local Access Token (<code>TASK_GATEWAY_TOKEN</code>)</label>
-      <p class="hint">Need your token? Open <a href="{html.escape(ui_url, quote=True)}" target="_blank" rel="noopener">{html.escape(ui_url)}</a> and click <strong>Copy token</strong>, or run <code>gembridge token</code>.</p>
-      <input id="gateway_token" name="gateway_token" type="password" autocomplete="off" required autofocus placeholder="Paste 64-hex TASK_GATEWAY_TOKEN">
+      <label for="gateway_token">One-time Pairing Code (<code>XXXX-XXXX</code>) or Gateway Token</label>
+      <p class="hint">Need a code? Open <a href="{html.escape(ui_url, quote=True)}" target="_blank" rel="noopener">{html.escape(ui_url)}</a> to generate a 2-minute pairing code (or copy token), or run <code>gembridge pair</code> / <code>gembridge token</code>.</p>
+      <input id="gateway_token" name="gateway_token" type="password" autocomplete="off" required autofocus placeholder="One-time Pairing Code (XXXX-XXXX) or Gateway Token">
       <div class="row">
         <button type="submit" name="approve" value="1" class="approve">Approve Access</button>
         <button type="submit" name="deny" value="1" class="deny" formnovalidate>Deny</button>
@@ -1418,6 +1889,9 @@ def build_mcp_and_oauth_routes(
 ) -> list[Route]:
     """Build Starlette routes for RFC 9728 / RFC 8414 / OAuth 2.1 PKCE / DCR + MCP Streamable HTTP & SSE."""
     notify_hub = notification_hub or MCPNotificationHub()
+    add_revoke_cb = getattr(oauth_store, "add_on_revoke_callback", None)
+    if callable(add_revoke_cb):
+        add_revoke_cb(notify_hub.close_all)
     if mcp_hub is not None:
         setter = getattr(mcp_hub, "set_on_tools_changed", None)
         if callable(setter):
@@ -1446,6 +1920,8 @@ def build_mcp_and_oauth_routes(
         )
         eff_ro = bool(raw.get("read_only", read_only))
         eff_shell = False if eff_ro else bool(raw.get("allow_shell", allow_shell))
+        eff_desktop = False if eff_ro else bool(raw.get("allow_desktop_handoff", False))
+        eff_clipboard_read = False if (eff_ro or not eff_desktop) else bool(raw.get("allow_clipboard_read", False))
         eff_paused = bool(raw.get("writes_paused", False))
         eff_allowed = raw.get("allowed_tools", allowed_tools)
         eff_setup = bool(raw.get("setup_required", False))
@@ -1453,15 +1929,23 @@ def build_mcp_and_oauth_routes(
             "workspace_root": eff_ws,
             "public_url": eff_pub,
             "allow_shell": eff_shell,
+            "allow_desktop_handoff": eff_desktop,
+            "allow_clipboard_read": eff_clipboard_read,
             "read_only": eff_ro,
             "writes_paused": eff_paused,
             "allowed_tools": eff_allowed,
             "setup_required": eff_setup,
+            "mount_aliases": raw.get("mount_aliases"),
+            "hub_summary": raw.get("hub_summary"),
+            "shell_dialect": raw.get("shell_dialect"),
+            "desktop_clis": raw.get("desktop_clis"),
+            "is_broad_workspace": bool(raw.get("is_broad_workspace", False)),
         }
 
     def _build_effective_tool_defs(state: dict[str, Any]) -> list[dict[str, Any]]:
         eff_ro = bool(state["read_only"])
         eff_shell = bool(state["allow_shell"]) and not eff_ro
+        eff_desktop = bool(state.get("allow_desktop_handoff", False)) and not eff_ro
         eff_allowed = state.get("allowed_tools")
 
         defs = [
@@ -1502,6 +1986,8 @@ def build_mcp_and_oauth_routes(
                             enum_list.append("shell")
                 defs.append(json.loads(json.dumps(MCP_SHELL_TOOL_DEFINITION)))
                 defs.append(json.loads(json.dumps(MCP_PROC_TOOL_DEFINITION)))
+            if eff_desktop:
+                defs.append(json.loads(json.dumps(MCP_DESKTOP_HANDOFF_TOOL_DEFINITION)))
 
         if mcp_hub is not None:
             list_fn = getattr(mcp_hub, "list_exposed_tools", None)
@@ -1509,7 +1995,22 @@ def build_mcp_and_oauth_routes(
                 try:
                     bridged = list_fn(read_only=eff_ro)
                     if isinstance(bridged, list):
-                        defs.extend(bridged)
+                        for btool in bridged:
+                            if not isinstance(btool, dict):
+                                continue
+                            if btool.get("name") == "mcp_hub_search":
+                                bcopy = json.loads(json.dumps(btool))
+                                schema = bcopy.setdefault("inputSchema", {"type": "object", "properties": {}})
+                                props = schema.setdefault("properties", {})
+                                if isinstance(props, dict) and "include_schema" not in props:
+                                    props["include_schema"] = {
+                                        "type": "boolean",
+                                        "default": False,
+                                        "description": "Set true to include full JSON inputSchema for each matched tool (default false returns compact summaries).",
+                                    }
+                                defs.append(bcopy)
+                            else:
+                                defs.append(btool)
                 except Exception:
                     pass
         return defs
@@ -1650,7 +2151,7 @@ def build_mcp_and_oauth_routes(
         audit_event(ip, "POST", "/oauth/register", 201, {"client_id": reg["client_id"], "client_name": reg["client_name"]})
         return _no_store_json(reg, status_code=201, request=request, allow_methods="POST, OPTIONS")
 
-    def _validate_authorize_params(params: dict[str, str]) -> tuple[dict[str, Any] | None, str]:
+    async def _validate_authorize_params(params: dict[str, str]) -> tuple[dict[str, Any] | None, str]:
         response_type = params.get("response_type", "")
         client_id = params.get("client_id", "")
         redirect_uri = params.get("redirect_uri", "")
@@ -1658,7 +2159,7 @@ def build_mcp_and_oauth_routes(
         code_challenge_method = params.get("code_challenge_method", "")
         if response_type != "code":
             return None, "Only response_type=code is supported."
-        client = oauth_store.get_client(client_id)
+        client = await asyncio.to_thread(oauth_store.get_client, client_id)
         if not client:
             return None, "Unknown client_id (register first via POST /oauth/register)."
         if redirect_uri not in client["redirect_uris"]:
@@ -1666,6 +2167,17 @@ def build_mcp_and_oauth_routes(
         if code_challenge_method != "S256" or not (43 <= len(code_challenge) <= 128):
             return None, "PKCE S256 code_challenge is mandatory."
         return client, ""
+
+    def _redirect_display_host(uri: str) -> str:
+        parsed = urlparse(uri)
+        scheme = (parsed.scheme or "").lower()
+        if scheme in ("http", "https") and parsed.hostname:
+            try:
+                port = parsed.port
+            except ValueError:
+                port = None
+            return f"{parsed.hostname}:{port}" if port else parsed.hostname
+        return parsed.netloc or uri
 
     def _consent_headers() -> dict[str, str]:
         # Do NOT set `form-action 'self'` here: Chromium enforces `form-action` on the
@@ -1688,7 +2200,7 @@ def build_mcp_and_oauth_routes(
     async def handle_oauth_authorize_get(request: Request) -> Response:
         ip = client_ip(request)
         qp = {k: v for k, v in request.query_params.items()}
-        client, err = _validate_authorize_params(qp)
+        client, err = await _validate_authorize_params(qp)
         if err or client is None:
             audit_event(ip, "GET", "/oauth/authorize", 400, {"error": err})
             return _no_store_json({"error": "invalid_request", "error_description": err}, status_code=400)
@@ -1709,7 +2221,7 @@ def build_mcp_and_oauth_routes(
             "scope": qp.get("scope", "mcp:tools") or "mcp:tools",
             "resource": qp.get("resource", ""),
         }
-        rhost = urlparse(qp["redirect_uri"]).netloc or qp["redirect_uri"]
+        rhost = _redirect_display_host(qp["redirect_uri"])
         st = _runtime_state()
         page = _render_consent_html(
             client_name=client["client_name"],
@@ -1718,6 +2230,7 @@ def build_mcp_and_oauth_routes(
             hidden_fields=hidden,
             allow_shell=bool(st["allow_shell"]),
             read_only=bool(st["read_only"]),
+            allow_desktop_handoff=bool(st.get("allow_desktop_handoff", False)),
             bind_port=bind_port,
         )
         audit_event(ip, "GET", "/oauth/authorize", 200, {"client_id": client["client_id"], "redirect_host": rhost})
@@ -1733,14 +2246,14 @@ def build_mcp_and_oauth_routes(
             audit_event(ip, "POST", "/oauth/authorize", 400, {"reason": "bad_form"})
             return _no_store_json({"error": "invalid_request", "error_description": str(exc)}, status_code=400)
 
-        client, err = _validate_authorize_params(form)
+        client, err = await _validate_authorize_params(form)
         if err or client is None:
             audit_event(ip, "POST", "/oauth/authorize", 400, {"reason": "bad_params", "error": err})
             return _no_store_json({"error": "invalid_request", "error_description": err}, status_code=400)
 
         redirect_uri = form["redirect_uri"]
         state = form.get("state", "")
-        rhost = urlparse(redirect_uri).netloc or redirect_uri
+        rhost = _redirect_display_host(redirect_uri)
         st = _runtime_state()
 
         csrf_ok = await asyncio.to_thread(
@@ -1774,9 +2287,10 @@ def build_mcp_and_oauth_routes(
                 redirect_host=rhost,
                 workspace_root=_workspace_display_label(st),
                 hidden_fields=hidden,
-                error_msg="Authorization session was expired or refreshed. Please paste TASK_GATEWAY_TOKEN and click Approve Access again.",
+                error_msg="Authorization session was expired or refreshed. Enter a fresh Pairing Code or TASK_GATEWAY_TOKEN and click Approve Access again.",
                 allow_shell=bool(st["allow_shell"]),
                 read_only=bool(st["read_only"]),
+                allow_desktop_handoff=bool(st.get("allow_desktop_handoff", False)),
                 bind_port=bind_port,
             )
             return HTMLResponse(page, status_code=400, headers=_consent_headers())
@@ -1796,7 +2310,14 @@ def build_mcp_and_oauth_routes(
 
         submitted = form.get("gateway_token", "").strip()
         eff_api_token = api_token() if callable(api_token) else api_token
-        if not submitted or not eff_api_token or not hmac.compare_digest(submitted, eff_api_token):
+        auth_method = ""
+        if submitted and eff_api_token and hmac.compare_digest(submitted, eff_api_token):
+            auth_method = "gateway_token"
+        elif submitted:
+            pairing_ok = await asyncio.to_thread(oauth_store.consume_pairing_code, submitted)
+            if pairing_ok:
+                auth_method = "pairing_code"
+        if not auth_method:
             record_auth_failure(ip)
             audit_event(ip, "POST", "/oauth/authorize", 401, {"client_id": client["client_id"], "reason": "bad_gateway_token"})
             new_csrf = await asyncio.to_thread(
@@ -1821,9 +2342,10 @@ def build_mcp_and_oauth_routes(
                 redirect_host=rhost,
                 workspace_root=_workspace_display_label(st),
                 hidden_fields=hidden,
-                error_msg="Invalid TASK_GATEWAY_TOKEN. Copy the 64-hex token from your local /ui console or ~/.local-agent-gateway/gateway.env.",
+                error_msg="Invalid Pairing Code or TASK_GATEWAY_TOKEN. Generate a fresh 2-minute code in /ui (or run `gembridge pair`), or paste your 64-hex token.",
                 allow_shell=bool(st["allow_shell"]),
                 read_only=bool(st["read_only"]),
+                allow_desktop_handoff=bool(st.get("allow_desktop_handoff", False)),
                 bind_port=bind_port,
             )
             return HTMLResponse(page, status_code=401, headers=_consent_headers())
@@ -1836,7 +2358,13 @@ def build_mcp_and_oauth_routes(
             resource=form.get("resource", ""),
             scope=form.get("scope", "mcp:tools") or "mcp:tools",
         )
-        audit_event(ip, "POST", "/oauth/authorize", 302, {"client_id": client["client_id"], "decision": "approved"})
+        audit_event(
+            ip,
+            "POST",
+            "/oauth/authorize",
+            302,
+            {"client_id": client["client_id"], "decision": "approved", "auth_method": auth_method},
+        )
         return _redirect_with({"code": code, "state": state})
 
     async def handle_oauth_token(request: Request) -> JSONResponse:
@@ -1974,10 +2502,21 @@ def build_mcp_and_oauth_routes(
         state = _runtime_state()
         eff_ro = bool(state["read_only"])
         eff_shell = bool(state["allow_shell"]) and not eff_ro
+        eff_desktop = bool(state.get("allow_desktop_handoff", False)) and not eff_ro
         eff_paused = bool(state["writes_paused"])
 
         if name == "workspace_spec":
-            st, data = await _dispatch_internal(orig_request, "spec", "GET", "/v1/spec")
+            qp_spec: dict[str, Any] = {}
+            raw_inc = arguments.get("include")
+            if isinstance(raw_inc, list):
+                inc_clean = [str(x).strip() for x in raw_inc if str(x).strip()]
+                if inc_clean:
+                    qp_spec["include"] = ",".join(inc_clean)
+            elif isinstance(raw_inc, str) and raw_inc.strip():
+                qp_spec["include"] = raw_inc.strip()
+            if "tree_max_entries" in arguments and arguments["tree_max_entries"] is not None:
+                qp_spec["tree_max_entries"] = arguments["tree_max_entries"]
+            st, data = await _dispatch_internal(orig_request, "spec", "GET", "/v1/spec", query_params=qp_spec or None)
         elif name == "files_list":
             qp: dict[str, Any] = {}
             if "path" in arguments:
@@ -1991,6 +2530,10 @@ def build_mcp_and_oauth_routes(
             st, data = await _dispatch_internal(orig_request, "files_glob", "POST", "/v1/files/glob", json_body=arguments)
         elif name == "files_search":
             st, data = await _dispatch_internal(orig_request, "files_search", "POST", "/v1/files/search", json_body=arguments)
+        elif name == "files_search_batch":
+            if "files_search_batch" not in handlers:
+                return _tool_err({"ok": False, "error": "files_search_batch handler not registered"})
+            st, data = await _dispatch_internal(orig_request, "files_search_batch", "POST", "/v1/files/search_batch", json_body=arguments)
         elif name == "files_outline":
             if "files_outline" not in handlers:
                 return _tool_err({"ok": False, "error": "files_outline handler not registered"})
@@ -2061,22 +2604,38 @@ def build_mcp_and_oauth_routes(
                     }
                 )
             action = str(arguments.get("action") or "").strip().lower()
+            pid = str(arguments.get("proc_id") or "").strip()
+            pid_params = {"proc_id": pid} if pid else None
             if "procs_manage" in handlers:
                 st, data = await _dispatch_internal(orig_request, "procs_manage", "POST", "/v1/procs/manage", json_body=arguments)
             elif action == "start" and "procs_start" in handlers:
                 st, data = await _dispatch_internal(orig_request, "procs_start", "POST", "/v1/procs/start", json_body=arguments)
             elif action == "read" and "procs_read" in handlers:
-                st, data = await _dispatch_internal(orig_request, "procs_read", "POST", "/v1/procs/read", json_body=arguments)
+                read_path = f"/v1/procs/{pid}/read" if pid else "/v1/procs/read"
+                st, data = await _dispatch_internal(orig_request, "procs_read", "POST", read_path, path_params=pid_params, json_body=arguments)
             elif action == "write" and "procs_write" in handlers:
-                st, data = await _dispatch_internal(orig_request, "procs_write", "POST", "/v1/procs/write", json_body=arguments)
+                write_path = f"/v1/procs/{pid}/write" if pid else "/v1/procs/write"
+                st, data = await _dispatch_internal(orig_request, "procs_write", "POST", write_path, path_params=pid_params, json_body=arguments)
             elif action == "list" and "procs_list" in handlers:
                 st, data = await _dispatch_internal(orig_request, "procs_list", "GET", "/v1/procs/list")
             elif action == "stop" and "procs_stop" in handlers:
-                st, data = await _dispatch_internal(orig_request, "procs_stop", "POST", "/v1/procs/stop", json_body=arguments)
+                st, data = await _dispatch_internal(orig_request, "procs_stop", "POST", "/v1/procs/stop", path_params=pid_params, json_body=arguments)
             elif action not in ("start", "read", "write", "list", "stop"):
                 return _tool_err({"ok": False, "error": f"Invalid proc_manage action: {action!r}"})
             else:
                 return _tool_err({"ok": False, "error": f"proc_manage handler for action={action!r} not registered"})
+        elif name == "desktop_handoff":
+            if eff_ro or not eff_desktop:
+                return _tool_err(
+                    {
+                        "ok": False,
+                        "error": "Desktop handoff is disabled (read-only mode or TASK_GATEWAY_ALLOW_DESKTOP_HANDOFF=0)",
+                        "hint": "Enable Desktop Handoff in /ui or set TASK_GATEWAY_ALLOW_DESKTOP_HANDOFF=1 (and TASK_GATEWAY_READ_ONLY=0) in gateway.env.",
+                    }
+                )
+            if "desktop_handoff" not in handlers:
+                return _tool_err({"ok": False, "error": "desktop_handoff handler not registered"})
+            st, data = await _dispatch_internal(orig_request, "desktop_handoff", "POST", "/v1/desktop/handoff", json_body=arguments)
         elif name == "exec_tool":
             st, data = await _dispatch_internal(orig_request, "exec", "POST", "/v1/exec", json_body=arguments)
         elif name == "job_submit":
@@ -2091,6 +2650,10 @@ def build_mcp_and_oauth_routes(
                     qp["tail_chars"] = arguments["tail_chars"]
                 if "wait_sec" in arguments:
                     qp["wait_sec"] = arguments["wait_sec"]
+                if "stdout_offset" in arguments:
+                    qp["stdout_offset"] = arguments["stdout_offset"]
+                if "stderr_offset" in arguments:
+                    qp["stderr_offset"] = arguments["stderr_offset"]
                 st, data = await _dispatch_internal(orig_request, "jobs_get", "GET", f"/jobs/{jid}", path_params={"job_id": jid}, query_params=qp)
         elif name == "job_list":
             qp = {"limit": arguments["limit"]} if "limit" in arguments else {}
@@ -2101,11 +2664,45 @@ def build_mcp_and_oauth_routes(
                 st, data = 400, {"ok": False, "error": "job_id is required"}
             else:
                 st, data = await _dispatch_internal(orig_request, "jobs_cancel", "POST", f"/jobs/{jid}/cancel", path_params={"job_id": jid})
+        elif name == "checkpoints_manage":
+            if eff_ro:
+                return _tool_err({"ok": False, "error": "Gateway is in read-only mode (checkpoints_manage disabled)"})
+            act = str(arguments.get("action", "")).strip().lower()
+            if act == "list":
+                if "checkpoints_list" not in handlers:
+                    return _tool_err({"ok": False, "error": "checkpoints_list handler not registered"})
+                lim = max(1, min(100, int(arguments.get("limit", 20) or 20)))
+                st, data = await _dispatch_internal(orig_request, "checkpoints_list", "GET", "/v1/checkpoints", query_params={"limit": lim})
+            elif act == "diff":
+                if "checkpoints_diff" not in handlers:
+                    return _tool_err({"ok": False, "error": "checkpoints_diff handler not registered"})
+                cp_id = str(arguments.get("cp_id", "")).strip()
+                if not cp_id:
+                    return _tool_err({"ok": False, "error": "cp_id is required for action='diff'"})
+                st, data = await _dispatch_internal(
+                    orig_request, "checkpoints_diff", "GET", f"/v1/checkpoints/{cp_id}/diff", path_params={"cp_id": cp_id}
+                )
+            elif act == "restore":
+                if eff_paused:
+                    return _tool_err({"ok": False, "error": "Gateway writes are paused via Local Control UI"})
+                if "checkpoints_restore" not in handlers:
+                    return _tool_err({"ok": False, "error": "checkpoints_restore handler not registered"})
+                cp_id = str(arguments.get("cp_id", "")).strip()
+                if not cp_id:
+                    return _tool_err({"ok": False, "error": "cp_id is required for action='restore'"})
+                st, data = await _dispatch_internal(
+                    orig_request, "checkpoints_restore", "POST", f"/v1/checkpoints/{cp_id}/restore", path_params={"cp_id": cp_id}
+                )
+            else:
+                return _tool_err({"ok": False, "error": f"Invalid checkpoints_manage action: {act!r} (expected list, diff, or restore)"})
         else:
             if mcp_hub is not None:
+                call_args = dict(arguments)
+                if name == "mcp_hub_search" and "include_schema" in call_args:
+                    call_args["include_schema"] = bool(call_args["include_schema"])
                 bridge_fn = getattr(mcp_hub, "handle_meta_or_bridged_call", None)
                 if callable(bridge_fn):
-                    res = bridge_fn(name, arguments, read_only=eff_ro, writes_paused=eff_paused)
+                    res = bridge_fn(name, call_args, read_only=eff_ro, writes_paused=eff_paused)
                     if inspect.isawaitable(res):
                         res = await res
                     if isinstance(res, tuple) and len(res) == 2:
@@ -2118,6 +2715,28 @@ def build_mcp_and_oauth_routes(
                                 out_res.setdefault("isError", False)
                                 return out_res
                             return _tool_err({"ok": False, "error": f"Invalid bridged result for tool: {name}"})
+                elif name == "mcp_hub_search":
+                    search_fn = getattr(mcp_hub, "search_tools", None)
+                    if callable(search_fn):
+                        sres = search_fn(
+                            query=str(call_args.get("query") or ""),
+                            server=str(call_args.get("server") or ""),
+                            limit=int(call_args.get("limit", 25) or 25),
+                            read_only=eff_ro,
+                            include_schema=bool(call_args.get("include_schema", False)),
+                        )
+                        if inspect.isawaitable(sres):
+                            sres = await sres
+                        if isinstance(sres, dict):
+                            if isinstance(sres.get("content"), list):
+                                out_res = dict(sres)
+                                out_res.setdefault("isError", False)
+                                return out_res
+                            return {
+                                "content": [{"type": "text", "text": _compact_json(sres)}],
+                                "structuredContent": sres,
+                                "isError": False,
+                            }
             return _tool_err({"ok": False, "error": f"Unknown tool: {name}"})
 
         is_err = st >= 400 or (data.get("ok") is False)
@@ -2129,6 +2748,124 @@ def build_mcp_and_oauth_routes(
         if not is_err:
             res["structuredContent"] = data
         return res
+
+    def _build_initialize_instructions(st: dict[str, Any]) -> str:
+        eff_ws = st["workspace_root"]
+        eff_ro = bool(st["read_only"])
+        eff_shell = bool(st["allow_shell"]) and not eff_ro
+        eff_desktop = bool(st.get("allow_desktop_handoff", False)) and not eff_ro
+
+        raw_dialect = str(st.get("shell_dialect") or "").strip()
+        if raw_dialect and any(tok in raw_dialect.lower() for tok in ("powershell", "pwsh", "bash", "zsh", "sh", ";")):
+            dialect_str = raw_dialect
+        elif os.name == "nt":
+            dialect_str = "Windows PowerShell 5.1 (chain commands with ';', NOT '&&')"
+        elif sys.platform == "darwin":
+            dialect_str = "macOS zsh/bash"
+        else:
+            dialect_str = "Linux bash/sh"
+
+        parts: list[str] = [f"GemBridge local workspace MCP gateway for {eff_ws} ({dialect_str})."]
+
+        raw_mounts = st.get("mount_aliases")
+        mount_labels: list[str] = []
+        if isinstance(raw_mounts, list):
+            for item in raw_mounts[:10]:
+                if isinstance(item, dict):
+                    al = str(item.get("alias") or "").strip().lstrip("@")
+                    md = str(item.get("mode") or "rw").strip()
+                    if al:
+                        mount_labels.append(f"@{al}({md})")
+                elif isinstance(item, str) and item.strip():
+                    s_al = item.strip()
+                    mount_labels.append(s_al if s_al.startswith("@") else f"@{s_al}")
+        elif isinstance(raw_mounts, dict):
+            for k, v in list(raw_mounts.items())[:10]:
+                al = str(k).strip().lstrip("@")
+                md = str(v).strip() if isinstance(v, str) else "rw"
+                if al:
+                    mount_labels.append(f"@{al}({md})")
+        if mount_labels:
+            parts.append(f"Active mounts: {', '.join(mount_labels)}.")
+
+        hub_text = ""
+        raw_hub = st.get("hub_summary")
+        if isinstance(raw_hub, str) and raw_hub.strip():
+            hub_text = raw_hub.strip()
+        else:
+            hub_servers: list[dict[str, Any]] = []
+            if isinstance(raw_hub, list):
+                if all(isinstance(x, str) for x in raw_hub):
+                    items_s = [x.strip() for x in raw_hub if x.strip()]
+                    if items_s:
+                        extra = f" +{len(items_s) - 6} more" if len(items_s) > 6 else ""
+                        hub_text = f"MCP Hub: {', '.join(items_s[:6])}{extra}."
+                else:
+                    hub_servers = [x for x in raw_hub if isinstance(x, dict)]
+            elif isinstance(raw_hub, dict) and isinstance(raw_hub.get("servers"), list):
+                hub_servers = [x for x in raw_hub["servers"] if isinstance(x, dict)]
+            elif mcp_hub is not None:
+                sum_fn = getattr(mcp_hub, "get_ui_summary", None)
+                if callable(sum_fn):
+                    try:
+                        summary = sum_fn()
+                        if isinstance(summary, dict) and isinstance(summary.get("servers"), list):
+                            hub_servers = [x for x in summary["servers"] if isinstance(x, dict)]
+                    except Exception:
+                        hub_servers = []
+            enabled_srv = [s for s in hub_servers if s.get("enabled", True)] if not hub_text else []
+            if enabled_srv:
+                descs: list[str] = []
+                has_cat = False
+                for s in enabled_srv[:6]:
+                    sname = str(s.get("name") or "").strip()
+                    smode = str(s.get("mode") or "direct").strip()
+                    tcnt = s.get("tool_count")
+                    if tcnt is None and isinstance(s.get("cached_tools"), list):
+                        tcnt = len(s["cached_tools"])
+                    if smode == "catalog":
+                        has_cat = True
+                    if sname:
+                        descs.append(f"{sname}({smode}{f', {tcnt}t' if tcnt is not None else ''})")
+                extra = f" +{len(enabled_srv) - 6} more" if len(enabled_srv) > 6 else ""
+                cat_hint = " (use mcp_hub_search/mcp_hub_call for catalog servers)" if has_cat else ""
+                if descs:
+                    hub_text = f"MCP Hub: {', '.join(descs)}{extra}{cat_hint}."
+        if hub_text:
+            parts.append(hub_text)
+
+        parts.append(
+            "Web-speed discipline: orient in 1 call via workspace_spec(include=['tree','git','runtime','ports','hub']); "
+            "batch searches/globs/outlines with files_search_batch (1-8 queries) and reads with files_read_batch (up to 10 slices / 2000 lines); "
+            "use files_outline before reading large files and files_read_image for visuals."
+        )
+        if eff_ro:
+            parts.append("Running in READ-ONLY audit mode (file writes, shell, and desktop handoff disabled).")
+        else:
+            parts.append(
+                "Edit with files_patch (single or atomic multi-file up to 20 files), files_write (<=2 MiB), files_move, or files_delete; "
+                "roll back any edit atomically with checkpoints_manage(action='list'|'diff'|'restore'); "
+                "probe dev servers with local_http_check; run <=30s tools via exec_tool and long commands via job_submit(wait_sec=25) + job_status(wait_sec=25, stdout_offset=...)."
+            )
+            if st.get("is_broad_workspace"):
+                parts.append(
+                    "Workspace is a broad drive root; when calling memory tools with a project scope, ALWAYS pass the explicit sub-project folder path (never the bare drive root)."
+                )
+            if eff_shell:
+                parts.append(
+                    "Power mode enabled: shell_exec (<=30s), job_submit(tool='shell', wait_sec=25), and proc_manage(wait_sec=25, wait_pattern=...) for dev servers/REPLs. "
+                    "NEVER run pure Start-Sleep/sleep commands; use built-in wait_sec/wait_pattern instead."
+                )
+                d_clis = st.get("desktop_clis")
+                if isinstance(d_clis, list) and "agent-desktop" in d_clis:
+                    parts.append(
+                        "Local desktop GUI CLI on PATH: agent-desktop (invoke via shell_exec; on PowerShell quote '@ref' ids)."
+                    )
+            else:
+                parts.append("NEVER waste turns sleeping; use job_submit/job_status wait_sec (up to 25s).")
+            if eff_desktop:
+                parts.append("Opt-in desktop_handoff is enabled.")
+        return " ".join(parts)
 
     async def _handle_jsonrpc_message(
         orig_request: Request,
@@ -2154,32 +2891,11 @@ def build_mcp_and_oauth_routes(
             neg_ver = req_ver if req_ver in SUPPORTED_MCP_VERSIONS else SUPPORTED_MCP_VERSIONS[0]
             session_id = f"lagk_mcp_{secrets.token_hex(12)}"
             st = _runtime_state()
-            eff_ws = st["workspace_root"]
-            eff_ro = bool(st["read_only"])
-            eff_shell = bool(st["allow_shell"]) and not eff_ro
             result = {
                 "protocolVersion": neg_ver,
                 "capabilities": {"tools": {"listChanged": True}},
                 "serverInfo": {"name": MCP_SERVER_NAME, "version": MCP_SERVER_VERSION},
-                "instructions": (
-                    f"Jailed local workspace MCP gateway for {eff_ws}. "
-                    "Prefer files_glob + files_outline + files_read_batch to inspect code in minimal roundtrips, "
-                    "files_read_image to inspect screenshots/diagrams, local_http_check to verify local dev servers, "
-                    + (
-                        "Running in READ-ONLY audit mode (writes and shell disabled)."
-                        if eff_ro
-                        else (
-                            "files_patch (single or multi-file) / files_write / files_move / files_delete to edit files, "
-                            "exec_tool for short allowlisted commands (<=30s), and job_submit + job_status(wait_sec=15) for long builds/tests (<=600s)."
-                            + (
-                                " Power mode is enabled: use shell_exec (<=30s), job_submit(tool='shell', args=['<cmd>']) (<=600s), "
-                                "and proc_manage for persistent dev servers or interactive processes."
-                                if eff_shell
-                                else ""
-                            )
-                        )
-                    )
-                ),
+                "instructions": _build_initialize_instructions(st),
             }
             return ({"jsonrpc": "2.0", "id": req_id, "result": result} if has_id else None), session_id, neg_ver
 
@@ -2438,15 +3154,23 @@ def build_mcp_and_oauth_routes(
                         sd_task = asyncio.create_task(shutdown_event.wait())
                         wait_tasks.append(sd_task)
 
-                    done, pending = await asyncio.wait(
-                        wait_tasks,
-                        timeout=SSE_PING_INTERVAL_S,
-                        return_when=asyncio.FIRST_COMPLETED,
-                    )
-                    for t in pending:
-                        t.cancel()
-                    if pending:
-                        await asyncio.gather(*pending, return_exceptions=True)
+                    done: set[asyncio.Task[Any]] = set()
+                    pending: set[asyncio.Task[Any]] = set(wait_tasks)
+                    try:
+                        done, pending = await asyncio.wait(
+                            wait_tasks,
+                            timeout=SSE_PING_INTERVAL_S,
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                    finally:
+                        to_cancel = [t for t in pending if not t.done()]
+                        for t in to_cancel:
+                            t.cancel()
+                        if to_cancel:
+                            try:
+                                await asyncio.gather(*to_cancel, return_exceptions=True)
+                            except asyncio.CancelledError:
+                                pass
 
                     if not done:
                         if await request.is_disconnected():
@@ -2468,7 +3192,12 @@ def build_mcp_and_oauth_routes(
                 notify_hub.unsubscribe(queue)
 
         audit_event(ip, "GET", "/mcp", 200, {"stream": "sse"})
-        return StreamingResponse(_sse_stream(), media_type="text/event-stream", headers=sse_headers)
+        return _ManagedSSEResponse(
+            _sse_stream(),
+            media_type="text/event-stream",
+            headers=sse_headers,
+            on_cleanup=lambda: notify_hub.unsubscribe(queue),
+        )
 
     async def handle_mcp_delete(request: Request) -> Response:
         if not request.headers.get("authorization", "").strip():
@@ -2477,8 +3206,11 @@ def build_mcp_and_oauth_routes(
         if not ok:
             assert err is not None
             return _mcp_auth_challenge(request, err)
-        audit_event(client_ip(request), "DELETE", "/mcp", 200, {})
-        return _no_store_json({"ok": True}, request=request, allow_methods="POST, GET, HEAD, DELETE, OPTIONS")
+        raw_sid = request.headers.get("mcp-session-id", "").strip()
+        existing_sid = raw_sid if _SAFE_SESSION_ID_RE.match(raw_sid) else ""
+        closed = notify_hub.close_session(existing_sid) if existing_sid else 0
+        audit_event(client_ip(request), "DELETE", "/mcp", 200, {"session_id": existing_sid, "closed_streams": closed})
+        return _no_store_json({"ok": True, "closed_streams": closed}, request=request, allow_methods="POST, GET, HEAD, DELETE, OPTIONS")
 
     return [
         Route("/.well-known/oauth-protected-resource", handle_protected_resource_metadata, methods=["GET"]),

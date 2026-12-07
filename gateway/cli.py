@@ -23,6 +23,8 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 import webbrowser
 
@@ -36,12 +38,26 @@ REPO_ROOT = GATEWAY_DIR.parent
 if str(GATEWAY_DIR) not in sys.path:
     sys.path.insert(0, str(GATEWAY_DIR))
 
-import config as cfg  # noqa: E402
-import mcp_server  # noqa: E402
+try:
+    from . import __version__ as _PKG_VERSION
+    from . import config as cfg
+    from . import doctor
+    from . import mcp_server
+    from . import service as svc
+except ImportError:
+    try:
+        from gateway import __version__ as _PKG_VERSION
+    except ImportError:
+        _PKG_VERSION = "0.7.0"
+    import config as cfg  # noqa: E402
+    import doctor  # noqa: E402
+    import mcp_server  # noqa: E402
+    import service as svc  # noqa: E402
 
 IS_WIN = sys.platform == "win32"
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _TRYCF_RE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com", re.IGNORECASE)
+_LOOPBACK_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def _kill_tree(proc: subprocess.Popen | None) -> None:
@@ -275,29 +291,129 @@ def _copy_clipboard(secret: str) -> bool:
     return False
 
 
-def _upsert_env(env_file: Path, updates: dict[str, str]) -> None:
-    env_file.parent.mkdir(parents=True, exist_ok=True)
-    lines = env_file.read_text(encoding="utf-8-sig", errors="replace").splitlines() if env_file.is_file() else ["# Managed by GemBridge CLI - KEEP PRIVATE"]
-    seen: set[str] = set()
-    out: list[str] = []
-    for ln in lines:
-        s = ln.strip()
-        bare = s[7:].strip() if s.startswith("export ") else s
-        if "=" in bare and not bare.startswith("#"):
-            k = bare.split("=", 1)[0].strip()
-            if k in updates:
-                if k not in seen:
-                    out.append(f"{k}={updates[k]}")
-                    seen.add(k)
-                continue
-        out.append(ln)
-    for k, v in updates.items():
-        if k not in seen:
-            out.append(f"{k}={v}")
-    tmp = env_file.with_name(f".{env_file.name}.{secrets.token_hex(5)}.tmp")
-    tmp.write_text("\n".join(out) + "\n", encoding="utf-8", newline="\n")
-    cfg.tighten_file_acl(tmp, is_dir=False)
-    os.replace(tmp, env_file)
+def _is_ephemeral_url(url: str) -> bool:
+    try:
+        host = (urllib.parse.urlparse((url or "").strip()).hostname or "").lower()
+    except ValueError:
+        return False
+    return host == "trycloudflare.com" or host.endswith(".trycloudflare.com")
+
+
+def _sync_runtime_public_url(port: int, token: str, public_url: str, *, persist: bool) -> bool:
+    """Hot-sync live tunnel URL into the running gateway without touching UI CSRF."""
+    if not token:
+        return False
+    payload = json.dumps({"public_url": public_url, "persist": bool(persist)}).encode("utf-8")
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{port}/_local/api/runtime-url",
+        data=payload,
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+        },
+    )
+    try:
+        with _LOOPBACK_OPENER.open(req, timeout=3.0) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
+
+
+def _sync_tunnel_after_start(
+    port: int,
+    token: str,
+    env_file: Path,
+    env_map: dict[str, str],
+    tunnel_mode: str,
+    public_url: str,
+) -> None:
+    """
+    Sync live tunnel URL to the running gateway:
+    - Persist TASK_GATEWAY_PUBLIC_URL ONLY for permanent Tailscale Funnel URLs.
+    - NEVER persist ephemeral *.trycloudflare.com URLs into gateway.env.
+    - Under --tunnel none, hot-clear stale *.trycloudflare.com URLs in runtime memory.
+    """
+    if public_url:
+        is_funnel = (tunnel_mode == "funnel") and (not _is_ephemeral_url(public_url))
+        synced = _sync_runtime_public_url(port, token, public_url, persist=is_funnel)
+        if is_funnel and not synced and env_file.is_file():
+            cfg.upsert_env_values(env_file, {"TASK_GATEWAY_PUBLIC_URL": public_url})
+        return
+    if tunnel_mode == "none":
+        existing_pub = env_map.get("TASK_GATEWAY_PUBLIC_URL", "").strip()
+        if existing_pub and _is_ephemeral_url(existing_pub):
+            _sync_runtime_public_url(port, token, "", persist=False)
+
+
+def _ensure_ripgreprc(home_dir: Path) -> None:
+    rg_cfg = home_dir / ".ripgreprc"
+    if not rg_cfg.exists():
+        rg_cfg.write_text("--max-columns=2048\n--max-columns-preview\n", encoding="utf-8", newline="\n")
+
+
+def _validate_home_dir(home_dir: Path) -> Path:
+    resolved = home_dir.expanduser().resolve()
+    if resolved == resolved.parent or resolved == Path.home().resolve():
+        raise ValueError(
+            f"Refusing to use filesystem root or user home directory ({resolved}) as control plane."
+        )
+    return resolved
+
+
+def _validate_cli_workspace(
+    raw_ws: str,
+    home_dir: Path,
+    *,
+    allow_broad: bool = False,
+    allow_self: bool = False,
+) -> Path:
+    ws = cfg.validate_workspace_path(
+        raw_ws,
+        allow_broad_roots=allow_broad,
+        forbidden_dirs=(home_dir,),
+        must_exist=True,
+    )
+    if (
+        not allow_self
+        and (REPO_ROOT / "init.py").is_file()
+        and os.path.normcase(str(ws)) == os.path.normcase(str(REPO_ROOT.resolve()))
+    ):
+        raise ValueError(
+            f"Target --workspace ({ws}) points to GemBridge itself. "
+            "Pick one of your own code project folders (or pass --allow-self-workspace if intentional)."
+        )
+    return ws
+
+
+def _write_pid_file(home_dir: Path, *, server_pid: int, port: int, tunnel_pid: int = 0) -> Path:
+    state_dir = home_dir / "state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    pid_file = state_dir / "task_gateway.pid"
+    payload = {
+        "supervisor_pid": os.getpid(),
+        "server_pid": int(server_pid),
+        "port": int(port),
+        "launcher": "cli_up",
+        "tunnel_pid": int(tunnel_pid),
+    }
+    pid_file.write_text(json.dumps(payload), encoding="utf-8")
+    return pid_file
+
+
+def _cleanup_pid_file(pid_file: Path | None, *, expected_server_pid: int | None) -> None:
+    if pid_file is None or not pid_file.exists():
+        return
+    try:
+        data = json.loads(pid_file.read_text(encoding="utf-8"))
+        if expected_server_pid is not None and int(data.get("server_pid") or 0) != int(expected_server_pid):
+            return
+    except Exception:
+        pass
+    try:
+        pid_file.unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 def _resolve_requested_profile(args: argparse.Namespace) -> str | None:
@@ -310,8 +426,28 @@ def _resolve_requested_profile(args: argparse.Namespace) -> str | None:
     return None
 
 
+def _resolve_port(explicit_port: int, env_map: dict[str, str]) -> int:
+    if explicit_port:
+        return cfg.validate_port(explicit_port)
+    raw = env_map.get("TASK_GATEWAY_PORT", "").strip()
+    if raw:
+        return cfg.validate_port(int(raw))
+    return 8787
+
+
 def _run_up(args: argparse.Namespace) -> int:
-    home_dir = Path(args.home).expanduser().resolve() if args.home else cfg.resolve_home()
+    try:
+        home_dir = _validate_home_dir(Path(args.home) if args.home else cfg.resolve_home())
+    except ValueError as exc:
+        sys.stderr.write(f"[ERROR] {exc}\n")
+        return 2
+    if args.port:
+        try:
+            cfg.validate_port(args.port)
+        except ValueError as exc:
+            sys.stderr.write(f"[ERROR] {exc}\n")
+            return 2
+
     env_file = home_dir / "gateway.env"
     req_profile = _resolve_requested_profile(args)
 
@@ -322,8 +458,13 @@ def _run_up(args: argparse.Namespace) -> int:
         for sub in ("state", "logs"):
             (home_dir / sub).mkdir(parents=True, exist_ok=True)
         cfg.tighten_file_acl(home_dir, is_dir=True)
+        _ensure_ripgreprc(home_dir)
         env_map = cfg.parse_env_file(env_file) if env_file.is_file() else {}
-        port = int(args.port or env_map.get("TASK_GATEWAY_PORT", "8787"))
+        try:
+            port = _resolve_port(args.port, env_map)
+        except ValueError as exc:
+            sys.stderr.write(f"[ERROR] {exc}\n")
+            return 2
 
         port_state = _probe_port_state(port)
         if port_state == "gembridge":
@@ -368,6 +509,7 @@ def _run_up(args: argparse.Namespace) -> int:
 
         gw_proc: subprocess.Popen | None = None
         cf_proc: subprocess.Popen | None = None
+        pid_file: Path | None = None
         stop_evt = threading.Event()
 
         def _on_setup_signal(_signum: int, _frame: object) -> None:
@@ -379,11 +521,12 @@ def _run_up(args: argparse.Namespace) -> int:
 
         try:
             gw_proc = subprocess.Popen([sys.executable, str(GATEWAY_DIR / "task_gateway.py")], **gw_kwargs)
+            pid_file = _write_pid_file(home_dir, server_pid=gw_proc.pid, port=port)
             if not _wait_health(port, timeout_s=15.0):
                 sys.stderr.write(f"[ERROR] GemBridge setup server failed to become healthy on http://127.0.0.1:{port}/health\n")
                 return 1
             print("=" * 64)
-            print(f"  GemBridge v{mcp_server.MCP_SERVER_VERSION} - First-Run Setup Wizard")
+            print(f"  GemBridge v{_PKG_VERSION} - First-Run Setup Wizard")
             print("-" * 64)
             print(f"  Local Console  : http://127.0.0.1:{port}/ui")
             print("  Mode           : SETUP REQUIRED (loopback-only; tunnel starts after setup)")
@@ -407,20 +550,23 @@ def _run_up(args: argparse.Namespace) -> int:
                     ov = _fetch_local_overview(port)
                     if ov and ov.get("ok") and not ov.get("setup_required"):
                         tunnel_started = True
+                        post_env = cfg.parse_env_file(env_file) if env_file.is_file() else {}
+                        setup_tok = post_env.get("TASK_GATEWAY_TOKEN", "").strip()
                         t_mode = _resolve_tunnel_mode(args.tunnel)
                         pub_url, cf_proc = _start_tunnel(t_mode, port)
-                        if pub_url and env_file.is_file():
-                            _upsert_env(env_file, {"TASK_GATEWAY_PUBLIC_URL": pub_url})
-                        mcp_ep = f"{pub_url}/mcp" if pub_url else str(ov.get("mcp_url") or f"http://127.0.0.1:{port}/mcp")
+                        if cf_proc is not None:
+                            _write_pid_file(home_dir, server_pid=gw_proc.pid, port=port, tunnel_pid=cf_proc.pid)
+                        _sync_tunnel_after_start(port, setup_tok, env_file, post_env, t_mode, pub_url)
+                        mcp_ep = f"{pub_url}/mcp" if pub_url else f"http://127.0.0.1:{port}/mcp"
                         print("")
                         print("=" * 64)
-                        print(f"  GemBridge v{mcp_server.MCP_SERVER_VERSION} is LIVE")
+                        print(f"  GemBridge v{_PKG_VERSION} is LIVE")
                         print("-" * 64)
                         print(f"  MCP Endpoint   : {mcp_ep}")
                         print(f"  Local Console  : http://127.0.0.1:{port}/ui")
                         print(f"  Workspace      : {ov.get('workspace_root', '-')}")
                         print(f"  Mode           : {str(ov.get('security_profile', 'power')).upper()} ({ov.get('mcp_tools_count', 20)} MCP tools)")
-                        print(f"  Token          : hidden in {env_file} (copy via /ui or 'gembridge token')")
+                        print(f"  Token          : hidden in {env_file} (use 'gembridge pair', /ui, or 'gembridge token')")
                         print("=" * 64)
                         if args.tunnel == "auto" and t_mode == "none" and not pub_url:
                             _print_no_tunnel_hint()
@@ -430,8 +576,10 @@ def _run_up(args: argparse.Namespace) -> int:
         finally:
             _kill_tree(cf_proc)
             _kill_tree(gw_proc)
+            _cleanup_pid_file(pid_file, expected_server_pid=gw_proc.pid if gw_proc else None)
 
     if not env_file.is_file():
+        init_port = args.port or 8787
         init_py = REPO_ROOT / "init.py"
         if init_py.is_file() and (REPO_ROOT / "templates").is_dir():
             init_cmd = [
@@ -443,7 +591,7 @@ def _run_up(args: argparse.Namespace) -> int:
                 "--workspace",
                 str(Path(args.workspace).expanduser().resolve()),
                 "--port",
-                str(args.port),
+                str(init_port),
             ]
             if args.allow_self_workspace:
                 init_cmd.append("--allow-self-workspace")
@@ -452,18 +600,27 @@ def _run_up(args: argparse.Namespace) -> int:
                 sys.stderr.write(res.stderr or res.stdout)
                 return res.returncode
         else:
-            ws = Path(args.workspace).expanduser().resolve()
-            if not ws.is_dir():
-                sys.stderr.write(f"[ERROR] Workspace directory does not exist: {ws}\n")
+            try:
+                ws = _validate_cli_workspace(
+                    args.workspace,
+                    home_dir,
+                    allow_broad=cfg.get_allow_broad_roots(home_dir),
+                    allow_self=bool(args.allow_self_workspace),
+                )
+            except ValueError as exc:
+                sys.stderr.write(f"[ERROR] {exc}\n")
                 return 2
             home_dir.mkdir(parents=True, exist_ok=True)
+            for sub in ("state", "logs"):
+                (home_dir / sub).mkdir(parents=True, exist_ok=True)
             cfg.tighten_file_acl(home_dir, is_dir=True)
+            _ensure_ripgreprc(home_dir)
             init_prof = req_profile or "power"
-            _upsert_env(
+            cfg.upsert_env_values(
                 env_file,
                 {
                     "TASK_GATEWAY_TOKEN": secrets.token_hex(32),
-                    "TASK_GATEWAY_PORT": str(args.port),
+                    "TASK_GATEWAY_PORT": str(init_port),
                     "TASK_GATEWAY_WORKSPACE_ROOT": str(ws),
                     "TASK_GATEWAY_SECURITY_PROFILE": init_prof,
                     "TASK_GATEWAY_ALLOW_SHELL": "1" if init_prof == "power" else "0",
@@ -472,12 +629,29 @@ def _run_up(args: argparse.Namespace) -> int:
                 },
             )
 
+    home_dir.mkdir(parents=True, exist_ok=True)
+    for sub in ("state", "logs"):
+        (home_dir / sub).mkdir(parents=True, exist_ok=True)
+    _ensure_ripgreprc(home_dir)
+
     env_map = cfg.parse_env_file(env_file)
-    updates: dict[str, str] = {}
+    allow_broad = (
+        os.environ.get("TASK_GATEWAY_ALLOW_BROAD_ROOTS", env_map.get("TASK_GATEWAY_ALLOW_BROAD_ROOTS", "0"))
+        .strip()
+        .lower()
+        in ("1", "true", "yes", "on")
+    )
+    updates: dict[str, str | None] = {}
     if args.workspace:
-        ws_path = Path(args.workspace).expanduser().resolve()
-        if not ws_path.is_dir():
-            sys.stderr.write(f"[ERROR] Workspace directory does not exist: {ws_path}\n")
+        try:
+            ws_path = _validate_cli_workspace(
+                args.workspace,
+                home_dir,
+                allow_broad=allow_broad,
+                allow_self=bool(args.allow_self_workspace),
+            )
+        except ValueError as exc:
+            sys.stderr.write(f"[ERROR] {exc}\n")
             return 2
         updates["TASK_GATEWAY_WORKSPACE_ROOT"] = str(ws_path)
     if args.port:
@@ -493,10 +667,14 @@ def _run_up(args: argparse.Namespace) -> int:
     if args.extra_roots:
         updates["TASK_GATEWAY_EXTRA_ROOTS"] = args.extra_roots
     if updates:
-        _upsert_env(env_file, updates)
+        cfg.upsert_env_values(env_file, updates)
         env_map = cfg.parse_env_file(env_file)
 
-    port = int(env_map.get("TASK_GATEWAY_PORT", str(args.port or 8787)))
+    try:
+        port = _resolve_port(args.port, env_map)
+    except ValueError as exc:
+        sys.stderr.write(f"[ERROR] {exc}\n")
+        return 2
     ws_str = env_map.get("TASK_GATEWAY_WORKSPACE_ROOT", "")
     token = env_map.get("TASK_GATEWAY_TOKEN", "").strip()
     ok_tok, tok_err = cfg.validate_gateway_token(token)
@@ -545,6 +723,7 @@ def _run_up(args: argparse.Namespace) -> int:
 
     gw_proc: subprocess.Popen | None = None
     cf_proc: subprocess.Popen | None = None
+    pid_file: Path | None = None
     stop_evt = threading.Event()
 
     def _on_signal(_signum: int, _frame: object) -> None:
@@ -556,13 +735,15 @@ def _run_up(args: argparse.Namespace) -> int:
 
     try:
         gw_proc = subprocess.Popen([sys.executable, str(GATEWAY_DIR / "task_gateway.py")], **gw_kwargs)
+        pid_file = _write_pid_file(home_dir, server_pid=gw_proc.pid, port=port)
         if not _wait_health(port, timeout_s=15.0):
             sys.stderr.write(f"[ERROR] GemBridge failed to become healthy on http://127.0.0.1:{port}/health\n")
             return 1
 
         public_url, cf_proc = _start_tunnel(tunnel_mode, port)
-        if public_url:
-            _upsert_env(env_file, {"TASK_GATEWAY_PUBLIC_URL": public_url})
+        if cf_proc is not None:
+            _write_pid_file(home_dir, server_pid=gw_proc.pid, port=port, tunnel_pid=cf_proc.pid)
+        _sync_tunnel_after_start(port, token, env_file, env_map, tunnel_mode, public_url)
 
         prev_env_file = os.environ.get("LAGK_ENV_FILE")
         prev_home = os.environ.get("LAGK_HOME")
@@ -594,7 +775,7 @@ def _run_up(args: argparse.Namespace) -> int:
 
         mcp_endpoint = f"{public_url}/mcp" if public_url else f"http://127.0.0.1:{port}/mcp"
         print("=" * 64)
-        print(f"  GemBridge v{mcp_server.MCP_SERVER_VERSION} is LIVE")
+        print(f"  GemBridge v{_PKG_VERSION} is LIVE")
         print("-" * 64)
         print(f"  MCP Endpoint   : {mcp_endpoint}")
         print(f"  Local Console  : http://127.0.0.1:{port}/ui")
@@ -602,7 +783,7 @@ def _run_up(args: argparse.Namespace) -> int:
         if env_map.get("TASK_GATEWAY_EXTRA_ROOTS"):
             print(f"  Extra Mounts   : {env_map['TASK_GATEWAY_EXTRA_ROOTS']}")
         print(f"  Mode           : {mode_label}")
-        print(f"  Token          : hidden in {env_file} (copy via /ui, --copy-token, or 'gembridge token')")
+        print(f"  Token          : hidden in {env_file} (use 'gembridge pair', /ui, --copy-token, or 'gembridge token')")
         print("=" * 64)
         if args.tunnel == "auto" and tunnel_mode == "none" and not public_url:
             _print_no_tunnel_hint()
@@ -621,21 +802,81 @@ def _run_up(args: argparse.Namespace) -> int:
     finally:
         _kill_tree(cf_proc)
         _kill_tree(gw_proc)
+        _cleanup_pid_file(pid_file, expected_server_pid=gw_proc.pid if gw_proc else None)
+
+
+def _run_pair(args: argparse.Namespace) -> int:
+    home_dir = Path(args.home).expanduser().resolve() if args.home else cfg.resolve_home()
+    env_file = home_dir / "gateway.env"
+    if not env_file.is_file():
+        sys.stderr.write(f"[ERROR] Missing {env_file}. Run 'gembridge up' first.\n")
+        return 1
+    env_map = cfg.parse_env_file(env_file)
+    try:
+        port = _resolve_port(getattr(args, "port", 0), env_map)
+    except ValueError as exc:
+        sys.stderr.write(f"[ERROR] {exc}\n")
+        return 2
+    token = env_map.get("TASK_GATEWAY_TOKEN", "").strip()
+    ok_tok, tok_err = cfg.validate_gateway_token(token)
+    if not ok_tok:
+        sys.stderr.write(f"[ERROR] {tok_err}\n")
+        return 1
+
+    url = f"http://127.0.0.1:{port}/_local/api/oauth/pairing-code"
+    req = urllib.request.Request(
+        url,
+        data=b"{}",
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+        },
+    )
+    try:
+        with _LOOPBACK_OPENER.open(req, timeout=5.0) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")[:200]
+        sys.stderr.write(f"[ERROR] Pairing code request failed (HTTP {exc.code}): {body}\n")
+        return 1
+    except Exception:
+        sys.stderr.write(
+            f"[ERROR] Could not reach GemBridge on http://127.0.0.1:{port}. "
+            "Start it first with 'gembridge up'.\n"
+        )
+        return 1
+
+    if getattr(args, "json", False):
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return 0
+    code = data.get("code", "")
+    ttl_sec = data.get("ttl_sec", 120)
+    mcp_url = data.get("mcp_url") or f"http://127.0.0.1:{port}/mcp"
+    print("=" * 64)
+    print("  GemBridge One-Time OAuth Pairing Code")
+    print("-" * 64)
+    print(f"  Pairing Code   : {code}")
+    print(f"  Valid For      : {ttl_sec}s (single-use; master token stays private)")
+    print(f"  MCP Endpoint   : {mcp_url}")
+    print("=" * 64)
+    return 0
 
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="gembridge", description="GemBridge unified CLI")
+    parser.add_argument("-V", "--version", action="version", version=f"gembridge {_PKG_VERSION}")
     sub = parser.add_subparsers(dest="cmd")
 
     p_up = sub.add_parser("up", help="Start GemBridge (+ optional HTTPS tunnel) in one terminal")
     p_up.add_argument("--workspace", default="", help="Code workspace folder to expose (omit on first run to open /ui Setup Wizard)")
     p_up.add_argument("--home", default="", help="Control-plane home dir (default: ~/.local-agent-gateway)")
-    p_up.add_argument("--port", type=int, default=8787, help="Local loopback port (default: 8787)")
+    p_up.add_argument("--port", type=int, default=0, help="Local loopback port (default: from gateway.env or 8787)")
     p_up.add_argument("--tunnel", choices=("auto", "quick", "funnel", "none"), default="auto", help="HTTPS tunnel mode (auto prefers Tailscale Funnel > cloudflared)")
     p_up.add_argument("--setup", action="store_true", help="Open loopback-only First-Run Setup Wizard at /ui (disables public tunnels)")
-    p_up.add_argument("--allow-shell", action="store_true", help="Explicitly run in Power mode (default in v0.6.0)")
-    p_up.add_argument("--standard", "--strict", dest="standard", action="store_true", help="Run in Standard mode (18 tools, allowlisted runners only, no arbitrary shell)")
-    p_up.add_argument("--read-only", action="store_true", help="Run in strict Read-Only audit mode (12 tools, zero writes, zero shell)")
+    p_up.add_argument("--allow-shell", action="store_true", help="Explicitly run in Power mode (default)")
+    p_up.add_argument("--standard", "--strict", dest="standard", action="store_true", help="Run in Standard mode (allowlisted runners only, no arbitrary shell)")
+    p_up.add_argument("--read-only", action="store_true", help="Run in strict Read-Only audit mode (zero writes, zero shell)")
     p_up.add_argument("--extra-roots", default="", help="Extra named mounts, e.g. 'docs:ro=/path/to/docs;libs=/path/to/libs'")
     p_up.add_argument("--copy-token", action="store_true", help="Copy TASK_GATEWAY_TOKEN to clipboard")
     p_up.add_argument("--open", dest="open_browser", action="store_true", help="Open Local Control Center (/ui) in default browser once ready")
@@ -646,6 +887,22 @@ def main(argv: list[str] | None = None) -> None:
     p_ui.add_argument("--home", default="", help="Control-plane home dir (default: ~/.local-agent-gateway)")
     p_ui.add_argument("--port", type=int, default=0, help="Override local port (default: from gateway.env or 8787)")
 
+    p_pair = sub.add_parser("pair", help="Generate a 2-minute one-time OAuth pairing code (XXXX-XXXX)")
+    p_pair.add_argument("--home", default="", help="Control-plane home dir (default: ~/.local-agent-gateway)")
+    p_pair.add_argument("--port", type=int, default=0, help="Override local port (default: from gateway.env or 8787)")
+    p_pair.add_argument("--json", action="store_true", help="Output pairing code metadata as JSON")
+
+    p_doc = sub.add_parser("doctor", help="Diagnose local GemBridge installation, ACLs, port, tunnels, and state")
+    p_doc.add_argument("--home", default="", help="Control-plane home dir (default: ~/.local-agent-gateway)")
+    p_doc.add_argument("--json", action="store_true", help="Output structured diagnostic report as JSON")
+    p_doc.add_argument("--live", action="store_true", help="Also probe configured public HTTPS /health endpoint")
+
+    p_svc = sub.add_parser("service", help="Install, uninstall, inspect, or render an OS background service")
+    p_svc.add_argument("action", choices=("install", "uninstall", "status", "render"), help="Service management action")
+    p_svc.add_argument("--home", default="", help="Control-plane home dir (default: ~/.local-agent-gateway)")
+    p_svc.add_argument("--task-name", default=svc.DEFAULT_TASK_NAME, help=f"Service / task name (default: {svc.DEFAULT_TASK_NAME})")
+    p_svc.add_argument("--dry-run", action="store_true", help="Preview changes without modifying OS services")
+
     p_tok = sub.add_parser("token", help="Copy TASK_GATEWAY_TOKEN to clipboard without printing it")
     p_tok.add_argument("--home", default="", help="Control-plane home dir (default: ~/.local-agent-gateway)")
 
@@ -653,45 +910,78 @@ def main(argv: list[str] | None = None) -> None:
         p_pt = sub.add_parser(passthrough, help=f"Delegate to GemBridge {passthrough}", add_help=False)
         p_pt.add_argument("rest", nargs=argparse.REMAINDER)
 
-    args = parser.parse_args(argv)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    passthrough_cmds = ("init", "verify", "status", "stop", "restart", "rotate-token")
+    if raw_argv and raw_argv[0] in passthrough_cmds:
+        cmd, rest = raw_argv[0], raw_argv[1:]
+        if cmd == "init":
+            script = REPO_ROOT / "init.py"
+            if not script.is_file():
+                sys.exit(
+                    "[ERROR] init.py is only available from a GemBridge source checkout. "
+                    "Use 'gembridge up --workspace <path>' to initialize and 'gembridge service install' to register a background service."
+                )
+            sys.exit(subprocess.call([sys.executable, str(script), *rest]))
+        if cmd == "verify":
+            script = REPO_ROOT / "verify.py"
+            if not script.is_file():
+                sys.exit(
+                    "[ERROR] verify.py is only available from a GemBridge source checkout. "
+                    "Run 'gembridge doctor' (or 'gembridge doctor --live') to diagnose your installation."
+                )
+            sys.exit(subprocess.call([sys.executable, str(script), *rest]))
+        ctl = GATEWAY_DIR / "task_gateway_ctl.py"
+        sys.exit(subprocess.call([sys.executable, str(ctl), cmd, *rest]))
+
+    args = parser.parse_args(raw_argv)
     if args.cmd == "up":
         sys.exit(_run_up(args))
     if args.cmd == "ui":
         home_dir = Path(args.home).expanduser().resolve() if args.home else cfg.resolve_home()
         env_map = cfg.parse_env_file(home_dir / "gateway.env") if (home_dir / "gateway.env").is_file() else {}
-        port = int(args.port or env_map.get("TASK_GATEWAY_PORT", "8787"))
+        try:
+            port = _resolve_port(args.port, env_map)
+        except ValueError as exc:
+            sys.exit(f"[ERROR] {exc}")
         url = f"http://127.0.0.1:{port}/ui"
         if _probe_port_state(port) != "gembridge":
             print(f"[WARN] GemBridge does not appear to be running on port {port}. Start it with: gembridge up")
         print(f"Opening {url}")
         webbrowser.open(url)
         sys.exit(0)
+    if args.cmd == "pair":
+        sys.exit(_run_pair(args))
+    if args.cmd == "doctor":
+        home_arg = Path(args.home).expanduser().resolve() if args.home else None
+        sys.exit(doctor.run_doctor(home_arg, live=args.live, as_json=args.json))
+    if args.cmd == "service":
+        home_arg = Path(args.home).expanduser().resolve() if args.home else None
+        sys.exit(
+            svc.run_service_command(
+                args.action,
+                home_dir=home_arg,
+                task_name=args.task_name,
+                dry_run=args.dry_run,
+            )
+        )
     if args.cmd == "token":
         home_dir = Path(args.home).expanduser().resolve() if args.home else cfg.resolve_home()
         env_file = home_dir / "gateway.env"
         if not env_file.is_file():
             sys.exit(f"[ERROR] Missing {env_file}. Run 'gembridge up' first.")
-        tok = cfg.parse_env_file(env_file).get("TASK_GATEWAY_TOKEN", "").strip()
+        env_map = cfg.parse_env_file(env_file)
+        tok = env_map.get("TASK_GATEWAY_TOKEN", "").strip()
         ok_tok, tok_err = cfg.validate_gateway_token(tok)
         if not ok_tok:
             sys.exit(f"[ERROR] {tok_err}")
         if _copy_clipboard(tok):
             print("[CLIPBOARD] TASK_GATEWAY_TOKEN copied to clipboard (secret hidden).")
             sys.exit(0)
-        sys.exit(f"[ERROR] Clipboard utility not available. Open http://127.0.0.1:8787/ui or read {env_file} privately.")
-    if args.cmd == "init":
-        script = REPO_ROOT / "init.py"
-        if not script.is_file():
-            sys.exit("[ERROR] init.py is only available from a GemBridge source checkout; use `gembridge up --workspace <path>`.")
-        sys.exit(subprocess.call([sys.executable, str(script), *args.rest]))
-    if args.cmd == "verify":
-        script = REPO_ROOT / "verify.py"
-        if not script.is_file():
-            sys.exit("[ERROR] verify.py is only available from a GemBridge source checkout.")
-        sys.exit(subprocess.call([sys.executable, str(script), *args.rest]))
-    if args.cmd in ("status", "stop", "restart", "rotate-token"):
-        ctl = GATEWAY_DIR / "task_gateway_ctl.py"
-        sys.exit(subprocess.call([sys.executable, str(ctl), args.cmd, *args.rest]))
+        port = cfg.get_bind_port(home_dir)
+        sys.exit(
+            f"[ERROR] Clipboard utility not available. Open http://127.0.0.1:{port}/ui, "
+            f"use 'gembridge pair', or read {env_file} privately."
+        )
 
     parser.print_help()
     sys.exit(0)

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gembridge"
-version = "0.6.2"
+version = "0.7.0"
 description = "Local Remote MCP server (/mcp, OAuth 2.1) + Local MCP Hub + loopback desktop console bridging cloud AI clients and local repositories."
 readme = "README.md"
 license = "MIT"
@@ -39,6 +39,13 @@ dependencies = [
     "uvicorn>=0.30.0,<1.0",
 ]
 
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "build",
+    "twine",
+]
+
 [project.urls]
 Homepage = "https://github.com/mingzi206-gh/GemBridge"
 Repository = "https://github.com/mingzi206-gh/GemBridge"
@@ -51,3 +58,6 @@ gembridge = "gateway.cli:main"
 [tool.setuptools]
 packages = ["gateway"]
 include-package-data = false
+
+[tool.setuptools.package-data]
+gateway = ["ui_assets/*"]

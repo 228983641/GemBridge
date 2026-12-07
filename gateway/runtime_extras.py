@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import codecs
 import difflib
+import inspect
 import json
 import os
 from pathlib import Path
@@ -22,6 +23,7 @@ import shutil
 import signal
 import socket
 import subprocess
+import sys
 import threading
 import time
 from typing import Any, Callable
@@ -31,6 +33,69 @@ _IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003
 _IO_REPARSE_TAG_SYMLINK = 0xA000000C
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _CREATE_NEW_PROCESS_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+_MAX_PATTERN_LEN = 256
+_REDOS_NESTED_QUANT_RE = re.compile(r"\((?:[^()\\]|\\.)*[+*](?:[^()\\]|\\.)*\)[+*{]")
+_REDOS_REPEATED_WILDCARD_RE = re.compile(r"(?:\.\*|\.\+){3,}")
+_CLIXML_OPEN_RE = re.compile(r"(?:#<\s*CLIXML\r?\n?)?<Objs\b", re.IGNORECASE)
+_CLIXML_CLOSE_RE = re.compile(r"</Objs>", re.IGNORECASE)
+_CLIXML_HEADER_TAIL_RE = re.compile(r"#<\s*(?:C(?:L(?:I(?:X(?:M(?:L)?)?)?)?)?)?\s*$", re.IGNORECASE)
+_MAX_CLIXML_PENDING_CHARS = 65536
+
+
+def _compile_safe_pattern(pattern: str, label: str = "pattern") -> re.Pattern[str]:
+    if not isinstance(pattern, str):
+        raise ValueError(f"{label} must be a string")
+    if len(pattern) > _MAX_PATTERN_LEN:
+        raise ValueError(f"{label} exceeds maximum length ({_MAX_PATTERN_LEN} chars)")
+    if _REDOS_NESTED_QUANT_RE.search(pattern) or _REDOS_REPEATED_WILDCARD_RE.search(pattern):
+        raise ValueError(f"Unsafe {label} regex rejected (nested quantifiers)")
+    try:
+        return re.compile(pattern)
+    except re.error as exc:
+        raise ValueError(f"Invalid {label} regex: {exc}") from exc
+
+
+def _has_link_or_junction_ancestor(path: Path) -> bool:
+    """Return True if path itself or any existing ancestor directory is a symlink or NTFS junction."""
+    if _is_link_or_junction(path):
+        return True
+    for parent in path.parents:
+        if parent == parent.parent:
+            break
+        # On macOS, /var -> /private/var and /tmp -> /private/tmp are OS symlinks.
+        if sys.platform == "darwin" and str(parent) in ("/var", "/tmp"):
+            continue
+        try:
+            if parent.exists() and _is_link_or_junction(parent):
+                return True
+        except OSError:
+            return True
+    return False
+
+
+def _resolve_backup_file(cp_dir: Path, backup_rel: str) -> Path:
+    """Resolve and strictly confine a checkpoint backup_rel under cp_dir (rejecting traversal/links)."""
+    if not isinstance(backup_rel, str) or not backup_rel.strip():
+        raise PermissionError("Invalid empty checkpoint backup_rel")
+    if "\x00" in backup_rel or "\\" in backup_rel or backup_rel.startswith("/"):
+        raise PermissionError(f"Invalid checkpoint backup_rel: {backup_rel!r}")
+    rel_parts = Path(backup_rel).parts
+    if any(part in ("", ".", "..") for part in rel_parts):
+        raise PermissionError(f"Traversal rejected in checkpoint backup_rel: {backup_rel!r}")
+    cp_res = cp_dir.resolve()
+    cur = cp_res
+    for part in rel_parts:
+        cur = cur / part
+        if _is_link_or_junction(cur):
+            raise PermissionError(f"Symlink rejected in checkpoint backup_rel: {backup_rel!r}")
+    bf_res = cur.resolve(strict=False)
+    try:
+        rel = bf_res.relative_to(cp_res)
+    except ValueError as exc:
+        raise PermissionError(f"Checkpoint backup_rel escapes checkpoint directory: {backup_rel!r}") from exc
+    if str(rel) in ("", "."):
+        raise PermissionError(f"Invalid checkpoint backup_rel: {backup_rel!r}")
+    return bf_res
 
 
 def _is_link_or_junction(path: Path) -> bool:
@@ -69,6 +134,7 @@ def _atomic_write_bytes(path: Path, data: bytes, *, private_posix: bool = False)
                 with fh:
                     fh.write(data)
                     fh.flush()
+                    os.fsync(fh.fileno())
             finally:
                 if fd >= 0:
                     os.close(fd)
@@ -76,6 +142,7 @@ def _atomic_write_bytes(path: Path, data: bytes, *, private_posix: bool = False)
             with tmp.open("wb") as fh:
                 fh.write(data)
                 fh.flush()
+                os.fsync(fh.fileno())
         os.replace(tmp, path)
     except Exception:
         try:
@@ -109,6 +176,7 @@ class CheckpointStore:
         max_total_bytes: int = 50 * 1024 * 1024,
         redact_fn: Callable[[str], str] | None = None,
         path_validator: Callable[[Path], bool] | None = None,
+        sensitive_filter: Callable[[Path], bool] | None = None,
     ) -> None:
         self.state_dir = Path(state_dir)
         self.root_dir = self.state_dir / "checkpoints"
@@ -116,6 +184,7 @@ class CheckpointStore:
         self.max_total_bytes = max(64 * 1024, int(max_total_bytes))
         self._redact_fn = redact_fn
         self._path_validator = path_validator
+        self._sensitive_filter = sensitive_filter
         self._lock = threading.Lock()
         self.root_dir.mkdir(parents=True, exist_ok=True)
         if os.name != "nt":
@@ -195,12 +264,14 @@ class CheckpointStore:
         targets: list[tuple[Path, str]],
         *,
         redact_fn: Callable[[str], str] | None = None,
+        sensitive_filter: Callable[[Path], bool] | None = None,
     ) -> dict[str, Any] | None:
         """Snapshot existing regular files/dirs (or mark non-existent paths as 'created')."""
         if not targets:
             return None
 
         eff_redact = redact_fn or self._redact_fn
+        eff_sensitive = sensitive_filter or self._sensitive_filter
         created_at = time.time()
         cp_id = f"cp_{int(created_at)}_{secrets.token_hex(4)}"
         cp_dir = self.root_dir / cp_id
@@ -297,6 +368,8 @@ class CheckpointStore:
 
                     if _is_link_or_junction(abs_p):
                         continue
+                    if eff_sensitive is not None and eff_sensitive(abs_p):
+                        continue
 
                     if not abs_p.exists():
                         norm = os.path.normcase(str(abs_p))
@@ -318,15 +391,21 @@ class CheckpointStore:
                         snap_count_before = len(entries)
                         for root_s, dirnames, filenames in os.walk(abs_p, followlinks=False):
                             root_p = Path(root_s)
-                            # Prune symlinked/junction subdirectories
+                            # Prune symlinked/junction and sensitive subdirectories
                             kept_dirs: list[str] = []
                             for dname in sorted(dirnames):
-                                if not _is_link_or_junction(root_p / dname):
-                                    kept_dirs.append(dname)
+                                dp = root_p / dname
+                                if _is_link_or_junction(dp):
+                                    continue
+                                if eff_sensitive is not None and eff_sensitive(dp):
+                                    continue
+                                kept_dirs.append(dname)
                             dirnames[:] = kept_dirs
                             for fname in sorted(filenames):
                                 fp = root_p / fname
                                 if _is_link_or_junction(fp):
+                                    continue
+                                if eff_sensitive is not None and eff_sensitive(fp):
                                     continue
                                 try:
                                     rel = fp.relative_to(abs_p).as_posix()
@@ -402,15 +481,31 @@ class CheckpointStore:
         cp_id: str,
         *,
         redact_fn: Callable[[str], str] | None = None,
+        path_validator: Callable[[Path], bool] | None = None,
     ) -> dict[str, Any]:
         """Compute redacted unified diffs comparing a checkpoint snapshot against current disk state."""
         eff_redact = redact_fn or self._redact_fn or (lambda s: s)
+        validator = path_validator or self._path_validator
         with self._lock:
             cp_dir = self._cp_dir(cp_id)
             meta = self._read_meta(cp_dir)
             if meta is None:
                 raise FileNotFoundError(f"Checkpoint not found: {cp_id}")
             entries = meta.get("files") if isinstance(meta.get("files"), list) else []
+
+            # Pass 1: enforce path_validator, full ancestor link check, and backup_rel confinement
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                abs_p = Path(str(entry.get("abs_path", "")))
+                disp = str(entry.get("display_path", abs_p.name))
+                if _has_link_or_junction_ancestor(abs_p):
+                    raise PermissionError(f"Refusing to diff symlink/junction path: {eff_redact(disp)}")
+                if validator is not None and not validator(abs_p):
+                    raise PermissionError(f"Diff target outside allowed workspace roots: {eff_redact(disp)}")
+                backup_rel = str(entry.get("backup_rel", ""))
+                if backup_rel:
+                    _resolve_backup_file(cp_dir, backup_rel)
 
             diffs: list[dict[str, Any]] = []
             total_diff_chars = 0
@@ -426,7 +521,7 @@ class CheckpointStore:
                 backup_rel = str(entry.get("backup_rel", ""))
 
                 if kind == "deleted_dir":
-                    exists_now = abs_p.is_dir() and not _is_link_or_junction(abs_p)
+                    exists_now = abs_p.is_dir() and not _has_link_or_junction_ancestor(abs_p)
                     diffs.append(
                         {
                             "path": eff_redact(disp),
@@ -450,11 +545,11 @@ class CheckpointStore:
 
                 before_raw = b""
                 if backup_rel:
-                    bf = cp_dir / backup_rel
+                    bf = _resolve_backup_file(cp_dir, backup_rel)
                     if bf.is_file():
                         before_raw = bf.read_bytes()
 
-                after_exists = abs_p.is_file() and not _is_link_or_junction(abs_p)
+                after_exists = abs_p.is_file() and not _has_link_or_junction_ancestor(abs_p)
                 after_raw = b""
                 if after_exists:
                     try:
@@ -536,16 +631,19 @@ class CheckpointStore:
                 raise FileNotFoundError(f"Checkpoint not found: {cp_id}")
             entries = meta.get("files") if isinstance(meta.get("files"), list) else []
 
-            # Pass 1: validate every path before mutating disk
+            # Pass 1: validate every path, all existing ancestors, and backup_rel confinement before mutating disk
             for entry in entries:
                 if not isinstance(entry, dict):
                     continue
                 target_p = Path(str(entry.get("abs_path", "")))
                 disp = str(entry.get("display_path", target_p.name))
-                if _is_link_or_junction(target_p) or (target_p.parent.exists() and _is_link_or_junction(target_p.parent)):
+                if _has_link_or_junction_ancestor(target_p):
                     raise PermissionError(f"Refusing to restore symlink/junction path: {disp}")
                 if validator is not None and not validator(target_p):
                     raise PermissionError(f"Restore target outside allowed workspace roots: {disp}")
+                backup_rel = str(entry.get("backup_rel", ""))
+                if backup_rel:
+                    _resolve_backup_file(cp_dir, backup_rel)
 
             restored: list[str] = []
             removed: list[str] = []
@@ -561,7 +659,7 @@ class CheckpointStore:
                 backup_rel = str(entry.get("backup_rel", ""))
 
                 if kind == "created":
-                    if target_p.exists() and not _is_link_or_junction(target_p):
+                    if target_p.exists() and not _has_link_or_junction_ancestor(target_p):
                         if target_p.is_file():
                             target_p.unlink()
                             removed.append(disp)
@@ -577,7 +675,7 @@ class CheckpointStore:
                 if entry.get("truncated") or not backup_rel:
                     skipped.append(disp)
                     continue
-                backup_file = cp_dir / backup_rel
+                backup_file = _resolve_backup_file(cp_dir, backup_rel)
                 if not backup_file.is_file():
                     skipped.append(disp)
                     continue
@@ -690,9 +788,46 @@ class PersistentProcessManager:
         for _, pid_key in finished[: len(finished) - max_finished]:
             self._procs.pop(pid_key, None)
 
+    def _build_env(self, base_root: Path | None = None) -> dict[str, str]:
+        if base_root is not None:
+            try:
+                sig = inspect.signature(self._env_fn)
+                params = list(sig.parameters.values())
+                accepts_arg = any(
+                    p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.VAR_POSITIONAL)
+                    or (p.kind == inspect.Parameter.KEYWORD_ONLY and p.name == "base_root")
+                    or p.kind == inspect.Parameter.VAR_KEYWORD
+                    for p in params
+                )
+            except (TypeError, ValueError):
+                accepts_arg = False
+            if accepts_arg:
+                try:
+                    return self._env_fn(base_root=base_root)  # type: ignore[call-arg]
+                except TypeError:
+                    return self._env_fn(base_root)  # type: ignore[misc]
+        return self._env_fn()
+
+    def _split_clixml_pending(self, buf: str) -> tuple[str, str]:
+        """Hold incomplete PowerShell CLIXML <Objs>...</Objs> blocks across chunk boundaries."""
+        if not buf:
+            return "", ""
+        last_open: re.Match[str] | None = None
+        for m in _CLIXML_OPEN_RE.finditer(buf):
+            last_open = m
+        if last_open is not None:
+            after_open = buf[last_open.start() :]
+            if not _CLIXML_CLOSE_RE.search(after_open) and len(after_open) < _MAX_CLIXML_PENDING_CHARS:
+                return buf[: last_open.start()], after_open
+        hdr_tail = _CLIXML_HEADER_TAIL_RE.search(buf)
+        if hdr_tail is not None and (len(buf) - hdr_tail.start()) <= 32:
+            return buf[: hdr_tail.start()], buf[hdr_tail.start() :]
+        return buf, ""
+
     def _reader_worker(self, mp: _ManagedProcess, stream: Any) -> None:
         decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         read_fn = getattr(stream, "read1", None) or stream.read
+        pending = ""
         try:
             while True:
                 data = read_fn(4096)
@@ -700,11 +835,14 @@ class PersistentProcessManager:
                     break
                 decoded = decoder.decode(data, final=False)
                 if decoded:
-                    cleaned = self._redact_fn(self._clean_fn(decoded))
-                    if cleaned:
-                        with mp.lock:
-                            mp.append_output_locked(cleaned)
-            tail = decoder.decode(b"", final=True)
+                    combined = pending + decoded
+                    emit, pending = self._split_clixml_pending(combined)
+                    if emit:
+                        cleaned = self._redact_fn(self._clean_fn(emit))
+                        if cleaned:
+                            with mp.lock:
+                                mp.append_output_locked(cleaned)
+            tail = pending + decoder.decode(b"", final=True)
             if tail:
                 cleaned = self._redact_fn(self._clean_fn(tail))
                 if cleaned:
@@ -746,6 +884,7 @@ class PersistentProcessManager:
         ready_pattern: str = "",
         wait_port: int = 0,
         wait_timeout_sec: float = 0.0,
+        base_root: Path | None = None,
     ) -> dict[str, Any]:
         """Spawn a detached process with piped stdin/stdout/stderr and optional readiness wait."""
         if not command_argv:
@@ -753,10 +892,7 @@ class PersistentProcessManager:
 
         ready_re: re.Pattern[str] | None = None
         if ready_pattern:
-            try:
-                ready_re = re.compile(ready_pattern)
-            except re.error as exc:
-                raise ValueError(f"Invalid ready_pattern regex: {exc}") from exc
+            ready_re = _compile_safe_pattern(ready_pattern, "ready_pattern")
 
         port_int = int(wait_port or 0)
         if port_int != 0 and not (1024 <= port_int <= 65535):
@@ -786,7 +922,7 @@ class PersistentProcessManager:
                 "stdout": subprocess.PIPE,
                 "stderr": subprocess.PIPE,
                 "bufsize": 0,
-                "env": self._env_fn(),
+                "env": self._build_env(base_root),
             }
             if os.name == "nt":
                 kwargs["creationflags"] = _CREATE_NO_WINDOW | _CREATE_NEW_PROCESS_GROUP
@@ -817,8 +953,10 @@ class PersistentProcessManager:
             while True:
                 with mp.lock:
                     mp.refresh_status_locked()
-                    pat_ok = True if ready_re is None else bool(ready_re.search(mp.buf))
-                    exited = mp.status != "running"
+                    buf_snapshot = mp.buf
+                    exited = mp.status != "running" and mp.active_readers <= 0
+                # Run user regex outside mp.lock so reader threads are never blocked.
+                pat_ok = True if ready_re is None else bool(ready_re.search(buf_snapshot))
                 port_ok = True if port_int == 0 else self._probe_loopback_port(port_int)
                 if pat_ok and port_ok:
                     ready = True
@@ -859,41 +997,97 @@ class PersistentProcessManager:
             raise KeyError(f"Unknown process id: {proc_id}")
         return mp
 
-    def read(self, proc_id: str, *, cursor: int = 0, max_chars: int = 16000) -> dict[str, Any]:
-        """Return incremental output starting at monotonic character offset `cursor`."""
+    def read(
+        self,
+        proc_id: str,
+        *,
+        cursor: int = 0,
+        max_chars: int = 16000,
+        wait_sec: float = 0.0,
+        wait_pattern: str = "",
+    ) -> dict[str, Any]:
+        """Return incremental output starting at monotonic character offset `cursor`, with optional long-poll wait."""
         mp = self._get_proc(proc_id)
         cur = max(0, int(cursor))
         limit = max(1, min(64000, int(max_chars)))
+        eff_wait = max(0.0, min(25.0, float(wait_sec or 0.0)))
+        wait_re = _compile_safe_pattern(wait_pattern, "wait_pattern") if wait_pattern else None
+
+        if eff_wait > 0.0:
+            deadline = time.monotonic() + eff_wait
+            while True:
+                with mp.lock:
+                    mp.refresh_status_locked()
+                    eff_start = max(cur, mp.base_offset)
+                    local_start = eff_start - mp.base_offset
+                    avail = mp.buf[local_start:]
+                    exited = mp.status != "running" and mp.active_readers <= 0
+                    cur_end = mp.base_offset + len(mp.buf)
+                if wait_re is not None:
+                    if wait_re.search(avail):
+                        break
+                elif avail:
+                    break
+                if exited:
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    break
+                with mp.lock:
+                    mp.refresh_status_locked()
+                    if (mp.base_offset + len(mp.buf)) != cur_end or (mp.status != "running" and mp.active_readers <= 0):
+                        continue
+                    mp.cond.wait(timeout=min(0.25, remaining))
+
         with mp.lock:
             mp.refresh_status_locked()
             eff_start = max(cur, mp.base_offset)
             dropped = max(0, mp.base_offset - cur)
             local_start = eff_start - mp.base_offset
-            chunk = mp.buf[local_start : local_start + limit]
+            avail_all = mp.buf[local_start:]
+            chunk = avail_all[:limit]
             next_cursor = eff_start + len(chunk)
             has_more = next_cursor < (mp.base_offset + len(mp.buf))
-            return {
-                "ok": True,
-                "proc_id": mp.proc_id,
-                "label": mp.label,
-                "pid": mp.pid,
-                "cwd": mp.display_cwd,
-                "status": mp.status,
-                "exit_code": mp.exit_code,
-                "output": self._redact_fn(chunk),
-                "cursor": eff_start,
-                "next_cursor": next_cursor,
-                "has_more": has_more,
-                "dropped_chars": dropped,
-            }
+            status = mp.status
+            exit_code = mp.exit_code
 
-    def write(self, proc_id: str, data: str = "", *, send_ctrl_c: bool = False) -> dict[str, Any]:
-        """Write UTF-8 data to process stdin and/or send Ctrl+C / SIGINT to the process group."""
+        matched_pattern = bool(wait_re.search(avail_all)) if wait_re is not None else False
+        return {
+            "ok": True,
+            "proc_id": mp.proc_id,
+            "label": mp.label,
+            "pid": mp.pid,
+            "cwd": mp.display_cwd,
+            "status": status,
+            "exit_code": exit_code,
+            "output": self._redact_fn(chunk),
+            "cursor": eff_start,
+            "next_cursor": next_cursor,
+            "has_more": has_more,
+            "dropped_chars": dropped,
+            "matched_pattern": matched_pattern,
+        }
+
+    def write(
+        self,
+        proc_id: str,
+        data: str = "",
+        *,
+        send_ctrl_c: bool = False,
+        wait_sec: float = 0.0,
+        wait_pattern: str = "",
+        max_chars: int = 16000,
+    ) -> dict[str, Any]:
+        """Write UTF-8 data to process stdin and/or send Ctrl+C / SIGINT, with optional post-write read wait."""
         mp = self._get_proc(proc_id)
+        eff_wait = max(0.0, min(15.0, float(wait_sec or 0.0)))
+        if wait_pattern:
+            _compile_safe_pattern(wait_pattern, "wait_pattern")
         with mp.lock:
             mp.refresh_status_locked()
             if mp.status != "running":
                 raise RuntimeError(f"Process {proc_id} is not running (status={mp.status})")
+            pre_cursor = mp.base_offset + len(mp.buf)
 
         bytes_written = 0
         ctrl_c_sent = False
@@ -931,6 +1125,29 @@ class PersistentProcessManager:
                 mp.proc.stdin.write(payload)
                 mp.proc.stdin.flush()
                 bytes_written = len(payload)
+
+        if eff_wait > 0.0 or wait_pattern:
+            read_res = self.read(
+                proc_id,
+                cursor=pre_cursor,
+                max_chars=max_chars,
+                wait_sec=eff_wait,
+                wait_pattern=wait_pattern,
+            )
+            return {
+                "ok": True,
+                "proc_id": mp.proc_id,
+                "pid": mp.pid,
+                "status": read_res["status"],
+                "exit_code": read_res["exit_code"],
+                "bytes_written": bytes_written,
+                "sent_ctrl_c": ctrl_c_sent,
+                "output": read_res["output"],
+                "cursor": read_res["cursor"],
+                "next_cursor": read_res["next_cursor"],
+                "has_more": read_res["has_more"],
+                "matched_pattern": read_res["matched_pattern"],
+            }
 
         with mp.lock:
             mp.refresh_status_locked()
@@ -972,14 +1189,8 @@ class PersistentProcessManager:
         return items
 
     def stop(self, proc_id: str) -> dict[str, Any]:
-        """Close stdin and terminate the entire process tree for `proc_id`."""
+        """Terminate the process tree first (unblocking any wedged stdin writer), then close stdin."""
         mp = self._get_proc(proc_id)
-        with mp.stdin_lock:
-            if mp.proc.stdin is not None and not mp.proc.stdin.closed:
-                try:
-                    mp.proc.stdin.close()
-                except Exception:
-                    pass
         if mp.proc.poll() is None:
             try:
                 self._kill_tree_fn(mp.pid)
@@ -992,6 +1203,16 @@ class PersistentProcessManager:
                 mp.proc.wait(timeout=2.0)
             except Exception:
                 pass
+        acquired = mp.stdin_lock.acquire(timeout=0.5)
+        try:
+            if mp.proc.stdin is not None and not mp.proc.stdin.closed:
+                try:
+                    mp.proc.stdin.close()
+                except Exception:
+                    pass
+        finally:
+            if acquired:
+                mp.stdin_lock.release()
         with mp.lock:
             rc = mp.proc.poll()
             mp.exit_code = int(rc) if rc is not None else mp.exit_code
@@ -1007,17 +1228,11 @@ class PersistentProcessManager:
             }
 
     def close_all(self) -> None:
-        """Terminate all running managed processes cleanly on gateway shutdown."""
+        """Terminate all running managed processes cleanly on gateway shutdown (kill tree before stdin close)."""
         with self._lock:
             procs = list(self._procs.values())
         for mp in procs:
             try:
-                with mp.stdin_lock:
-                    if mp.proc.stdin is not None and not mp.proc.stdin.closed:
-                        try:
-                            mp.proc.stdin.close()
-                        except Exception:
-                            pass
                 if mp.proc.poll() is None:
                     try:
                         self._kill_tree_fn(mp.pid)
@@ -1030,6 +1245,16 @@ class PersistentProcessManager:
                         mp.proc.wait(timeout=1.5)
                     except Exception:
                         pass
+                acquired = mp.stdin_lock.acquire(timeout=0.5)
+                try:
+                    if mp.proc.stdin is not None and not mp.proc.stdin.closed:
+                        try:
+                            mp.proc.stdin.close()
+                        except Exception:
+                            pass
+                finally:
+                    if acquired:
+                        mp.stdin_lock.release()
                 with mp.lock:
                     rc = mp.proc.poll()
                     mp.exit_code = int(rc) if rc is not None else mp.exit_code

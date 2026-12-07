@@ -3,22 +3,23 @@
 [![PyPI](https://img.shields.io/pypi/v/gembridge)](https://pypi.org/project/gembridge/)
 [![CI](https://github.com/mingzi206-gh/GemBridge/actions/workflows/ci.yml/badge.svg)](https://github.com/mingzi206-gh/GemBridge/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/mingzi206-gh/GemBridge)](https://github.com/mingzi206-gh/GemBridge/releases)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Python 3.11+](https://img.shields.io/badge/python-3.11+-3776ab.svg)](pyproject.toml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://github.com/mingzi206-gh/GemBridge/blob/main/LICENSE)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11+-3776ab.svg)](https://github.com/mingzi206-gh/GemBridge/blob/main/pyproject.toml)
 
-[English](README.md) | **简体中文**
+[English](https://github.com/mingzi206-gh/GemBridge/blob/main/README.md) | **简体中文** | [安全策略](https://github.com/mingzi206-gh/GemBridge/blob/main/SECURITY.md) | [更新日志](https://github.com/mingzi206-gh/GemBridge/blob/main/CHANGELOG.md)
 
 GemBridge 是一个本地远程 MCP 服务器（`/mcp`，支持 OAuth 2.1 与 Bearer）和异步任务网关（`/v1/*`、`/jobs`），让 Gemini 网页端、Claude 网页端等云端 AI 通过 HTTPS 直接读写和运行你本机的代码仓库。
 
-无需购买域名，运行时只依赖 2 个 Python 包（`starlette`、`uvicorn`），自带纯本机回环控制面板，用于管理工作区范围、权限档位、文件快照和本机 `stdio` MCP 聚合。
+无需购买域名，运行时只依赖 2 个 Python 包（`starlette`、`uvicorn`），自带纯本机回环控制面板，用于管理工作区范围、权限档位、2 分钟一次性配对码、文件快照和本机 `stdio` MCP 聚合。
 
-![GemBridge 20 秒实机演示：uvx 启动、热切权限、本地 MCP 聚合、自动快照 Diff 与一键回滚](assets/demo.gif)
+![GemBridge 20 秒实机演示：uvx 启动、热切权限、本地 MCP 聚合、自动快照 Diff 与一键回滚](https://raw.githubusercontent.com/mingzi206-gh/GemBridge/main/assets/demo.gif)
 
 ## 主要能力
 
-- **原生远程 MCP（`/mcp`）**：内置 MCP Streamable HTTP（`2025-11-25`）、OAuth 2.1（PKCE S256、动态客户端注册、自动元数据发现）以及静态 Bearer 鉴权。
-- **本机控制面板（`/ui`）**：仅限本机回环访问（`http://127.0.0.1:8787/ui`，任何公网代理请求一律返回 `404`），支持可视化切换工作区、热切权限档位、管理扩展目录、查看后台进程和回滚文件改动。
-- **本地 MCP 聚合**：可扫描并导入 Claude Desktop、Claude Code、Cursor、Antigravity、Gemini CLI、VS Code 中已有的 `stdio` MCP 服务，支持 `直出` 与 2 工具 `目录` 按需分流，避免工具过多拖慢云端模型。
+- **原生远程 MCP（`/mcp`）**：内置 MCP Streamable HTTP（`2025-11-25`）、OAuth 2.1（PKCE S256、动态客户端注册、2 分钟一次性配对码、Refresh Token 家族吊销）以及静态 Bearer 鉴权。
+- **面向云端网页的交互提速**：内置批量检索（`files_search_batch`，单次并发 1 到 8 个 search/glob/outline 查询）、单轮环境定向（`workspace_spec(include=["tree", "git", "runtime", "ports", "hub"])`）、事件驱动智能长等待（`job_submit`/`job_status`/`proc_manage` 最长 25 秒阻塞等待与增量日志游标），并自动拦截无意义的纯 `sleep` 空等命令。
+- **本机控制面板（`/ui`）**：仅限本机回环访问（`http://127.0.0.1:8787/ui`，任何公网代理请求一律返回 `404`），支持可视化切换工作区、热切权限档位、签发 2 分钟配对码、管理扩展目录、查看后台进程和回滚文件改动。
+- **本地 MCP 聚合**：支持扫描并导入 Claude Desktop、Claude Code、Cursor、Antigravity、Gemini CLI、VS Code、Windsurf 与 Codex CLI 中已有的 `stdio` MCP 服务，提供一键桌面/浏览器预设（`chrome-devtools` 自动探测 `127.0.0.1:9222` CDP、`playwright`、`context7`、`memory`、`sequential-thinking`），支持 `直出`/`目录` 分流及 48 KB 输出预算截断。
 - **自动快照与边界隔离**：每次文件修改前自动留存快照并支持查看 Diff 与回滚；默认隔离 `.env`、`.ssh`、私钥证书、系统核心目录与 `~/.local-agent-gateway`，并对工具输出自动脱敏。
 
 ## 快速开始
@@ -28,95 +29,127 @@ GemBridge 是一个本地远程 MCP 服务器（`/mcp`，支持 OAuth 2.1 与 Be
 ### 命令行直接启动
 
 ```bash
-# 免安装直接运行（推荐）
+# 免安装直接体验（推荐快速上手）
 uvx gembridge up --workspace /path/to/your/code
 
-# 或通过 pip / uv tool 全局安装
+# 或通过 pip / uv tool 持久化安装（日常使用与注册系统后台服务推荐）
 pip install gembridge
 gembridge up                                            # 首次无配置时打开本机 /ui 初始化引导
-gembridge up --workspace /path/to/your/code             # 全能开发模式（默认，20 工具）
-gembridge up --workspace /path/to/your/code --standard  # 标准平衡模式（18 工具，无自由终端）
-gembridge up --workspace /path/to/your/code --read-only # 只读审计模式（12 个只读工具）
+gembridge up --workspace /path/to/your/code             # 全能开发模式（默认，22 工具）
+gembridge up --workspace /path/to/your/code --standard  # 标准平衡模式（20 工具，无自由终端）
+gembridge up --workspace /path/to/your/code --read-only # 只读审计模式（13 个只读工具）
 ```
 
-首次运行 `gembridge up` 会自动初始化 `~/.local-agent-gateway`、生成权限收紧的 64-hex `TASK_GATEWAY_TOKEN`，在同一终端拉起网关和 HTTPS 隧道（`--tunnel auto` 优先 Tailscale Funnel，其次 `cloudflared`），并输出 `/mcp` 地址与 `http://127.0.0.1:8787/ui`。
+首次运行 `gembridge up` 会自动初始化 `~/.local-agent-gateway`、生成权限收紧的 64-hex `TASK_GATEWAY_TOKEN`，在同一终端拉起网关和 HTTPS 隧道（`--tunnel auto` 优先 Tailscale Funnel，其次 `cloudflared`），将实时隧道地址热同步到 `/ui`（不会把临时 `trycloudflare.com` 地址污染写回 `gateway.env`），并输出 `/mcp` 地址与 `http://127.0.0.1:8787/ui`。
 
-如需直接体验尚未发布到 PyPI 的最新主分支提交，可执行 `uvx --from git+https://github.com/mingzi206-gh/GemBridge.git gembridge up --workspace /path/to/your/code`。如果需要注册后台常驻服务（Windows 计划任务、Linux `systemd`、macOS `launchd`）和生成 Gemini Skill 模板，克隆仓库后运行 `python init.py --workspace /path/to/your/code`（重复运行会保留现有 Token）。
+如需直接体验尚未发布到 PyPI 的最新主分支提交，可执行 `uvx --from git+https://github.com/mingzi206-gh/GemBridge.git gembridge up --workspace /path/to/your/code`。
+
+### CLI 常用命令速查
+
+使用 `gembridge --version`（`-V`）查看当前版本，常用子命令如下：
+
+| 命令 | 说明 |
+| :--- | :--- |
+| `gembridge up` | 自动初始化并拉起网关与 HTTPS 隧道（支持 `--workspace`、`--port`、`--tunnel`、`--standard`、`--read-only`、`--open`） |
+| `gembridge stop` | 干净停止运行中的 GemBridge 进程树 |
+| `gembridge restart` | 重启托管的 GemBridge 网关 |
+| `gembridge status` | 查看守护进程 PID、本机 `/health` 状态及最近错误日志 |
+| `gembridge ui` | 在默认浏览器中打开本机控制面板（`http://127.0.0.1:<port>/ui`） |
+| `gembridge pair` | 生成 2 分钟有效的一次性 `XXXX-XXXX` OAuth 配对码（支持 `--json`） |
+| `gembridge token` | 将 `TASK_GATEWAY_TOKEN` 复制到本机剪贴板（不在终端明文打印） |
+| `gembridge rotate-token` | 原子轮换 64-hex `TASK_GATEWAY_TOKEN` 并重新收紧文件权限 |
+| `gembridge doctor` | 运行内置环境、权限 ACL、工作区护栏、隧道与数据库自检（支持 `--json`、`--live`） |
+| `gembridge service` | 管理本机后台常驻服务：`install`、`uninstall`、`status`、`render`（支持 Windows 计划任务、Linux `systemd --user`、macOS `launchd`；安装需使用 `pip install` 或 `uv tool install`，不支持临时 `uvx` 缓存路径） |
 
 ### 或交给 AI 编程助手安装
 
-把本仓库地址发给 Antigravity、Claude Code、Codex 或 Cursor，让它安装并验证 `GemBridge`。仓库自带的 [`AGENTS.md`](AGENTS.md) 与 `init.py` 护栏会要求 Agent 先询问你要开放哪个代码目录，再执行配置。
+把本仓库地址发给 Antigravity、Claude Code、Codex 或 Cursor，让它安装并验证 `GemBridge`。仓库自带的 [`AGENTS.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/AGENTS.md) 约定会要求 Agent 先询问你要开放哪个代码目录以及采用哪一档安全模式，再执行配置。
 
 ## 连接客户端
 
 1. 从终端输出或 `http://127.0.0.1:8787/ui` 复制 HTTPS `/mcp` 地址。
 2. 在 Gemini 网页端、Claude 网页端、Cursor、Claude Code、Antigravity 或 VS Code 中添加自定义 MCP。
-3. OAuth 2.1 网页端客户端首次弹窗时，在本地授权页粘贴一次 `TASK_GATEWAY_TOKEN`；Bearer 客户端配置请求头 `Authorization: Bearer <TASK_GATEWAY_TOKEN>`。
+3. **OAuth 2.1 网页端客户端（推荐配对码）**：执行 `gembridge pair` 或在 `/ui` 点击「生成 2 分钟配对码」，在本地授权页填入 8 位一次性 `XXXX-XXXX` 配对码即可完成授权，无需把主 Token 粘贴进浏览器表单（同时也兼容直接粘贴主 `TASK_GATEWAY_TOKEN`）。
+4. **Bearer 客户端**：配置请求头 `Authorization: Bearer <TASK_GATEWAY_TOKEN>`（可通过 `gembridge token` 静默复制到剪贴板）。
 
-如果要在 Gemini 定时任务（Gemini Task）中通过纯 HTTP REST 调用，将生成的 `~/.local-agent-gateway/generated/local-architect-skill.md` 创建为名为 `local-architect` 的 Skill，并在对话中私下提供 Token（不要写进 Skill 正文）。
+**纯 HTTP Gemini 定时任务（`local-architect` Skill）**：`~/.local-agent-gateway/generated/local-architect-skill.md` 文件仅在**源码克隆目录**执行 `python init.py --workspace /path/to/your/code` 时生成（PyPI 安装包直接运行 `gembridge up` 不会生成该文件，也可直接从仓库复制 [`templates/local-architect-skill.tmpl.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/templates/local-architect-skill.tmpl.md)）。将其创建为名为 `local-architect` 的 Skill，并在对话中私下提供 Token（不要写进 Skill 正文）。
 
 ## 权限模式与目录范围
 
 在 `/ui` 中点击即可热切换，也可修改 `gateway.env` 里的 `TASK_GATEWAY_SECURITY_PROFILE`，无需重启网关：
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/console-overview-dark-zh.png">
-  <source media="(prefers-color-scheme: light)" srcset="assets/console-overview-light-zh.png">
-  <img alt="GemBridge 本地控制面板" src="assets/console-overview-light-zh.png">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/mingzi206-gh/GemBridge/main/assets/console-overview-dark-zh.png">
+  <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/mingzi206-gh/GemBridge/main/assets/console-overview-light-zh.png">
+  <img alt="GemBridge 本地控制面板" src="https://raw.githubusercontent.com/mingzi206-gh/GemBridge/main/assets/console-overview-light-zh.png">
 </picture>
 
 | 模式 | 原生 MCP 工具数 | 开放能力 |
 | :--- | :--- | :--- |
-| `power` *（默认）* | 20 | 完整文件读写、终端命令（`shell_exec`）、常驻进程管理（`proc_manage`）、`git` 与自动文件快照 |
-| `standard` | 18 | 工作区读写与白名单开发工具（`git`、`rg`、`pytest`、`ruff`、`mypy`、`npm`、`bun`、`go`、`cargo`），禁用自由终端 |
-| `readonly` | 12 | 仅放行目录列表、搜索、大纲、文件/图片读取和只读 `git` 命令 |
+| `power` *（默认）* | 22 | 完整文件读写、批量检索（`files_search_batch`）、原子快照回滚（`checkpoints_manage`）、终端命令（`shell_exec`）、常驻进程管理（`proc_manage`）、受保护 `git push` |
+| `standard` | 20 | 工作区读写、批量检索、原子快照回滚（`checkpoints_manage`）与 10 个白名单开发工具（`git`、`rg`、`pytest`、`python_check`、`npm_test`、`bun_test`、`go_test`、`cargo_check`、`session_sync`、`wt`），禁用自由终端 |
+| `readonly` | 13 | 仅放行目录列表、搜索、批量搜索、大纲、文件/图片读取、`workspace_spec`、只读 `git` 与回环 `GET` 探测 |
 
 - **扩展目录（`@mount`）**：可在 `/ui` 可视化添加，或配置 `TASK_GATEWAY_EXTRA_ROOTS=docs:ro=/path/to/docs;libs:rw=/path/to/libs`，通过 `@docs/...`、`@libs/...` 访问并独立控制只读/读写。
-- **整盘与根目录权限（按需开启）**：默认关闭以防误扫系统盘。在 `/ui` 开启 `TASK_GATEWAY_ALLOW_BROAD_ROOTS` 后可挂载全部本地磁盘或选择盘符根目录；控制目录、密钥文件及系统核心目录（`C:\Windows`、`Program Files`、`/proc`、`/sys`、`/dev`、`/System`）始终保持隔离。
+- **整盘与根目录权限（按需开启，默认关闭）**：默认关闭以防误扫系统盘。在 `/ui` 开启 `TASK_GATEWAY_ALLOW_BROAD_ROOTS` 后可挂载全部本地磁盘或选择盘符根目录；控制目录、密钥文件及系统核心目录（`C:\Windows`、`Program Files`、`/proc`、`/sys`、`/dev`、`/etc`、`/usr`、`/System`、`/Library`）始终保持隔离。
+- **本机桌面交接（按需开启，默认关闭）**：默认关闭（`TASK_GATEWAY_ALLOW_DESKTOP_HANDOFF=0`）。手动开启后仅在 `power`/`standard` 模式下额外暴露 1 个 `desktop_handoff` 工具，支持打开安全 `http(s)` 链接、用系统默认程序打开工作区内非可执行文件、限频桌面通知及写入剪贴板；读取剪贴板（16 KiB 上限且强制脱敏）需单独再开启 `TASK_GATEWAY_ALLOW_CLIPBOARD_READ=1`。
 - **紧急暂停写入**：在 `/ui` 打开「暂停写入」后，所有远端修改请求立即返回 `423 Locked`。
 
 ## 本地 MCP 聚合
 
-GemBridge 可以把你本机已装的 `stdio` MCP 服务统一聚合并通过同一个 `/mcp` 入口提供给云端 AI。在 `/ui` 点击「扫描本机 MCP」导入后，可将高频小工具设为 `直出`，把工具数庞大的服务（如 Playwright、Sentry、逆向工具等）切为 `目录` 模式（仅向模型暴露 `mcp_hub_search` 和 `mcp_hub_call` 两个元工具）。
+GemBridge 可以把你本机已装的 `stdio` MCP 服务统一聚合并通过同一个 `/mcp` 入口提供给云端 AI。在 `/ui` 点击「扫描本机 MCP」即可发现主流编辑器（含 Windsurf 与 Codex CLI）中的本地配置，也可一键添加常用预设（`chrome-devtools` 支持自动检测 `127.0.0.1:9222` 调试端口、`playwright`、`context7`、`memory`、`sequential-thinking`）。高频小工具可设为 `直出`，大型工具集切为 `目录` 模式（仅暴露 `mcp_hub_search` 和 `mcp_hub_call`）并自动施加 48 KB 输出上限。
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/console-hub-dark-zh.png">
-  <source media="(prefers-color-scheme: light)" srcset="assets/console-hub-light-zh.png">
-  <img alt="GemBridge 本地 MCP 聚合" src="assets/console-hub-light-zh.png">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/mingzi206-gh/GemBridge/main/assets/console-hub-dark-zh.png">
+  <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/mingzi206-gh/GemBridge/main/assets/console-hub-light-zh.png">
+  <img alt="GemBridge 本地 MCP 聚合" src="https://raw.githubusercontent.com/mingzi206-gh/GemBridge/main/assets/console-hub-light-zh.png">
 </picture>
 
 ## 系统架构
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/architecture-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="assets/architecture.svg">
-  <img alt="GemBridge 系统架构" src="assets/architecture.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/mingzi206-gh/GemBridge/main/assets/architecture-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/mingzi206-gh/GemBridge/main/assets/architecture.svg">
+  <img alt="GemBridge 系统架构" src="https://raw.githubusercontent.com/mingzi206-gh/GemBridge/main/assets/architecture.svg">
 </picture>
 
 | 路径 | 职责 |
 | :--- | :--- |
 | `gateway/task_gateway.py` | 本地回环 ASGI 服务（`127.0.0.1:8787`）、REST `/v1/*`、`/jobs` 与线程安全 `RuntimeConfig` |
-| `gateway/mcp_server.py` | 原生 MCP Streamable HTTP（`/mcp`）、SSE 工具变更推送与 OAuth 2.1 PKCE/DCR |
-| `gateway/mcp_hub.py` | 纯标准库 `stdio` MCP 聚合器、多客户端发现、`direct`/`catalog` 分流与空闲回收 |
-| `gateway/local_ui.py` | 零构建依赖的纯本机控制面板（`/ui`），强制代理头 `404` 拦截与 CSRF 校验 |
-| `gateway/code_tools.py` 与 `runtime_extras.py` | 保留原换行符/BOM 的单/多文件补丁、代码大纲、变更快照回滚与持久后台进程池 |
-| `gateway/cli.py` 与 `task_gateway_ctl.py` | `gembridge up` 单命令启动器与跨平台进程树守护 |
+| `gateway/mcp_server.py` | 原生 MCP Streamable HTTP（`/mcp`）、SSE 工具变更推送、OAuth 2.1 PKCE/DCR 与 2 分钟配对码 |
+| `gateway/mcp_hub.py` | 纯标准库 `stdio` MCP 聚合器、多客户端发现、一键预设、`direct`/`catalog` 分流与 48 KB 预算 |
+| `gateway/local_ui.py` 与 `ui_assets/` | 零构建依赖的纯本机控制面板（`/ui`），强制代理头 `404` 拦截、CSRF 与 nonce CSP |
+| `gateway/code_tools.py` 与 `runtime_extras.py` | 保留原换行符/BOM 且失败回滚的多文件补丁、代码大纲、变更快照与持久后台进程池 |
+| `gateway/desktop_bridge.py` | 按需开启的本机桌面交接桥（安全打开链接/非可执行文件、限频通知与剪贴板） |
+| `gateway/cli.py`、`doctor.py`、`service.py`、`task_gateway_ctl.py` | 统一 `gembridge` CLI、本地诊断、跨平台后台服务管理与进程树守护 |
 | `gateway/session_sync.py` 与 `wt.py` | SQLite WAL 跨端会话同步（`ACTIVE_SESSIONS.md`）与防冲突 Git Worktree 管理 |
 | `native/rg_shim.c` | 可选 Windows C 防护层，截断超长 `rg --json` 行避免压缩文件导致 64 KiB 管道卡死 |
 
 ## 安全说明
 
-- **信任边界**：请将 `TASK_GATEWAY_TOKEN` 视为本机当前开发用户的终端权限。不要提交 `gateway.env`，也不要把 Token 写进可复用的提示词或 Skill 文件；一旦疑似泄露，立即执行 `python gateway/task_gateway_ctl.py rotate-token` 轮换。
+完整的威胁模型、支持版本与漏洞私密披露流程见 [`SECURITY.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/SECURITY.md)。
+
+- **信任边界**：请将 `TASK_GATEWAY_TOKEN` 视为对应权限档位下的本机开发访问凭据。不要提交 `gateway.env`，也不要把 Token 写进可复用的提示词或 Skill 文件；一旦疑似泄露，立即执行 `gembridge rotate-token` 并在 `/ui` 点击「吊销会话」。
 - **护栏而非多租户沙箱**：路径边界、敏感文件屏蔽、输出脱敏与变更快照用于防止本人可信会话中的误操作。若面对不可信仓库或不可信调用方，请部署在容器、虚拟机或低权限专用系统账户中。
-- **不涉桌面 GUI 控制**：网关仅操作已配置的工作区、挂载目录及明确接入的本地 MCP 服务。
+- **桌面与聚合扩展均需显式开启**：默认情况下网关仅操作已配置的工作区和挂载目录。本机桌面交接（`TASK_GATEWAY_ALLOW_DESKTOP_HANDOFF`）、剪贴板读取（`TASK_GATEWAY_ALLOW_CLIPBOARD_READ`）、整盘根目录（`TASK_GATEWAY_ALLOW_BROAD_ROOTS`）以及本地 MCP 聚合服务默认全部关闭，须由你在本机主动开启或添加。
 
 ## 本地自检
 
+PyPI 安装用户可直接运行内置诊断：
+
 ```bash
+gembridge doctor
+gembridge doctor --live
+```
+
+源码仓库用户可运行快速单元测试与完整隔离端到端安全测试：
+
+```bash
+python -m unittest discover -s tests -v
 python verify.py --spawn-temp
 ```
 
-脚本会启动临时隔离实例并执行 37 项端到端验证（鉴权、限流、路径边界、OAuth 2.1 PKCE/DCR、三档权限模式、快照回滚、持久进程、回环 `/ui` 与 MCP 聚合）。如需测试公网 HTTPS 入口：
+如需测试公网 HTTPS 入口：
 
 ```bash
 python verify.py --public-url https://YOUR-PUBLIC-URL
@@ -124,4 +157,4 @@ python verify.py --public-url https://YOUR-PUBLIC-URL
 
 ## 开源协议
 
-[MIT](LICENSE)
+[MIT](https://github.com/mingzi206-gh/GemBridge/blob/main/LICENSE)

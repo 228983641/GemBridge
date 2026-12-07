@@ -14,10 +14,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
@@ -30,16 +30,101 @@ jobs:
       - name: Validate distributions with twine check
         run: twine check --strict dist/*
 
-      - name: Smoke-test wheel CLI in isolated venv
+      - name: Smoke-test wheel CLI and live endpoints in isolated venv
         run: |
           python -m venv /tmp/test-venv
           /tmp/test-venv/bin/pip install dist/gembridge-*.whl
           mkdir -p /tmp/test-ws /tmp/test-home
           /tmp/test-venv/bin/gembridge --help
+          /tmp/test-venv/bin/gembridge --version
           /tmp/test-venv/bin/gembridge up --home /tmp/test-home --workspace /tmp/test-ws --port 18794 --tunnel none --exit-after-ready
+          /tmp/test-venv/bin/gembridge service status --home /tmp/test-home
+          /tmp/test-venv/bin/python - <<'PY'
+          import json, subprocess, time, tomllib, urllib.request
+          from pathlib import Path
+
+          expected_ver = str(tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]).strip()
+          ver_res = subprocess.run(
+              ["/tmp/test-venv/bin/gembridge", "--version"],
+              check=True, capture_output=True, text=True, encoding="utf-8",
+          )
+          assert expected_ver in (ver_res.stdout + ver_res.stderr), f"Expected {expected_ver} in --version output: {ver_res.stdout!r}"
+
+          opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+          log_path = Path("/tmp/test-wheel-gw.log")
+          with log_path.open("w", encoding="utf-8") as log_fh:
+              proc = subprocess.Popen(
+                  [
+                      "/tmp/test-venv/bin/gembridge", "up",
+                      "--home", "/tmp/test-home",
+                      "--workspace", "/tmp/test-ws",
+                      "--port", "18795",
+                      "--tunnel", "none",
+                  ],
+                  stdout=log_fh,
+                  stderr=subprocess.STDOUT,
+              )
+              try:
+                  ready = False
+                  for _ in range(40):
+                      try:
+                          with opener.open("http://127.0.0.1:18795/health", timeout=1.0) as r:
+                              if r.status == 200:
+                                  ready = True
+                                  break
+                      except Exception:
+                          time.sleep(0.25)
+                  assert ready, f"Wheel gateway failed to start:\n{log_path.read_text(encoding='utf-8', errors='replace')}"
+
+                  # Verify packaged /ui console renders HTTP 200
+                  with opener.open("http://127.0.0.1:18795/ui", timeout=5.0) as r:
+                      ui_body = r.read().decode("utf-8", errors="replace")
+                      assert r.status == 200 and "GemBridge" in ui_body, f"Unexpected /ui response: status={r.status}"
+
+                  # Verify authenticated /v1/spec returns HTTP 200 (never printing token)
+                  token = ""
+                  for ln in Path("/tmp/test-home/gateway.env").read_text(encoding="utf-8").splitlines():
+                      s = ln.strip()
+                      if s.startswith("export "):
+                          s = s[7:].strip()
+                      if s.startswith("TASK_GATEWAY_TOKEN="):
+                          token = s.split("=", 1)[1].strip().strip("'\"")
+                          break
+                  assert token, "Missing TASK_GATEWAY_TOKEN in /tmp/test-home/gateway.env"
+                  spec_req = urllib.request.Request(
+                      "http://127.0.0.1:18795/v1/spec",
+                      headers={"Authorization": f"Bearer {token}"},
+                  )
+                  with opener.open(spec_req, timeout=5.0) as r:
+                      spec_data = json.loads(r.read().decode("utf-8"))
+                      assert r.status == 200 and spec_data.get("ok") is True and "endpoints" in spec_data, (r.status, spec_data)
+
+                  # Run built-in wheel doctor against live gateway
+                  doc_res = subprocess.run(
+                      ["/tmp/test-venv/bin/gembridge", "doctor", "--home", "/tmp/test-home"],
+                      capture_output=True, text=True, encoding="utf-8",
+                  )
+                  print(doc_res.stdout)
+                  if doc_res.stderr:
+                      print(doc_res.stderr)
+                  assert doc_res.returncode == 0, f"gembridge doctor failed with rc={doc_res.returncode}"
+                  print("[OK] Wheel smoke test verified --version, doctor, service status, /ui == 200, and /v1/spec == 200")
+              finally:
+                  subprocess.run(
+                      ["/tmp/test-venv/bin/gembridge", "stop", "--home", "/tmp/test-home"],
+                      capture_output=True,
+                  )
+                  if proc.poll() is None:
+                      proc.terminate()
+                      try:
+                          proc.wait(timeout=10)
+                      except subprocess.TimeoutExpired:
+                          proc.kill()
+                          proc.wait(timeout=5)
+          PY
 
       - name: Upload dist artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: pypi-dist
           path: dist/
@@ -55,7 +140,7 @@ jobs:
       id-token: write
     steps:
       - name: Download dist artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           name: pypi-dist
           path: dist/

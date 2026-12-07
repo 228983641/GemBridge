@@ -95,7 +95,7 @@ def validate_gateway_token(token: str) -> tuple[bool, str]:
         return False, f"TASK_GATEWAY_TOKEN too short (<{TOKEN_MIN_LEN} chars)"
     upper = tok.upper()
     if upper.startswith(TOKEN_PLACEHOLDER_PREFIXES) or "REPLACE_WITH_" in upper:
-        return False, "TASK_GATEWAY_TOKEN appears to be a public placeholder; generate a real secret via init.py --rotate-token"
+        return False, "TASK_GATEWAY_TOKEN appears to be a public placeholder; generate a real secret via gembridge up or gembridge rotate-token"
     if len(set(tok)) < TOKEN_MIN_DISTINCT_CHARS:
         return False, f"TASK_GATEWAY_TOKEN has too little entropy (<{TOKEN_MIN_DISTINCT_CHARS} distinct chars)"
     return True, ""
@@ -121,12 +121,67 @@ ENV_UPSERT_ALLOWED_KEYS: frozenset[str] = frozenset(
         "TASK_GATEWAY_ALLOW_SHELL",
         "TASK_GATEWAY_READ_ONLY",
         "TASK_GATEWAY_ALLOW_BROAD_ROOTS",
+        "TASK_GATEWAY_ALLOW_DESKTOP_HANDOFF",
+        "TASK_GATEWAY_ALLOW_CLIPBOARD_READ",
         "TASK_GATEWAY_PUBLIC_URL",
         "TASK_GATEWAY_SEARCH_ENGINE",
         "TASK_GATEWAY_MAX_WRITE_BYTES",
         "TASK_GATEWAY_PROTECT_SUBDIR_GOVERNANCE",
     }
 )
+
+_OS_TOP_SYSTEM_DIRS_WIN = frozenset(
+    {
+        "windows",
+        "program files",
+        "program files (x86)",
+        "programdata",
+        "$recycle.bin",
+        "system volume information",
+        "recovery",
+        "perflogs",
+        "msocache",
+        "config.msi",
+    }
+)
+_OS_TOP_SYSTEM_DIRS_POSIX = frozenset(
+    {
+        "proc",
+        "sys",
+        "dev",
+        "system",
+        "etc",
+        "boot",
+        "root",
+        "sbin",
+        "bin",
+        "lib",
+        "lib64",
+        "usr",
+        "private",
+        "library",
+    }
+)
+
+
+def is_os_protected_system_path(resolved: Path) -> bool:
+    """Return True when resolved path is inside a protected OS top-level directory."""
+    parts = resolved.parts
+    if len(parts) < 2:
+        return False
+    top = parts[1].lower()
+    if os.name == "nt":
+        return top in _OS_TOP_SYSTEM_DIRS_WIN
+    if top == "private":
+        # On macOS, /tmp -> /private/tmp and $TMPDIR -> /private/var/folders/...
+        # Block /private itself and /private/etc, /private/var/db, etc. while allowing
+        # standard macOS temp roots.
+        if len(parts) >= 3 and parts[2].lower() == "tmp":
+            return False
+        if len(parts) >= 4 and parts[2].lower() == "var" and parts[3].lower() == "folders":
+            return False
+        return True
+    return top in _OS_TOP_SYSTEM_DIRS_POSIX
 
 _WIN_PRINCIPAL_LOCK = threading.Lock()
 _WIN_PRINCIPAL_CACHE: str | None = None
@@ -332,10 +387,181 @@ def upsert_env_atomic(
         raise
 
 
+def upsert_env_values(env_path: Path, updates: dict[str, str | None]) -> None:
+    """
+    Atomically update or remove keys in an env file while preserving comments and unrelated keys.
+
+    - A value of None removes matching key definitions from the env file.
+    - Rejects \\r, \\n, and \\0 in keys and string values.
+    - Writes a sibling temp file (0o600 on POSIX via os.open), fsyncs, tightens ACL,
+      atomically replaces env_path, and cleans up the temp file on any error.
+    """
+    if not isinstance(updates, dict):
+        raise ValueError("updates must be a dict[str, str | None]")
+
+    clean_updates: dict[str, str | None] = {}
+    for raw_k, raw_v in updates.items():
+        if not isinstance(raw_k, str):
+            raise ValueError("env keys must be strings")
+        if raw_v is not None and not isinstance(raw_v, str):
+            raise ValueError(f"env value for {raw_k!r} must be a string or None")
+        if any(ch in raw_k for ch in ("\r", "\n", "\x00")) or "=" in raw_k:
+            raise ValueError("env key must not contain control characters, newlines, or '='")
+        k = raw_k.strip()
+        if not k:
+            raise ValueError("env key must not be empty")
+        if raw_v is not None and any(ch in raw_v for ch in ("\r", "\n", "\x00")):
+            raise ValueError(f"env value for {k!r} must not contain control characters or newlines")
+        clean_updates[k] = raw_v
+
+    target = Path(env_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    seen: set[str] = set()
+    out_lines: list[str] = []
+
+    if target.is_file():
+        existing_lines = target.read_text(encoding="utf-8-sig", errors="replace").splitlines()
+        for ln in existing_lines:
+            stripped = ln.strip()
+            bare = stripped[7:].strip() if stripped.startswith("export ") else stripped
+            if "=" in bare and not bare.startswith("#"):
+                k = bare.split("=", 1)[0].strip()
+                if k in clean_updates:
+                    val = clean_updates[k]
+                    if val is not None and k not in seen:
+                        out_lines.append(f"{k}={val}")
+                        seen.add(k)
+                    continue
+            out_lines.append(ln)
+    else:
+        out_lines.append("# Managed by GemBridge - KEEP PRIVATE")
+
+    for k, val in clean_updates.items():
+        if val is not None and k not in seen:
+            out_lines.append(f"{k}={val}")
+
+    payload = ("\n".join(out_lines) + "\n").encode("utf-8")
+    tmp = target.with_name(f".{target.name}.{secrets.token_hex(6)}.tmp")
+    try:
+        if os.name == "nt":
+            with tmp.open("wb") as fh:
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+            tighten_file_acl(tmp, is_dir=False)
+        else:
+            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                fh = os.fdopen(fd, "wb")
+                fd = -1
+                with fh:
+                    fh.write(payload)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+            finally:
+                if fd >= 0:
+                    os.close(fd)
+            tighten_file_acl(tmp, is_dir=False)
+        os.replace(tmp, target)
+        tighten_file_acl(target, is_dir=False)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def validate_port(port: int) -> int:
+    """Validate that port is an unprivileged TCP port in [1024, 65535]."""
+    if isinstance(port, bool):
+        raise ValueError(f"Invalid port: {port!r} (must be an integer 1024..65535)")
+    try:
+        p = int(port)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid port: {port!r} (must be an integer 1024..65535)") from exc
+    if not (1024 <= p <= 65535):
+        raise ValueError(f"Port must be between 1024 and 65535, got {p}")
+    return p
+
+
+def validate_workspace_path(
+    raw: str | Path,
+    *,
+    allow_broad_roots: bool = False,
+    forbidden_dirs: tuple[Path, ...] = (),
+    must_exist: bool = False,
+) -> Path:
+    """
+    Validate a candidate workspace path and return its resolved Path.
+
+    Rejects control characters, symlinks/junctions, OS system directories,
+    filesystem roots / user home dir (unless allow_broad_roots=True), and
+    control-plane overlaps. Raises ValueError on any violation.
+    """
+    raw_str = str(raw) if isinstance(raw, Path) else raw
+    if not isinstance(raw_str, str) or not raw_str.strip():
+        raise ValueError("Workspace path must be a non-empty directory path")
+    if any(ch in raw_str for ch in ("\x00", "\r", "\n")):
+        raise ValueError("Workspace path must not contain control characters")
+    cleaned = raw_str.strip()
+    if os.name == "nt" and len(cleaned) == 2 and cleaned[0].isalpha() and cleaned[1] == ":":
+        cleaned += "\\"
+    cand = Path(cleaned).expanduser()
+    if cand != cand.parent and is_link_or_junction(cand):
+        raise ValueError(f"Refusing symlink or junction workspace path: {raw_str}")
+    try:
+        resolved = cand.resolve(strict=must_exist)
+    except OSError as exc:
+        raise ValueError(f"Workspace path does not exist: {raw_str}") from exc
+    if resolved.exists() and not resolved.is_dir():
+        raise ValueError(f"Workspace path is not a directory: {resolved}")
+    if is_os_protected_system_path(resolved):
+        raise ValueError(f"Refusing protected OS system directory as workspace: {resolved}")
+    if not allow_broad_roots:
+        if is_broad_root_dir(resolved):
+            raise ValueError(
+                f"Refusing filesystem root or user home directory as workspace: {resolved} "
+                "(enable TASK_GATEWAY_ALLOW_BROAD_ROOTS=1 to override)"
+            )
+        if any(_paths_same_or_inside(resolved, fb) or _paths_same_or_inside(fb, resolved) for fb in forbidden_dirs):
+            raise ValueError(f"Refusing control-plane overlap for workspace: {resolved}")
+    else:
+        if any(_paths_same_or_inside(resolved, fb) for fb in forbidden_dirs):
+            raise ValueError(f"Refusing gateway control directory as workspace: {resolved}")
+    return resolved
+
+
 def get_allow_broad_roots(home: Path | None = None) -> bool:
     """Return True when user explicitly opted into drive-root / user-home / full-PC workspace roots."""
     raw = get_setting("TASK_GATEWAY_ALLOW_BROAD_ROOTS", "0", home=home).strip().lower()
     return raw in _TRUTHY_VALUES
+
+
+def _get_bool_flag(key: str, *, env_map: dict[str, str] | None = None, home: Path | None = None, default: bool = False) -> bool:
+    env_val = os.environ.get(key)
+    if env_val is not None and env_val.strip() != "":
+        raw = env_val.strip().lower()
+    else:
+        source = env_map if env_map is not None else parse_env_file(resolve_env_file(home))
+        raw = str(source.get(key, "")).strip().lower()
+    if not raw:
+        return default
+    if raw in _TRUTHY_VALUES:
+        return True
+    if raw in _FALSY_VALUES:
+        return False
+    return default
+
+
+def get_allow_desktop_handoff(env_map: dict[str, str] | None = None, *, home: Path | None = None) -> bool:
+    """Return True when opt-in local desktop handoff (TASK_GATEWAY_ALLOW_DESKTOP_HANDOFF) is enabled."""
+    return _get_bool_flag("TASK_GATEWAY_ALLOW_DESKTOP_HANDOFF", env_map=env_map, home=home, default=False)
+
+
+def get_allow_clipboard_read(env_map: dict[str, str] | None = None, *, home: Path | None = None) -> bool:
+    """Return True when opt-in clipboard reading (TASK_GATEWAY_ALLOW_CLIPBOARD_READ) is enabled."""
+    return _get_bool_flag("TASK_GATEWAY_ALLOW_CLIPBOARD_READ", env_map=env_map, home=home, default=False)
 
 
 def is_broad_root_dir(path: Path) -> bool:
@@ -465,25 +691,59 @@ def get_extra_roots(
     return {m["alias"]: m["path"] for m in get_extra_mounts(home, forbidden_dirs=forbidden_dirs)}
 
 
-def get_security_profile(home: Path | None = None) -> tuple[str, bool, bool]:
-    """
-    Resolve effective security profile -> (profile, allow_shell, read_only).
-
-    Precedence:
-    1. TASK_GATEWAY_READ_ONLY truthy OR profile == 'readonly' -> ('readonly', False, True)
-    2. profile == 'standard' OR TASK_GATEWAY_ALLOW_SHELL explicitly falsy -> ('standard', False, False)
-    3. Default / profile == 'power' / ALLOW_SHELL truthy -> ('power', True, False)
-    """
-    profile_raw = get_setting("TASK_GATEWAY_SECURITY_PROFILE", "", home=home).strip().lower()
+def _resolve_profile_tier(
+    src: dict[str, str],
+    *,
+    ignore_ro: bool = False,
+) -> tuple[str, bool, bool] | None:
+    profile_raw = str(src.get("TASK_GATEWAY_SECURITY_PROFILE", "") or "").strip().lower()
     if profile_raw in ("read_only", "read-only"):
         profile_raw = "readonly"
-    ro_raw = get_setting("TASK_GATEWAY_READ_ONLY", "", home=home).strip().lower()
-    shell_raw = get_setting("TASK_GATEWAY_ALLOW_SHELL", "", home=home).strip().lower()
+    ro_raw = "" if ignore_ro else str(src.get("TASK_GATEWAY_READ_ONLY", "") or "").strip().lower()
+    shell_raw = str(src.get("TASK_GATEWAY_ALLOW_SHELL", "") or "").strip().lower()
 
     if ro_raw in _TRUTHY_VALUES or profile_raw == "readonly":
         return "readonly", False, True
     if profile_raw == "standard" or shell_raw in _FALSY_VALUES:
         return "standard", False, False
+    if profile_raw == "power" or shell_raw in _TRUTHY_VALUES:
+        return "power", True, False
+    return None
+
+
+def get_security_profile(
+    home: Path | None = None,
+    *,
+    env_map: dict[str, str] | None = None,
+) -> tuple[str, bool, bool]:
+    """
+    Resolve effective security profile -> (profile, allow_shell, read_only).
+
+    Source precedence: process environment (os.environ) overrides gateway.env before
+    combining profile and legacy flags, so setting TASK_GATEWAY_SECURITY_PROFILE=power
+    in process env is never silently overridden by legacy ALLOW_SHELL=0/READ_ONLY=1
+    in gateway.env.
+
+    Within each source tier:
+    1. TASK_GATEWAY_READ_ONLY truthy OR profile == 'readonly' -> ('readonly', False, True)
+    2. profile == 'standard' OR TASK_GATEWAY_ALLOW_SHELL explicitly falsy -> ('standard', False, False)
+    3. profile == 'power' OR TASK_GATEWAY_ALLOW_SHELL truthy -> ('power', True, False)
+    """
+    proc_tier = {
+        "TASK_GATEWAY_SECURITY_PROFILE": os.environ.get("TASK_GATEWAY_SECURITY_PROFILE", ""),
+        "TASK_GATEWAY_READ_ONLY": os.environ.get("TASK_GATEWAY_READ_ONLY", ""),
+        "TASK_GATEWAY_ALLOW_SHELL": os.environ.get("TASK_GATEWAY_ALLOW_SHELL", ""),
+    }
+    proc_res = _resolve_profile_tier(proc_tier)
+    if proc_res is not None:
+        return proc_res
+
+    proc_ro_falsy = proc_tier["TASK_GATEWAY_READ_ONLY"].strip().lower() in _FALSY_VALUES
+    file_tier = env_map if env_map is not None else parse_env_file(resolve_env_file(home))
+    file_res = _resolve_profile_tier(file_tier, ignore_ro=proc_ro_falsy)
+    if file_res is not None:
+        return file_res
+
     return "power", True, False
 
 

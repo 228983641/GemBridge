@@ -1,0 +1,77 @@
+# Security Policy
+
+## Supported Versions
+
+Security fixes are backported to the current minor release line only:
+
+| Version | Supported |
+| :--- | :--- |
+| `0.7.x` | Yes |
+| `0.6.x` | Security fixes only |
+| `< 0.6.0` | No |
+
+## Reporting a Vulnerability
+
+Please **do not** open a public GitHub issue for an unpatched security vulnerability, and never paste live `TASK_GATEWAY_TOKEN` values, OAuth tokens, or private tunnel URLs into public threads.
+
+1. Use GitHub Private Vulnerability Reporting: [Report a vulnerability](https://github.com/mingzi206-gh/GemBridge/security/advisories/new).
+2. Include the affected GemBridge version (`gembridge --version`), operating system, active security profile (`power`, `standard`, or `readonly`), minimal reproduction steps, and security impact.
+3. Maintainers aim to acknowledge private reports within **72 hours** and coordinate a fix and release advisory before public disclosure.
+
+## Trust Boundary Overview
+
+Treat `TASK_GATEWAY_TOKEN` as local developer access inside the configured workspace and security profile. GemBridge enforces defense-in-depth guardrails designed to contain accidental agent drift during trusted personal sessions; it is **not** a multi-tenant OS/VM sandbox. If you run GemBridge against untrusted repositories or grant access to untrusted callers, isolate it inside a container, VM, or dedicated low-privilege OS user.
+
+### 1. Three Security Profiles & Emergency Pause
+
+Profiles can be switched live in `http://127.0.0.1:8787/ui` or via `TASK_GATEWAY_SECURITY_PROFILE`:
+
+- **`power` *(default since v0.6.0)***: Full workspace file operations, 10 allowlisted dev tools, workspace-jailed `shell_exec`, persistent background processes (`proc_manage`), guarded `git push` (protected branches, force-push, `--mirror`, and remote branch deletions are blocked), and automatic pre-mutation file checkpoints (21 native MCP tools).
+- **`standard`** (`--standard` / `TASK_GATEWAY_ALLOW_SHELL=0`): Workspace file edits and 10 allowlisted dev tools (`git`, `rg`, `pytest`, `python_check`, `npm_test`, `bun_test`, `go_test`, `cargo_check`, `session_sync`, `wt`) with no arbitrary shell, no `git push`, and write-protected root governance files (`AGENTS.md`, `CLAUDE.md`, `ACTIVE_SESSIONS.md`) (19 native MCP tools).
+- **`readonly`** (`--read-only` / `TASK_GATEWAY_READ_ONLY=1`): Strictly read, glob, search, batch search, outline, image inspection, `workspace_spec`, read-only `git`, and loopback `GET`/`HEAD` probes; zero file writes and zero shell (13 native MCP tools).
+- **Emergency Pause (`423 Locked`)**: Flipping **Pause writes** in `/ui` immediately rejects all remote mutations across REST and MCP without terminating running read sessions.
+
+### 2. PathJail, Secret Exclusions & Checkpoints
+
+- **Workspace & `@mount` confinement**: All file operations are jailed to `TASK_GATEWAY_WORKSPACE_ROOT` and explicit `@alias` mounts (`ro` or `rw`). Path validation rejects NUL bytes, Windows trailing dots/spaces, NTFS Alternate Data Streams (ADS), pre-resolve symlinks/junctions, hardlinks (`st_nlink > 1`), and `.git` internals.
+- **Denied secret directories & globs**: The control directory (`~/.local-agent-gateway`), `.git`, `.ssh`, `.aws`, `.kube`, `.docker`, `.gnupg`, `.cloudflared`, and sensitive filename globs (`.env`, `.env.*`, `*.env`, `.envrc`, `*.pem`, `*.key`, `*.ppk`, `*.p12`, `*.pfx`, `id_rsa*`, `id_ed25519*`, `id_ecdsa*`, `.npmrc`, `.pypirc`, `.netrc`, `_netrc`, `hosts.yml`, `config.local.json`) are blocked from reading, listing, searching, moving, deleting, and checkpoint capture.
+- **OS system folder protection**: Even when opt-in `TASK_GATEWAY_ALLOW_BROAD_ROOTS=1` is enabled, the gateway control dir, secret globs, and OS core folders (`C:\Windows`, `Program Files`, `/proc`, `/sys`, `/dev`, `/etc`, `/boot`, `/root`, `/sbin`, `/bin`, `/lib`, `/lib64`, `/usr`, `/System`, `/Library`, `/private`) remain protected.
+- **Pre-mutation checkpoints & output redaction**: Writes, patches, moves, and deletes automatically create rollback snapshots with symlink/ancestor confinement checks, and tool outputs/logs are redacted for tokens, PEM keys, and common secret formats.
+
+### 3. Loopback-Only Local Console (`/ui`)
+
+- The gateway binds strictly to `127.0.0.1:<port>` (never `0.0.0.0`).
+- `/ui` and `/_local/api/*` enforce `is_strict_local_request`: any request arriving with proxy or tunnel headers (`X-Forwarded-*`, `Forwarded`, `CF-Connecting-IP`, `CF-Ray`, `Tailscale-User-Login`, `Via`, `X-Real-IP`) or a non-loopback peer/Host immediately receives **`404 Not Found`**.
+- All mutating and sensitive `/_local/api/*` endpoints require a strict loopback `Origin`/`Referer` header and a per-process random CSRF token (`X-GemBridge-UI-CSRF`).
+- `/ui` serves zero external fonts, scripts, or CDNs, applies `Cache-Control: no-store`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, and strict nonce-based Content Security Policy (CSP).
+
+### 4. Authentication & OAuth 2.1 Hardening
+
+- **Master token**: 64-hex random `TASK_GATEWAY_TOKEN` stored in `~/.local-agent-gateway/gateway.env` with owner-only file ACLs (`0600` on POSIX, user-SID-only `icacls` on Windows). Placeholder and low-entropy tokens are rejected at startup.
+- **Rate limiting & proxy hygiene**: Constant-time token comparison, rightmost trusted-proxy `X-Forwarded-For` IP extraction (`TASK_GATEWAY_TRUSTED_PROXY_HOPS`), and bounded 1024-key LRU auth rate limiting.
+- **OAuth 2.1 + PKCE S256 + DCR**: Atomic single-use CSRF and authorization code exchange, strict `redirect_uri` validation (blocking userinfo spoofing and dangerous schemes such as `ms-msdt`, `file`, `javascript`, `smb`, `data`), and **refresh token family revocation** that invalidates the entire token family and closes active SSE streams upon post-grace replay.
+- **2-minute one-time pairing codes**: `gembridge pair` and `/ui` issue short-lived 8-character Crockford base32 pairing codes (`XXXX-XXXX`, SHA-256 hashed in `oauth.db`, single-use, 120-second TTL, IP rate-limited) so OAuth web clients can authorize without pasting the master `TASK_GATEWAY_TOKEN` into browser forms.
+
+### 5. Opt-In Local Capabilities (Default OFF)
+
+- **Local Desktop Handoff (`TASK_GATEWAY_ALLOW_DESKTOP_HANDOFF=0`)**: Disabled by default. When explicitly enabled, exposes `desktop_handoff` for `http`/`https` URL opening (rejecting userinfo/non-HTTP schemes), workspace-jailed non-executable file opening (blocking `.exe`, `.bat`, `.ps1`, `.sh`, `.py`, `.js`, `.jar`, etc.), rate-limited notifications (5/min, zero shell interpolation), and `clipboard_write` (64 KiB cap).
+- **Clipboard Read (`TASK_GATEWAY_ALLOW_CLIPBOARD_READ=0`)**: Disabled by default and requires both `TASK_GATEWAY_ALLOW_DESKTOP_HANDOFF=1` and `TASK_GATEWAY_ALLOW_CLIPBOARD_READ=1`. Output is capped at 16 KiB and passed through secret redaction.
+- **Local MCP Hub (`stdio` bridging)**: Strictly opt-in via local `/ui` discovery/import or curated 1-click presets. Bridged outputs are redacted and bounded (48 KB per text block / 64 KB total text), and Windows `.cmd` shim resolution blocks shell metacharacters.
+
+## Emergency Token & Session Rotation
+
+If you suspect `TASK_GATEWAY_TOKEN`, an OAuth session, or a tunnel URL was exposed:
+
+1. **Freeze mutations immediately**: Open `http://127.0.0.1:8787/ui` and enable **Pause writes** (all remote write/exec calls immediately return `423 Locked`).
+2. **Revoke all OAuth sessions**: Click **Revoke Sessions** in `/ui` to invalidate all active OAuth access and refresh tokens and close open MCP SSE streams.
+3. **Rotate the master token**:
+   ```bash
+   gembridge rotate-token
+   ```
+   (Add `--home /path/to/home` if using a custom control directory. This atomically generates a fresh 64-hex token in `gateway.env` and re-hardens owner-only ACLs.)
+4. **Restart the gateway**:
+   ```bash
+   gembridge restart
+   ```
+   (Or stop your foreground `gembridge up` terminal and start it again.)
+5. **Audit & roll back if needed**: Review `~/.local-agent-gateway/logs/task_gateway_audit.jsonl` and inspect or restore pre-mutation snapshots in `/ui` under **Checkpoints**.

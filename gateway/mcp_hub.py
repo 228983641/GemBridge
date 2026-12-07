@@ -7,17 +7,18 @@ Zero third-party dependencies (Python 3.11+ stdlib only).
 Capabilities:
 - Owner-only atomic config store (`<HOME_DIR>/mcp_hub.json`, POSIX 0o600 / Windows icacls).
 - Multi-client stdio MCP auto-discovery (Claude Desktop, Claude Code, Cursor, Antigravity,
-  Gemini CLI, VS Code) returning metadata ONLY (never raw env values) + server-side importer.
+  Gemini CLI, VS Code, Windsurf, Codex CLI) returning metadata ONLY (never raw env values) +
+  server-side importer, plus opt-in 1-click desktop/browser presets.
 - Safe Windows `.cmd`/`.bat` shim resolution bypassing `cmd.exe` (CVE-2024-24576 / BatBadBut
   mitigation) by resolving Node.js `.js` or native `.exe` targets directly, with strict
   metacharacter rejection on any non-Node batch fallback.
 - Hybrid lazy stdio MCP lifecycle: on-demand spawn, JSON-RPC 2.0 newline framing (ignoring
   non-JSON stdout startup banners), per-server stdin lock, pending Future map, 32 KiB
-  redacted stderr ring buffer, crash circuit-breaker (3 crashes / 5m), and 600s idle reaper
-  (unless `keep_alive=True`).
+  redacted stderr ring buffer, child `notifications/tools/list_changed` debounced refresh,
+  crash circuit-breaker (3 crashes / 5m), and 600s idle reaper (unless `keep_alive=True`).
 - Security guardrails: hard-stripped gateway secret env prefixes, recursive output & stderr
-  redaction (gateway token + server env values >= 8 chars), 4 MiB media payload cap, and
-  read-only / writes-paused gating (403 / 423 semantics).
+  redaction (gateway token + server env values >= 8 chars), 48KB/64KB bridged text output
+  budget, 4 MiB media payload cap, and read-only / writes-paused gating (403 / 423 semantics).
 - `direct` (`<server>__<tool>`, <= 64 chars) and `catalog` (`mcp_hub_search` + `mcp_hub_call`
   injected ONLY when >= 1 enabled server uses `catalog` mode) tool exposure modes.
 """
@@ -27,24 +28,23 @@ from __future__ import annotations
 import asyncio
 import base64
 import collections
-import csv
 from dataclasses import dataclass, field
 import hashlib
 import inspect
-import io
 import json
-import locale
 import logging
 import os
 from pathlib import Path
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import tomllib
 from typing import Any, Callable, Iterable, Sequence
 
 log = logging.getLogger("gembridge.mcp_hub")
@@ -53,9 +53,29 @@ log = logging.getLogger("gembridge.mcp_hub")
 # Constants & Validation Rules
 # ---------------------------------------------------------------------------
 
+
+def _resolve_hub_client_version() -> str:
+    try:
+        from . import __version__ as _pkg_version
+
+        if isinstance(_pkg_version, str) and _pkg_version.strip():
+            return _pkg_version.strip()
+    except Exception:
+        pass
+    try:
+        import gateway as _gw_pkg
+
+        ver = getattr(_gw_pkg, "__version__", "")
+        if isinstance(ver, str) and ver.strip():
+            return ver.strip()
+    except Exception:
+        pass
+    return "0.7.0"
+
+
 HUB_CONFIG_FILENAME = "mcp_hub.json"
 HUB_CLIENT_NAME = "gembridge-hub"
-HUB_CLIENT_VERSION = "0.6.2"
+HUB_CLIENT_VERSION = _resolve_hub_client_version()
 HUB_MCP_PROTOCOL_VERSION = "2025-03-26"
 
 SERVER_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$")
@@ -79,6 +99,8 @@ VALID_MODES = ("direct", "catalog")
 
 SUBPROCESS_STREAM_LIMIT = 16 * 1024 * 1024  # 16 MiB asyncio StreamReader line limit
 MAX_MEDIA_PAYLOAD_BYTES = 4 * 1024 * 1024  # 4 MiB cap on bridged image/audio payloads
+MAX_BRIDGED_TEXT_CHARS = 48_000  # 48 KB per text block budget for web AI context safety
+MAX_BRIDGED_TOTAL_TEXT_CHARS = 64_000  # 64 KB total text budget across blocks
 STDERR_RING_MAX_BYTES = 32 * 1024  # 32 KiB redacted stderr ring buffer
 MAX_CMD_SHIM_READ_BYTES = 64 * 1024
 MAX_DISCOVERY_FILE_BYTES = 2 * 1024 * 1024
@@ -92,6 +114,11 @@ DEFAULT_INIT_TIMEOUT_SEC = 20.0
 DEFAULT_IDLE_TIMEOUT_SEC = 600.0
 DEFAULT_REAP_INTERVAL_SEC = 30.0
 DEFAULT_GRACE_SHUTDOWN_SEC = 1.5
+TOOLS_CHANGED_DEBOUNCE_SEC = 0.25
+
+CHROME_CDP_HOST = "127.0.0.1"
+CHROME_CDP_PORT = 9222
+CHROME_CDP_PROBE_TIMEOUT_SEC = 0.15
 
 CRASH_WINDOW_SEC = 300.0  # 5 minutes
 MAX_RESTARTS_PER_WINDOW = 3
@@ -99,13 +126,13 @@ MAX_RESTARTS_PER_WINDOW = 3
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 CREATE_NEW_PROCESS_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
 
-_CMD_FORBIDDEN_CHARS_RE = re.compile(r'[&|<>^%!"\'\r\n\x00]')
+_CMD_FORBIDDEN_CHARS_RE = re.compile(r'[&|<>^%!"\'()\r\n\x00]')
 _WIN_SET_RE = re.compile(r'^\s*set\s+(?:"([^"=]+)=([^"]*)"|([A-Za-z0-9_]+)=(.*))\s*$', re.IGNORECASE)
 _WIN_NODE_EXEC_RE = re.compile(
     r'(?:^|[&\s])(?:"([^"]*(?:node(?:_exe|\.exe)?|_prog)[^"]*)"|(node(?:\.exe)?))\s+(.*?)\s+%\*\s*$',
     re.IGNORECASE,
 )
-_WIN_DIRECT_EXE_RE = re.compile(r'(?:^|[&\s])"([^"]+\.exe)"\s+%\*\s*$', re.IGNORECASE)
+_WIN_DIRECT_EXE_RE = re.compile(r'(?:^|[&\s])"([^"]+\.exe)"(?:\s+(.*?))?\s+%\*\s*$', re.IGNORECASE)
 _WIN_NODE_MODULES_JS_RE = re.compile(r'node_modules[\\/][^"\'\r\n]+?\.(?:mjs|cjs|js)', re.IGNORECASE)
 _WIN_VAR_REF_RE = re.compile(r"%([A-Za-z0-9_]+)%")
 
@@ -154,29 +181,35 @@ _FALLBACK_SAFE_ENV_KEYS = frozenset(
     }
 )
 
-_WINDOWS_PRINCIPAL_CACHE: str | None = None
-_WINDOWS_PRINCIPAL_LOCK = threading.Lock()
-
-
 # ---------------------------------------------------------------------------
 # Helpers: Security, Validation, Permissions, Process Cleanup
 # ---------------------------------------------------------------------------
 
 
-def _default_redact(text: str) -> str:
-    if not text:
-        return ""
+def _import_config_module() -> Any | None:
     try:
         from . import config as _cfg  # type: ignore[no-redef]
 
-        return _cfg.redact_secrets(text)
+        return _cfg
     except Exception:
         try:
             import config as _cfg2  # type: ignore[no-redef]
 
-            return _cfg2.redact_secrets(text)
+            return _cfg2
+        except Exception:
+            return None
+
+
+def _default_redact(text: str) -> str:
+    if not text:
+        return ""
+    cfg_mod = _import_config_module()
+    if cfg_mod is not None and callable(getattr(cfg_mod, "redact_secrets", None)):
+        try:
+            return cfg_mod.redact_secrets(text)
         except Exception:
             return text
+    return text
 
 
 def _default_safe_env() -> dict[str, str]:
@@ -283,64 +316,19 @@ def make_exposed_tool_name(server_name: str, raw_tool_name: str) -> str:
     return result
 
 
-def _get_windows_user_principal() -> str:
-    global _WINDOWS_PRINCIPAL_CACHE
-    with _WINDOWS_PRINCIPAL_LOCK:
-        if _WINDOWS_PRINCIPAL_CACHE is not None:
-            return _WINDOWS_PRINCIPAL_CACHE
-        principal = ""
-        try:
-            proc = subprocess.run(
-                ["whoami", "/user", "/fo", "csv", "/nh"],
-                capture_output=True,
-                text=True,
-                encoding=locale.getpreferredencoding(False),
-                errors="replace",
-                timeout=5,
-                creationflags=CREATE_NO_WINDOW,
-            )
-            if proc.returncode == 0 and proc.stdout.strip():
-                rows = list(csv.reader(io.StringIO(proc.stdout.strip())))
-                if rows and len(rows[0]) >= 2:
-                    sid = rows[0][1].strip()
-                    if sid.startswith("S-1-"):
-                        principal = f"*{sid}"
-        except Exception:
-            pass
-        if not principal:
-            domain = os.environ.get("USERDOMAIN", "").strip()
-            user = os.environ.get("USERNAME", "").strip()
-            principal = f"{domain}\\{user}" if (domain and user) else user
-        _WINDOWS_PRINCIPAL_CACHE = principal
-        return principal
-
-
 def _tighten_file_acl(path: Path) -> None:
-    """Restrict file permissions to owner-only (POSIX 0o600 / Windows icacls)."""
-    if os.name == "nt":
-        principal = _get_windows_user_principal()
-        if not principal:
-            return
+    """Restrict file permissions to owner-only (delegates to `config.tighten_file_acl`)."""
+    cfg_mod = _import_config_module()
+    if cfg_mod is not None and callable(getattr(cfg_mod, "tighten_file_acl", None)):
         try:
-            subprocess.run(
-                [
-                    "icacls",
-                    str(path),
-                    "/inheritance:r",
-                    "/grant:r",
-                    f"{principal}:(F)",
-                    "*S-1-5-18:(F)",
-                ],
-                capture_output=True,
-                text=True,
-                encoding=locale.getpreferredencoding(False),
-                errors="replace",
-                timeout=10,
-                creationflags=CREATE_NO_WINDOW,
-            )
+            ok, err = cfg_mod.tighten_file_acl(path, is_dir=False)
+            if not ok and err:
+                log.warning("Failed to apply owner-only ACL on %s: %s", path.name, err)
+            return
         except Exception as exc:
-            log.warning("Failed to apply Windows ACL on %s: %s", path.name, exc)
-    else:
+            log.warning("Failed to apply owner-only ACL on %s: %s", path.name, exc)
+            return
+    if os.name != "nt":
         try:
             os.chmod(path, 0o600)
         except OSError as exc:
@@ -389,6 +377,12 @@ def _canonical_path_key(path: Path) -> str:
 
 
 def _is_symlink_or_junction(path: Path) -> bool:
+    cfg_mod = _import_config_module()
+    if cfg_mod is not None and callable(getattr(cfg_mod, "is_link_or_junction", None)):
+        try:
+            return bool(cfg_mod.is_link_or_junction(path))
+        except Exception:
+            pass
     try:
         if path.is_symlink():
             return True
@@ -442,8 +436,41 @@ def _strip_jsonc(raw: str) -> str:
             continue
         out.append(ch)
         i += 1
+
+    # String-aware trailing-comma stripping (never mutates ",}" or ",]" inside JSON strings)
     no_comments = "".join(out)
-    return re.sub(r",(\s*[}\]])", r"\1", no_comments)
+    cleaned: list[str] = []
+    i = 0
+    m = len(no_comments)
+    in_str = False
+    esc = False
+    while i < m:
+        ch = no_comments[i]
+        if in_str:
+            cleaned.append(ch)
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            cleaned.append(ch)
+            i += 1
+            continue
+        if ch == ",":
+            j = i + 1
+            while j < m and no_comments[j] in (" ", "\t", "\r", "\n"):
+                j += 1
+            if j < m and no_comments[j] in ("}", "]"):
+                i += 1
+                continue
+        cleaned.append(ch)
+        i += 1
+    return "".join(cleaned)
 
 
 def _load_json_lenient(path: Path) -> dict[str, Any] | None:
@@ -462,6 +489,50 @@ def _load_json_lenient(path: Path) -> dict[str, Any] | None:
         except json.JSONDecodeError:
             return None
     return obj if isinstance(obj, dict) else None
+
+
+def _load_toml_safe(path: Path) -> dict[str, Any] | None:
+    try:
+        st = path.stat()
+        if st.st_size > MAX_DISCOVERY_FILE_BYTES:
+            return None
+        raw_bytes = path.read_bytes()
+    except OSError:
+        return None
+    try:
+        text = raw_bytes.decode("utf-8-sig", errors="strict")
+        obj = tomllib.loads(text)
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError, ValueError):
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+def _load_discovery_doc(path: Path) -> dict[str, Any] | None:
+    if path.suffix.lower() == ".toml":
+        return _load_toml_safe(path)
+    return _load_json_lenient(path)
+
+
+def _truncate_bridged_text(text: str, max_chars: int) -> str:
+    """Truncate bridged text output to `max_chars` with a clear GemBridge Hub suffix."""
+    if not text:
+        return ""
+    if max_chars <= 0:
+        return f"[truncated {len(text)} chars by GemBridge Hub]"
+    if len(text) <= max_chars:
+        return text
+    omitted = len(text) - max_chars
+    suffix = f"\n[truncated {omitted} chars by GemBridge Hub]"
+    if len(suffix) >= max_chars:
+        return f"[truncated {len(text)} chars by GemBridge Hub]"
+    keep = max_chars - len(suffix)
+    omitted = len(text) - keep
+    suffix = f"\n[truncated {omitted} chars by GemBridge Hub]"
+    while keep > 0 and keep + len(suffix) > max_chars:
+        keep -= 1
+        omitted = len(text) - keep
+        suffix = f"\n[truncated {omitted} chars by GemBridge Hub]"
+    return text[:keep] + suffix
 
 
 # ---------------------------------------------------------------------------
@@ -536,13 +607,14 @@ def _resolve_windows_cmd_shim(
     """
     Resolve a Windows .cmd/.bat shim safely without invoking cmd.exe when possible.
 
-    1. Parses Node.js npm/npx/pnpm shims to extract the real `.js` entrypoint and
-       returns `[node_exe, *node_flags, js_path, *args]`.
-    2. Parses native `.exe` shims (e.g., `"%~dp0node_modules\\...\\bin.exe" %*`) and
-       returns `[exe_path, *args]`.
+    1. Parses Node.js npm/npx/pnpm shims to extract the real `.js` entrypoint (preserving
+       hardcoded trailing arguments before `%*`) and returns
+       `[node_exe, *node_flags, js_path, *script_args, *args]`.
+    2. Parses native `.exe` shims (e.g., `"%~dp0node_modules\\...\\bin.exe" --stdio %*`) and
+       returns `[exe_path, *exe_args, *args]`.
     3. For genuine non-Node `.cmd`/`.bat` scripts, rejects any argument or script path
-       containing cmd.exe metacharacters (`&|<>^%!"'\\r\\n\\x00`) before falling back to
-       `[COMSPEC, "/d", "/c", resolved, *args]`.
+       containing cmd.exe metacharacters (`&|<>^%!"'()\\r\\n\\x00`) before falling back to
+       `[COMSPEC, "/d", "/s", "/c", "call", resolved, *args]`.
     """
     dp0 = shim_path.parent.resolve()
     try:
@@ -581,9 +653,13 @@ def _resolve_windows_cmd_shim(
             tokens = _split_batch_tokens(middle)
             node_flags: list[str] = []
             target_file: Path | None = None
+            script_args: list[str] = []
             for tok in tokens:
                 expanded_tok = _expand_batch_vars(tok, dp0, vars_map)
-                if expanded_tok.startswith("-") and target_file is None:
+                if target_file is not None:
+                    script_args.append(expanded_tok)
+                    continue
+                if expanded_tok.startswith("-"):
                     node_flags.append(expanded_tok)
                     continue
                 if "%" not in expanded_tok:
@@ -593,26 +669,32 @@ def _resolve_windows_cmd_shim(
                     try:
                         if cand.is_file():
                             target_file = cand.resolve()
-                            break
+                            continue
                     except OSError:
                         pass
             if target_file is not None:
                 node_exe = _locate_node_exe(dp0, search_path)
                 if node_exe:
-                    return [node_exe, *node_flags, str(target_file), *args]
+                    return [node_exe, *node_flags, str(target_file), *script_args, *args]
 
-        m_exe = _WIN_DIRECT_EXE_RE.search(line)
-        if m_exe:
-            expanded_exe = _expand_batch_vars(m_exe.group(1), dp0, vars_map)
-            if "%" not in expanded_exe:
-                cand_exe = Path(expanded_exe)
-                if not cand_exe.is_absolute():
-                    cand_exe = dp0 / cand_exe
-                try:
-                    if cand_exe.is_file():
-                        return [str(cand_exe.resolve()), *args]
-                except OSError:
-                    pass
+        if not m_node:
+            m_exe = _WIN_DIRECT_EXE_RE.search(line)
+            if m_exe:
+                expanded_exe = _expand_batch_vars(m_exe.group(1), dp0, vars_map)
+                if "%" not in expanded_exe:
+                    cand_exe = Path(expanded_exe)
+                    if not cand_exe.is_absolute():
+                        cand_exe = dp0 / cand_exe
+                    try:
+                        if cand_exe.is_file():
+                            trailing = m_exe.group(2) or ""
+                            exe_args = [
+                                _expand_batch_vars(t, dp0, vars_map)
+                                for t in _split_batch_tokens(trailing)
+                            ]
+                            return [str(cand_exe.resolve()), *exe_args, *args]
+                    except OSError:
+                        pass
 
     # Pass 2: fallback scan for node_modules/.../*.js inside the .cmd script.
     js_matches = _WIN_NODE_MODULES_JS_RE.findall(content)
@@ -638,10 +720,13 @@ def _resolve_windows_cmd_shim(
         if _CMD_FORBIDDEN_CHARS_RE.search(arg):
             raise ValueError(
                 f"Refused to pass argument #{idx} containing cmd.exe metacharacters "
-                f"(&|<>^%!\"'\\r\\n) to batch script {shim_path.name} (BatBadBut protection)"
+                f"(&|<>^%!\"'()\\r\\n) to batch script {shim_path.name} (BatBadBut protection)"
             )
     comspec = os.environ.get("COMSPEC") or shutil.which("cmd.exe", path=search_path) or "cmd.exe"
-    return [comspec, "/d", "/c", resolved_str, *args]
+    # Use `/d /s /c call <script> <args...>` so Python's `subprocess.list2cmdline` quotes
+    # space-containing paths AND arguments cleanly without `cmd.exe /c` stripping outer quotes
+    # or `list2cmdline` escaping embedded quotes as `\"`.
+    return [comspec, "/d", "/s", "/c", "call", resolved_str, *args]
 
 
 def resolve_launch_argv(
@@ -764,6 +849,13 @@ def _candidate_discovery_sources(
         base_cfg = Path(xdg) if (xdg and user_home is None) else (home / ".config")
         candidates.append(("VS Code", base_cfg / "Code" / "User" / "mcp.json"))
 
+    # 7. Windsurf
+    candidates.append(("Windsurf", home / ".codeium" / "windsurf" / "mcp_config.json"))
+
+    # 8. Codex CLI (TOML primary + JSON fallback)
+    candidates.append(("Codex CLI", home / ".codex" / "config.toml"))
+    candidates.append(("Codex CLI", home / ".codex" / "mcp.json"))
+
     excluded_keys = {_canonical_path_key(p) for p in exclude_paths}
     seen_keys: set[str] = set()
     existing: list[tuple[str, Path]] = []
@@ -789,6 +881,7 @@ def _expand_config_vars(
     *,
     source_path: Path | None = None,
     workspace_root: Path | None = None,
+    user_home: Path | None = None,
 ) -> str:
     if not text or "${" not in text:
         return text
@@ -802,7 +895,8 @@ def _expand_config_vars(
         out = out.replace("${PLUGIN_DATA}", str(plugin_data_dir))
     if workspace_root is not None:
         out = out.replace("${workspaceFolder}", str(workspace_root.resolve()))
-    out = out.replace("${userHome}", str(Path.home().resolve()))
+    home_dir = (user_home or Path.home()).expanduser().resolve()
+    out = out.replace("${userHome}", str(home_dir))
     return out
 
 
@@ -811,11 +905,12 @@ def _extract_stdio_servers_from_doc(
     *,
     workspace_root: Path | None = None,
     source_path: Path | None = None,
+    user_home: Path | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Extract raw stdio MCP server definitions (`mcpServers` or `servers`), skipping remote URL entries."""
+    """Extract raw stdio MCP server definitions (`mcpServers`, `servers`, or Codex `mcp_servers`), skipping remote URL entries."""
     out: dict[str, dict[str, Any]] = {}
     sections: list[dict[str, Any]] = []
-    for container_key in ("mcpServers", "servers"):
+    for container_key in ("mcpServers", "servers", "mcp_servers"):
         section = doc.get(container_key)
         if isinstance(section, dict):
             sections.append(section)
@@ -856,10 +951,23 @@ def _extract_stdio_servers_from_doc(
             cmd = entry.get("command")
             if not isinstance(cmd, str) or not cmd.strip():
                 continue
-            cmd_exp = _expand_config_vars(cmd.strip(), source_path=source_path, workspace_root=workspace_root)
+            cmd_exp = _expand_config_vars(
+                cmd.strip(),
+                source_path=source_path,
+                workspace_root=workspace_root,
+                user_home=user_home,
+            )
             raw_args = entry.get("args")
             args = (
-                [_expand_config_vars(str(a), source_path=source_path, workspace_root=workspace_root) for a in raw_args]
+                [
+                    _expand_config_vars(
+                        str(a),
+                        source_path=source_path,
+                        workspace_root=workspace_root,
+                        user_home=user_home,
+                    )
+                    for a in raw_args
+                ]
                 if isinstance(raw_args, list)
                 else []
             )
@@ -869,12 +977,16 @@ def _extract_stdio_servers_from_doc(
                 for ek, ev in raw_env.items():
                     if isinstance(ek, str) and ek.strip() and ev is not None:
                         env_clean[ek.strip()] = _expand_config_vars(
-                            str(ev), source_path=source_path, workspace_root=workspace_root
+                            str(ev),
+                            source_path=source_path,
+                            workspace_root=workspace_root,
+                            user_home=user_home,
                         )
             cwd_raw = _expand_config_vars(
                 str(entry.get("cwd") or "").strip(),
                 source_path=source_path,
                 workspace_root=workspace_root,
+                user_home=user_home,
             )
             if not cwd_raw and is_plugin_cfg and source_path is not None:
                 cwd_raw = str(source_path.parent.resolve())
@@ -907,10 +1019,15 @@ def discover_local_configs(
         user_home=user_home,
         exclude_paths=exclude_paths,
     ):
-        doc = _load_json_lenient(cfg_path)
+        doc = _load_discovery_doc(cfg_path)
         if not doc:
             continue
-        raw_servers = _extract_stdio_servers_from_doc(doc, workspace_root=workspace_root, source_path=cfg_path)
+        raw_servers = _extract_stdio_servers_from_doc(
+            doc,
+            workspace_root=workspace_root,
+            source_path=cfg_path,
+            user_home=user_home,
+        )
         if not raw_servers:
             continue
         server_items: list[dict[str, Any]] = []
@@ -939,6 +1056,302 @@ def discover_local_configs(
             }
         )
     return results
+
+
+# ---------------------------------------------------------------------------
+# Curated Opt-In 1-Click Desktop & Browser MCP Presets
+# ---------------------------------------------------------------------------
+
+_PRESET_ORDER: tuple[str, ...] = (
+    "chrome-devtools",
+    "playwright",
+    "context7",
+    "memory",
+    "sequential-thinking",
+)
+
+
+def _probe_chrome_cdp(
+    host: str = CHROME_CDP_HOST,
+    port: int = CHROME_CDP_PORT,
+    timeout_sec: float = CHROME_CDP_PROBE_TIMEOUT_SEC,
+) -> bool:
+    """Fast bounded loopback TCP probe (<=150ms) for a running Chrome remote-debugging instance."""
+    timeout = max(0.02, min(0.5, float(timeout_sec)))
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.settimeout(timeout)
+        return sock.connect_ex((host, int(port))) == 0
+    except OSError:
+        return False
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
+def _build_preset_entry(
+    preset_id: str,
+    *,
+    search_path: str,
+    existing_set: set[str],
+    cdp_detected: bool | None = None,
+) -> dict[str, Any]:
+    pid = str(preset_id or "").strip().lower()
+    npx_avail = bool(shutil.which("npx", path=search_path))
+    cdp_url_default = f"http://{CHROME_CDP_HOST}:{CHROME_CDP_PORT}"
+
+    if pid == "chrome-devtools":
+        has_cdp = _probe_chrome_cdp() if cdp_detected is None else bool(cdp_detected)
+        args = ["-y", "chrome-devtools-mcp@latest"]
+        if has_cdp:
+            args.append(f"--browserUrl={cdp_url_default}")
+        return {
+            "id": "chrome-devtools",
+            "name": "chrome-devtools",
+            "label": "Chrome DevTools",
+            "category": "browser",
+            "badge": "CDP Detected" if has_cdp else "Browser",
+            "description": (
+                "Inspect, debug, screenshot, and automate Chrome via DevTools Protocol "
+                "(auto-attaches to http://127.0.0.1:9222 when debug Chrome is detected)."
+            ),
+            "command": "npx",
+            "args": args,
+            "env": {},
+            "cwd": "",
+            "mode": "catalog",
+            "read_only": False,
+            "keep_alive": False,
+            "available": npx_avail,
+            "already_added": "chrome-devtools" in existing_set,
+            "opt_in": True,
+            "detected_cdp": has_cdp,
+            "cdp_url": cdp_url_default if has_cdp else "",
+        }
+
+    if pid == "playwright":
+        return {
+            "id": "playwright",
+            "name": "playwright",
+            "label": "Playwright Browser",
+            "category": "browser",
+            "badge": "Browser",
+            "description": (
+                "Headless and headed browser automation, accessibility snapshots, "
+                "and E2E web interaction via @playwright/mcp."
+            ),
+            "command": "npx",
+            "args": ["-y", "@playwright/mcp@latest"],
+            "env": {},
+            "cwd": "",
+            "mode": "catalog",
+            "read_only": False,
+            "keep_alive": False,
+            "available": npx_avail,
+            "already_added": "playwright" in existing_set,
+            "opt_in": True,
+            "detected_cdp": False,
+        }
+
+    if pid == "context7":
+        return {
+            "id": "context7",
+            "name": "context7",
+            "label": "Context7 Docs",
+            "category": "docs",
+            "badge": "Docs",
+            "description": (
+                "Fetch live, up-to-date library and framework documentation and code examples "
+                "via @upstash/context7-mcp."
+            ),
+            "command": "npx",
+            "args": ["-y", "@upstash/context7-mcp@latest"],
+            "env": {},
+            "cwd": "",
+            "mode": "direct",
+            "read_only": True,
+            "keep_alive": False,
+            "available": npx_avail,
+            "already_added": "context7" in existing_set,
+            "opt_in": True,
+            "detected_cdp": False,
+        }
+
+    if pid == "memory":
+        return {
+            "id": "memory",
+            "name": "memory",
+            "label": "Knowledge Memory",
+            "category": "productivity",
+            "badge": "Memory",
+            "description": (
+                "Persistent local knowledge graph memory server for storing entities, "
+                "relations, and observations across sessions."
+            ),
+            "command": "npx",
+            "args": ["-y", "@modelcontextprotocol/server-memory"],
+            "env": {},
+            "cwd": "",
+            "mode": "direct",
+            "read_only": False,
+            "keep_alive": False,
+            "available": npx_avail,
+            "already_added": "memory" in existing_set,
+            "opt_in": True,
+            "detected_cdp": False,
+        }
+
+    if pid == "sequential-thinking":
+        return {
+            "id": "sequential-thinking",
+            "name": "sequential-thinking",
+            "label": "Sequential Thinking",
+            "category": "reasoning",
+            "badge": "Reasoning",
+            "description": (
+                "Structured multi-step reasoning and hypothesis revision tool "
+                "(@modelcontextprotocol/server-sequential-thinking)."
+            ),
+            "command": "npx",
+            "args": ["-y", "@modelcontextprotocol/server-sequential-thinking"],
+            "env": {},
+            "cwd": "",
+            "mode": "direct",
+            "read_only": False,
+            "keep_alive": False,
+            "available": npx_avail,
+            "already_added": "sequential-thinking" in existing_set,
+            "opt_in": True,
+            "detected_cdp": False,
+        }
+
+    raise ValueError(
+        f"Unknown MCP Hub preset {preset_id!r}; expected one of: {', '.join(_PRESET_ORDER)}"
+    )
+
+
+def list_presets(
+    existing_names: Iterable[str] = (),
+    *,
+    env: dict[str, str] | None = None,
+) -> list[dict[str, Any]]:
+    """
+    Return the 5 curated opt-in MCP Hub desktop/browser presets with local runtime probes
+    (zero external network calls; includes <=150ms loopback Chrome CDP probe on 127.0.0.1:9222).
+    """
+    existing_set = {str(n).strip() for n in existing_names if str(n).strip()}
+    search_path = (env.get("PATH") if env and env.get("PATH") else os.environ.get("PATH", ""))
+    cdp_detected = _probe_chrome_cdp()
+    return [
+        _build_preset_entry(
+            pid,
+            search_path=search_path,
+            existing_set=existing_set,
+            cdp_detected=cdp_detected if pid == "chrome-devtools" else False,
+        )
+        for pid in _PRESET_ORDER
+    ]
+
+
+def build_preset_config(
+    preset_id: str,
+    overrides: dict[str, Any] | None = None,
+    *,
+    env: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """
+    Build a validated opt-in server configuration dict for a curated preset ID.
+    Suitable for passing directly to `McpHub.upsert_from_json(...)` or `upsert_server(...)`.
+    """
+    if overrides is not None and not isinstance(overrides, dict):
+        raise ValueError("Preset 'overrides' must be a dict or None")
+    ov = overrides or {}
+    search_path = (env.get("PATH") if env and env.get("PATH") else os.environ.get("PATH", ""))
+    base = _build_preset_entry(preset_id, search_path=search_path, existing_set=set())
+
+    name_raw = str(ov.get("name") or base["name"]).strip()
+    name = validate_server_name(name_raw)
+
+    command = str(ov.get("command") or base["command"]).strip()
+    if not command:
+        raise ValueError("Preset 'command' must be a non-empty string")
+
+    if "args" in ov and ov["args"] is not None:
+        if not isinstance(ov["args"], list) or not all(isinstance(a, str) for a in ov["args"]):
+            raise ValueError("Preset override 'args' must be a list of strings")
+        args = list(ov["args"])
+    else:
+        args = list(base["args"])
+        if base["id"] == "chrome-devtools" and ("browser_url" in ov or "cdp_url" in ov):
+            custom_url = ov.get("browser_url") if "browser_url" in ov else ov.get("cdp_url")
+            args = [a for a in args if not a.startswith("--browserUrl")]
+            if isinstance(custom_url, str) and custom_url.strip():
+                args.append(f"--browserUrl={custom_url.strip()}")
+        extra_args = ov.get("extra_args")
+        if extra_args is not None:
+            if not isinstance(extra_args, list) or not all(isinstance(a, str) for a in extra_args):
+                raise ValueError("Preset override 'extra_args' must be a list of strings")
+            args.extend(extra_args)
+
+    raw_env = ov.get("env")
+    if raw_env is None:
+        cfg_env: dict[str, str] = dict(base.get("env") or {})
+    elif isinstance(raw_env, dict):
+        cfg_env = {str(k): ("" if v is None else str(v)) for k, v in raw_env.items()}
+    else:
+        raise ValueError("Preset override 'env' must be a dict of string key/values")
+
+    cwd = str(ov.get("cwd") if "cwd" in ov and ov["cwd"] is not None else base.get("cwd", "")).strip()
+    mode = str(ov.get("mode") or base["mode"]).strip().lower()
+    if mode not in VALID_MODES:
+        raise ValueError(f"Invalid mode {mode!r}: must be 'direct' or 'catalog'")
+    enabled = bool(ov.get("enabled", True))
+    read_only = bool(ov.get("read_only", base["read_only"]))
+    keep_alive = bool(ov.get("keep_alive", base["keep_alive"]))
+
+    # Validate eagerly against standard hub entry rules (including forbidden env check)
+    validated = _normalize_server_entry(
+        {
+            "command": command,
+            "args": args,
+            "env": cfg_env,
+            "cwd": cwd,
+            "enabled": enabled,
+            "mode": mode,
+            "read_only": read_only,
+            "keep_alive": keep_alive,
+        },
+        reject_forbidden_env=True,
+    )
+
+    result: dict[str, Any] = {
+        "preset_id": base["id"],
+        "name": name,
+        "command": validated["command"],
+        "args": validated["args"],
+        "env": validated["env"],
+        "cwd": validated["cwd"],
+        "enabled": validated["enabled"],
+        "mode": validated["mode"],
+        "read_only": validated["read_only"],
+        "keep_alive": validated["keep_alive"],
+        "detected_cdp": bool(base.get("detected_cdp", False)),
+        "meta": {
+            "preset_id": base["id"],
+            "label": base["label"],
+            "category": base["category"],
+            "badge": base["badge"],
+            "description": base["description"],
+            "available": bool(base["available"]),
+            "detected_cdp": bool(base.get("detected_cdp", False)),
+        },
+    }
+    if base["id"] == "chrome-devtools":
+        result["cdp_url"] = base.get("cdp_url", "")
+        result["meta"]["cdp_url"] = base.get("cdp_url", "")
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -1091,12 +1504,16 @@ class _ServerRuntime:
     name: str
     write_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     lifecycle_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    loop: asyncio.AbstractEventLoop | None = None
     process: asyncio.subprocess.Process | None = None
     pid: int | None = None
     pending: dict[int, asyncio.Future[dict[str, Any]]] = field(default_factory=dict)
     next_id: int = 1
     stdout_task: asyncio.Task[None] | None = None
     stderr_task: asyncio.Task[None] | None = None
+    tools_refresh_task: asyncio.Task[None] | None = None
+    tools_refresh_pending: bool = False
+    active_calls: int = 0
     stderr_lines: collections.deque[str] = field(default_factory=collections.deque)
     stderr_bytes: int = 0
     stderr_lock: threading.Lock = field(default_factory=threading.Lock)
@@ -1171,17 +1588,14 @@ class McpHub:
         grace_shutdown_sec: float = DEFAULT_GRACE_SHUTDOWN_SEC,
     ) -> None:
         if home_dir is None:
-            try:
-                from . import config as _cfg  # type: ignore[no-redef]
-
-                home_dir = _cfg.resolve_home()
-            except Exception:
+            cfg_mod = _import_config_module()
+            if cfg_mod is not None and callable(getattr(cfg_mod, "resolve_home", None)):
                 try:
-                    import config as _cfg2  # type: ignore[no-redef]
-
-                    home_dir = _cfg2.resolve_home()
+                    home_dir = cfg_mod.resolve_home()
                 except Exception:
                     home_dir = (Path.home() / ".local-agent-gateway").resolve()
+            else:
+                home_dir = (Path.home() / ".local-agent-gateway").resolve()
 
         self.home_dir = Path(home_dir).expanduser().resolve()
         self.config_path = self.home_dir / HUB_CONFIG_FILENAME
@@ -1202,7 +1616,9 @@ class McpHub:
         self._config_lock = threading.RLock()
         self._servers: dict[str, dict[str, Any]] = {}
         self._exposed_index: dict[str, tuple[str, str]] = {}
+        self._reverse_exposed_index: dict[tuple[str, str], str] = {}
         self._runtimes: dict[str, _ServerRuntime] = {}
+        self._loop: asyncio.AbstractEventLoop | None = None
         self._reaper_task: asyncio.Task[None] | None = None
         self._closed = False
 
@@ -1211,6 +1627,24 @@ class McpHub:
     # -----------------------------------------------------------------------
     # Internal Configuration & Callback Utilities
     # -----------------------------------------------------------------------
+
+    def bind_loop(self, loop: asyncio.AbstractEventLoop | None = None) -> None:
+        """Bind the owning asyncio event loop for safe cross-thread shutdown scheduling."""
+        if loop is not None:
+            self._loop = loop
+            return
+        try:
+            self._loop = asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+
+    def _capture_loop(self) -> asyncio.AbstractEventLoop | None:
+        try:
+            loop = asyncio.get_running_loop()
+            self._loop = loop
+            return loop
+        except RuntimeError:
+            return self._loop
 
     def _resolve_workspace_root(self) -> Path | None:
         src = self._workspace_root_src
@@ -1235,9 +1669,17 @@ class McpHub:
             if inspect.isawaitable(res):
                 try:
                     loop = asyncio.get_running_loop()
+                    self._loop = loop
                     loop.create_task(res)
                 except RuntimeError:
-                    if inspect.iscoroutine(res):
+                    loop = self._loop
+                    if loop is not None and not loop.is_closed() and loop.is_running():
+                        try:
+                            loop.call_soon_threadsafe(asyncio.ensure_future, res)
+                        except RuntimeError:
+                            if inspect.iscoroutine(res):
+                                res.close()
+                    elif inspect.iscoroutine(res):
                         res.close()
         except Exception as exc:
             log.warning("on_tools_changed callback error: %s", exc)
@@ -1269,6 +1711,7 @@ class McpHub:
 
     def _rebuild_exposed_index_locked(self) -> None:
         index: dict[str, tuple[str, str]] = {}
+        reverse: dict[tuple[str, str], str] = {}
         for name, cfg in self._servers.items():
             if not cfg.get("enabled", False) or cfg.get("mode") != "direct":
                 continue
@@ -1282,7 +1725,9 @@ class McpHub:
                     h = hashlib.sha256(f"{name}\0{raw_tname}\0dup".encode("utf-8")).hexdigest()[:8]
                     exposed = f"{exposed[: 64 - 1 - len(h)]}_{h}"
                 index[exposed] = (name, raw_tname)
+                reverse[(name, raw_tname)] = exposed
         self._exposed_index = index
+        self._reverse_exposed_index = reverse
 
     def _get_runtime(self, name: str) -> _ServerRuntime:
         rt = self._runtimes.get(name)
@@ -1373,7 +1818,12 @@ class McpHub:
         tools_summary = [
             {
                 "name": str(t.get("name", "")),
-                "exposed_name": make_exposed_tool_name(name, str(t.get("name", ""))) if is_direct else "",
+                "exposed_name": (
+                    self._reverse_exposed_index.get((name, str(t.get("name", ""))))
+                    or make_exposed_tool_name(name, str(t.get("name", "")))
+                )
+                if is_direct
+                else "",
                 "description": str(t.get("description", ""))[:200],
                 "read_only": _is_bridged_tool_readonly(entry, t),
             }
@@ -1405,6 +1855,20 @@ class McpHub:
     # Public Discovery & Config Management API
     # -----------------------------------------------------------------------
 
+    def list_presets(self) -> list[dict[str, Any]]:
+        """Return curated opt-in desktop/browser MCP presets annotated with local availability and already_added status."""
+        with self._config_lock:
+            existing_names = list(self._servers.keys())
+        return list_presets(existing_names, env=self._safe_env_fn())
+
+    def build_preset_config(
+        self,
+        preset_id: str,
+        overrides: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Build a validated opt-in server config dict for a curated preset ID (never auto-adds)."""
+        return build_preset_config(preset_id, overrides=overrides, env=self._safe_env_fn())
+
     def discover_local_configs(
         self,
         existing_names: Iterable[str] | None = None,
@@ -1420,7 +1884,7 @@ class McpHub:
             exclude_paths=(self.config_path,),
         )
 
-    def import_from_source(
+    def _import_from_source_core(
         self,
         source_path: str | Path,
         names: Sequence[str] | None = None,
@@ -1429,12 +1893,7 @@ class McpHub:
         default_enabled: bool = True,
         default_read_only: bool = False,
         keep_alive: bool = False,
-    ) -> dict[str, Any]:
-        """
-        Server-side safe importer: validates `source_path` against discovered client configs,
-        reads real command/args/env/cwd directly from disk, persists into `mcp_hub.json`,
-        and returns masked metadata ONLY (never raw env values).
-        """
+    ) -> tuple[dict[str, Any], list[str], list[str]]:
         raw_mode = str(default_mode or "auto").strip().lower()
         auto_catalog = raw_mode == "auto"
         mode = "direct" if auto_catalog else raw_mode
@@ -1446,8 +1905,9 @@ class McpHub:
             raise ValueError("source_path does not exist or is not a regular file")
 
         target_key = _canonical_path_key(raw_path)
+        ws_root = self._resolve_workspace_root()
         allowed_sources = _candidate_discovery_sources(
-            workspace_root=self._resolve_workspace_root(),
+            workspace_root=ws_root,
             user_home=self._user_home,
             exclude_paths=(self.config_path,),
         )
@@ -1461,12 +1921,21 @@ class McpHub:
         if matched_path is None:
             raise ValueError("source_path is not a validated discovered local MCP config file")
 
-        doc = _load_json_lenient(matched_path)
+        doc = _load_discovery_doc(matched_path)
         if not doc:
-            raise ValueError(f"Failed to parse JSON config: {matched_path.name}")
-        raw_servers = _extract_stdio_servers_from_doc(doc, workspace_root=self._resolve_workspace_root(), source_path=matched_path)
+            raise ValueError(f"Failed to parse config file: {matched_path.name}")
+        raw_servers = _extract_stdio_servers_from_doc(
+            doc,
+            workspace_root=ws_root,
+            source_path=matched_path,
+            user_home=self._user_home,
+        )
         if not raw_servers:
-            return {"ok": True, "source": matched_label, "imported": [], "skipped": []}
+            return (
+                {"ok": True, "source": matched_label, "imported": [], "skipped": []},
+                [],
+                [],
+            )
 
         requested = list(raw_servers.keys()) if names is None else [str(n).strip() for n in names if str(n).strip()]
         imported_names: list[str] = []
@@ -1516,12 +1985,7 @@ class McpHub:
                 self._save_config_locked()
             masked_imported = [self._mask_server_entry(n, self._servers[n]) for n in imported_names]
 
-        for nm in changed_running:
-            self._schedule_stop_runtime(nm)
-        if imported_names:
-            self._emit_tools_changed()
-
-        return {
+        res = {
             "ok": True,
             "source": matched_label,
             "auto_catalog": auto_catalog,
@@ -1529,8 +1993,70 @@ class McpHub:
             "imported": masked_imported,
             "skipped": skipped,
         }
+        return res, imported_names, changed_running
 
-    def upsert_server(
+    def import_from_source(
+        self,
+        source_path: str | Path,
+        names: Sequence[str] | None = None,
+        *,
+        default_mode: str = "auto",
+        default_enabled: bool = True,
+        default_read_only: bool = False,
+        keep_alive: bool = False,
+    ) -> dict[str, Any]:
+        """
+        Server-side safe importer: validates `source_path` against discovered client configs,
+        reads real command/args/env/cwd directly from disk, persists into `mcp_hub.json`,
+        and returns masked metadata ONLY (never raw env values).
+        """
+        res, imported_names, changed_running = self._import_from_source_core(
+            source_path,
+            names,
+            default_mode=default_mode,
+            default_enabled=default_enabled,
+            default_read_only=default_read_only,
+            keep_alive=keep_alive,
+        )
+        for nm in changed_running:
+            self._schedule_stop_runtime(nm)
+        if imported_names:
+            self._emit_tools_changed()
+        return res
+
+    async def import_from_source_async(
+        self,
+        source_path: str | Path,
+        names: Sequence[str] | None = None,
+        *,
+        default_mode: str = "auto",
+        default_enabled: bool = True,
+        default_read_only: bool = False,
+        keep_alive: bool = False,
+    ) -> dict[str, Any]:
+        """Async variant of `import_from_source` awaiting clean shutdown of modified running servers."""
+        self._capture_loop()
+        res, imported_names, changed_running = self._import_from_source_core(
+            source_path,
+            names,
+            default_mode=default_mode,
+            default_enabled=default_enabled,
+            default_read_only=default_read_only,
+            keep_alive=keep_alive,
+        )
+        if changed_running:
+            await asyncio.gather(*(self.stop_server(nm) for nm in changed_running), return_exceptions=True)
+            with self._config_lock:
+                res["imported"] = [
+                    self._mask_server_entry(n, self._servers[n])
+                    for n in imported_names
+                    if n in self._servers
+                ]
+        if imported_names:
+            self._emit_tools_changed()
+        return res
+
+    def _upsert_server_core(
         self,
         name: str,
         *,
@@ -1544,8 +2070,7 @@ class McpHub:
         keep_alive: bool = False,
         preserve_existing_env: bool = True,
         remove_env_keys: Iterable[str] = (),
-    ) -> dict[str, Any]:
-        """Create or update a configured stdio MCP server atomically. Returns masked server info."""
+    ) -> tuple[str, dict[str, Any], bool]:
         hub_name = validate_server_name(name)
         need_stop = False
         with self._config_lock:
@@ -1587,11 +2112,138 @@ class McpHub:
                 rt.last_error = ""
             self._save_config_locked()
             masked = self._mask_server_entry(hub_name, entry)
+        return hub_name, masked, need_stop
 
+    def upsert_server(
+        self,
+        name: str,
+        *,
+        command: str,
+        args: Sequence[str] = (),
+        env: dict[str, str] | None = None,
+        cwd: str = "",
+        enabled: bool = True,
+        mode: str = "direct",
+        read_only: bool = False,
+        keep_alive: bool = False,
+        preserve_existing_env: bool = True,
+        remove_env_keys: Iterable[str] = (),
+    ) -> dict[str, Any]:
+        """Create or update a configured stdio MCP server atomically. Returns masked server info."""
+        hub_name, masked, need_stop = self._upsert_server_core(
+            name,
+            command=command,
+            args=args,
+            env=env,
+            cwd=cwd,
+            enabled=enabled,
+            mode=mode,
+            read_only=read_only,
+            keep_alive=keep_alive,
+            preserve_existing_env=preserve_existing_env,
+            remove_env_keys=remove_env_keys,
+        )
         if need_stop:
             self._schedule_stop_runtime(hub_name)
         self._emit_tools_changed()
         return {"ok": True, "server": masked}
+
+    async def upsert_server_async(
+        self,
+        name: str,
+        *,
+        command: str,
+        args: Sequence[str] = (),
+        env: dict[str, str] | None = None,
+        cwd: str = "",
+        enabled: bool = True,
+        mode: str = "direct",
+        read_only: bool = False,
+        keep_alive: bool = False,
+        preserve_existing_env: bool = True,
+        remove_env_keys: Iterable[str] = (),
+    ) -> dict[str, Any]:
+        """Async create/update awaiting clean stop when a running server's config or enabled state changes."""
+        self._capture_loop()
+        hub_name, masked, need_stop = self._upsert_server_core(
+            name,
+            command=command,
+            args=args,
+            env=env,
+            cwd=cwd,
+            enabled=enabled,
+            mode=mode,
+            read_only=read_only,
+            keep_alive=keep_alive,
+            preserve_existing_env=preserve_existing_env,
+            remove_env_keys=remove_env_keys,
+        )
+        if need_stop:
+            await self.stop_server(hub_name)
+            with self._config_lock:
+                if hub_name in self._servers:
+                    masked = self._mask_server_entry(hub_name, self._servers[hub_name])
+        self._emit_tools_changed()
+        return {"ok": True, "server": masked}
+
+    def _parse_upsert_json_payload(
+        self,
+        payload: dict[str, Any] | str,
+    ) -> dict[str, Any]:
+        if isinstance(payload, str):
+            try:
+                obj = json.loads(payload)
+            except json.JSONDecodeError:
+                obj = json.loads(_strip_jsonc(payload))
+        else:
+            obj = payload
+        if not isinstance(obj, dict):
+            raise ValueError("JSON payload must be an object")
+        return obj
+
+    def _expand_single_server_payload(
+        self,
+        obj: dict[str, Any],
+    ) -> tuple[str, str, Any, Any, str]:
+        ws_root = self._resolve_workspace_root()
+        user_home = self._user_home
+        raw_name = str(obj.get("name") or "").strip()
+        if not raw_name:
+            raise ValueError("Server 'name' is required")
+        cmd_val = _expand_config_vars(
+            str(obj.get("command") or ""),
+            workspace_root=ws_root,
+            user_home=user_home,
+        )
+        raw_args = obj.get("args", [])
+        args_val = (
+            [
+                _expand_config_vars(a, workspace_root=ws_root, user_home=user_home)
+                if isinstance(a, str)
+                else a
+                for a in raw_args
+            ]
+            if isinstance(raw_args, list)
+            else raw_args
+        )
+        raw_env = obj.get("env") if "env" in obj else None
+        if isinstance(raw_env, dict):
+            env_val: Any = {
+                k: (
+                    _expand_config_vars(v, workspace_root=ws_root, user_home=user_home)
+                    if isinstance(v, str)
+                    else v
+                )
+                for k, v in raw_env.items()
+            }
+        else:
+            env_val = raw_env
+        cwd_val = _expand_config_vars(
+            str(obj.get("cwd") or ""),
+            workspace_root=ws_root,
+            user_home=user_home,
+        )
+        return raw_name, cmd_val, args_val, env_val, cwd_val
 
     def upsert_from_json(
         self,
@@ -1602,18 +2254,15 @@ class McpHub:
         default_read_only: bool = False,
     ) -> dict[str, Any]:
         """Upsert one or more servers from pasted `mcpServers`/`servers` JSON or a single server object."""
-        if isinstance(payload, str):
-            try:
-                obj = json.loads(payload)
-            except json.JSONDecodeError:
-                obj = json.loads(_strip_jsonc(payload))
-        else:
-            obj = payload
-        if not isinstance(obj, dict):
-            raise ValueError("JSON payload must be an object")
+        obj = self._parse_upsert_json_payload(payload)
+        ws_root = self._resolve_workspace_root()
 
         if isinstance(obj.get("mcpServers"), dict) or isinstance(obj.get("servers"), dict):
-            extracted = _extract_stdio_servers_from_doc(obj)
+            extracted = _extract_stdio_servers_from_doc(
+                obj,
+                workspace_root=ws_root,
+                user_home=self._user_home,
+            )
             if not extracted:
                 raise ValueError("No valid stdio MCP servers found in JSON (remote URL entries are not supported)")
             saved: list[dict[str, Any]] = []
@@ -1634,15 +2283,13 @@ class McpHub:
             return {"ok": True, "servers": saved}
 
         # Single server object
-        raw_name = str(obj.get("name") or "").strip()
-        if not raw_name:
-            raise ValueError("Server 'name' is required")
+        raw_name, cmd_val, args_val, env_val, cwd_val = self._expand_single_server_payload(obj)
         return self.upsert_server(
             raw_name,
-            command=str(obj.get("command") or ""),
-            args=obj.get("args", []),
-            env=obj.get("env") if "env" in obj else None,
-            cwd=str(obj.get("cwd") or ""),
+            command=cmd_val,
+            args=args_val,
+            env=env_val,
+            cwd=cwd_val,
             enabled=bool(obj.get("enabled", default_enabled)),
             mode=str(obj.get("mode") or default_mode),
             read_only=bool(obj.get("read_only", default_read_only)),
@@ -1651,7 +2298,60 @@ class McpHub:
             remove_env_keys=obj.get("remove_env_keys", ()),
         )
 
-    def toggle_server(
+    async def upsert_from_json_async(
+        self,
+        payload: dict[str, Any] | str,
+        *,
+        default_mode: str = "direct",
+        default_enabled: bool = True,
+        default_read_only: bool = False,
+    ) -> dict[str, Any]:
+        """Async variant of `upsert_from_json` awaiting clean stop of modified running servers."""
+        self._capture_loop()
+        obj = self._parse_upsert_json_payload(payload)
+        ws_root = self._resolve_workspace_root()
+
+        if isinstance(obj.get("mcpServers"), dict) or isinstance(obj.get("servers"), dict):
+            extracted = _extract_stdio_servers_from_doc(
+                obj,
+                workspace_root=ws_root,
+                user_home=self._user_home,
+            )
+            if not extracted:
+                raise ValueError("No valid stdio MCP servers found in JSON (remote URL entries are not supported)")
+            saved: list[dict[str, Any]] = []
+            for raw_name, spec in extracted.items():
+                hub_name = validate_server_name(raw_name)
+                res = await self.upsert_server_async(
+                    hub_name,
+                    command=spec["command"],
+                    args=spec["args"],
+                    env=spec["env"],
+                    cwd=spec["cwd"],
+                    enabled=default_enabled,
+                    mode=default_mode,
+                    read_only=default_read_only,
+                    preserve_existing_env=False,
+                )
+                saved.append(res["server"])
+            return {"ok": True, "servers": saved}
+
+        raw_name, cmd_val, args_val, env_val, cwd_val = self._expand_single_server_payload(obj)
+        return await self.upsert_server_async(
+            raw_name,
+            command=cmd_val,
+            args=args_val,
+            env=env_val,
+            cwd=cwd_val,
+            enabled=bool(obj.get("enabled", default_enabled)),
+            mode=str(obj.get("mode") or default_mode),
+            read_only=bool(obj.get("read_only", default_read_only)),
+            keep_alive=bool(obj.get("keep_alive", False)),
+            preserve_existing_env=bool(obj.get("preserve_existing_env", True)),
+            remove_env_keys=obj.get("remove_env_keys", ()),
+        )
+
+    def _toggle_server_core(
         self,
         name: str,
         *,
@@ -1659,8 +2359,7 @@ class McpHub:
         mode: str | None = None,
         read_only: bool | None = None,
         keep_alive: bool | None = None,
-    ) -> dict[str, Any]:
-        """Toggle server flags (`enabled`, `mode`, `read_only`, `keep_alive`) without touching env."""
+    ) -> tuple[str, dict[str, Any], bool]:
         hub_name = validate_server_name(name)
         need_stop = False
         with self._config_lock:
@@ -1687,14 +2386,59 @@ class McpHub:
                 entry["keep_alive"] = bool(keep_alive)
             self._save_config_locked()
             masked = self._mask_server_entry(hub_name, entry)
+        return hub_name, masked, need_stop
 
+    def toggle_server(
+        self,
+        name: str,
+        *,
+        enabled: bool | None = None,
+        mode: str | None = None,
+        read_only: bool | None = None,
+        keep_alive: bool | None = None,
+    ) -> dict[str, Any]:
+        """Toggle server flags (`enabled`, `mode`, `read_only`, `keep_alive`) without touching env."""
+        hub_name, masked, need_stop = self._toggle_server_core(
+            name,
+            enabled=enabled,
+            mode=mode,
+            read_only=read_only,
+            keep_alive=keep_alive,
+        )
         if need_stop:
             self._schedule_stop_runtime(hub_name)
         self._emit_tools_changed()
         return {"ok": True, "server": masked}
 
+    async def toggle_server_async(
+        self,
+        name: str,
+        *,
+        enabled: bool | None = None,
+        mode: str | None = None,
+        read_only: bool | None = None,
+        keep_alive: bool | None = None,
+    ) -> dict[str, Any]:
+        """Async toggle awaiting clean stop when a running server is disabled."""
+        self._capture_loop()
+        hub_name, masked, need_stop = self._toggle_server_core(
+            name,
+            enabled=enabled,
+            mode=mode,
+            read_only=read_only,
+            keep_alive=keep_alive,
+        )
+        if need_stop:
+            await self.stop_server(hub_name)
+            with self._config_lock:
+                if hub_name in self._servers:
+                    masked = self._mask_server_entry(hub_name, self._servers[hub_name])
+        self._emit_tools_changed()
+        return {"ok": True, "server": masked}
+
     async def delete_server(self, name: str) -> dict[str, Any]:
         """Stop any running child process, delete server from `mcp_hub.json`, and notify listeners."""
+        self._capture_loop()
         hub_name = validate_server_name(name)
         await self.stop_server(hub_name)
         with self._config_lock:
@@ -1802,7 +2546,8 @@ class McpHub:
     def list_exposed_tools(self, *, read_only: bool = False) -> list[dict[str, Any]]:
         """
         Build MCP `tools/list` entries for enabled bridged servers:
-        - `direct` mode: `<server>__<tool>` (<=64 chars, skips mutating tools when `read_only=True`).
+        - `direct` mode: `<server>__<tool>` (<=64 chars, skips mutating tools when `read_only=True`,
+          preserving collision naming identical to `_exposed_index`).
         - `catalog` mode: if >=1 enabled server uses `catalog`, appends ONLY 2 meta-tools
           (`mcp_hub_search` and `mcp_hub_call`); when 0 servers use `catalog`, injects 0 meta-tools.
         """
@@ -1812,6 +2557,7 @@ class McpHub:
 
         with self._config_lock:
             snapshot = [(n, dict(cfg)) for n, cfg in self._servers.items()]
+            rev_index = dict(self._reverse_exposed_index)
 
         for server_name, cfg in snapshot:
             if not cfg.get("enabled", False):
@@ -1826,14 +2572,19 @@ class McpHub:
                 raw_tname = str(tdef.get("name") or "").strip()
                 if not raw_tname:
                     continue
+                # Resolve collision name BEFORE applying read_only filter so exposed names
+                # always match `_exposed_index` identically regardless of `read_only`.
+                exposed = rev_index.get((server_name, raw_tname))
+                if not exposed:
+                    exposed = make_exposed_tool_name(server_name, raw_tname)
+                    if exposed in used_names:
+                        h = hashlib.sha256(f"{server_name}\0{raw_tname}\0dup".encode("utf-8")).hexdigest()[:8]
+                        exposed = f"{exposed[: 64 - 1 - len(h)]}_{h}"
+                used_names.add(exposed)
+
                 is_ro = _is_bridged_tool_readonly(cfg, tdef)
                 if read_only and not is_ro:
                     continue
-                exposed = make_exposed_tool_name(server_name, raw_tname)
-                if exposed in used_names:
-                    h = hashlib.sha256(f"{server_name}\0{raw_tname}\0dup".encode("utf-8")).hexdigest()[:8]
-                    exposed = f"{exposed[: 64 - 1 - len(h)]}_{h}"
-                used_names.add(exposed)
 
                 desc = str(tdef.get("description") or "").strip()
                 tagged_desc = f"[{server_name}] {desc}" if desc else f"[{server_name}] {raw_tname}"
@@ -1861,7 +2612,8 @@ class McpHub:
                     "name": "mcp_hub_search",
                     "description": (
                         "Search bridged local MCP tools by keyword or server name. "
-                        "Use this to discover available catalog tools and their inputSchema before calling mcp_hub_call."
+                        "Returns compact tool metadata (including required_args) by default; "
+                        "pass include_schema=true to inspect full JSON inputSchema before calling mcp_hub_call."
                     ),
                     "inputSchema": {
                         "type": "object",
@@ -1881,6 +2633,11 @@ class McpHub:
                                 "minimum": 1,
                                 "maximum": 100,
                                 "default": 25,
+                            },
+                            "include_schema": {
+                                "type": "boolean",
+                                "description": "When true, include full inputSchema for each matched tool (default false omits verbose schemas).",
+                                "default": False,
                             },
                         },
                         "additionalProperties": False,
@@ -1943,19 +2700,30 @@ class McpHub:
 
         return tools
 
-    def _search_catalog_tools(
+    def search_tools(
         self,
-        arguments: dict[str, Any],
+        query: str = "",
+        server: str = "",
+        limit: int = 25,
         *,
-        read_only: bool,
+        read_only: bool = False,
+        include_schema: bool = False,
     ) -> dict[str, Any]:
-        query = str(arguments.get("query") or "").strip().lower()
-        terms = [t for t in query.split() if t]
-        server_filter = str(arguments.get("server") or "").strip()
+        """
+        Search enabled bridged tools across catalog and direct servers.
+
+        When `include_schema=False` (default), omits verbose `inputSchema` and returns compact
+        entries `{name, tool, server, mode, description, read_only, required_args}` (plus
+        `exposed_name` for direct tools). When `include_schema=True`, includes full `inputSchema`.
+        """
+        q_norm = str(query or "").strip().lower()
+        terms = [t for t in q_norm.split() if t]
+        server_filter = str(server or "").strip()
         try:
-            limit = max(1, min(100, int(arguments.get("limit", 25))))
+            lim = max(1, min(100, int(limit)))
         except (TypeError, ValueError):
-            limit = 25
+            lim = 25
+        inc_schema = bool(include_schema)
 
         with self._config_lock:
             # Order catalog servers first, then direct servers
@@ -1964,6 +2732,7 @@ class McpHub:
                 key=lambda kv: (0 if kv[1].get("mode") == "catalog" else 1, kv[0]),
             )
             snapshot = [(n, dict(c)) for n, c in ordered]
+            rev_index = dict(self._reverse_exposed_index)
 
         all_matches: list[dict[str, Any]] = []
         for srv_name, cfg in snapshot:
@@ -1982,25 +2751,61 @@ class McpHub:
                 haystack = f"{srv_name} {raw_tname} {desc}".lower()
                 if terms and not all(term in haystack for term in terms):
                     continue
+                schema = tdef.get("inputSchema")
+                if not isinstance(schema, dict):
+                    schema = {"type": "object", "properties": {}}
+                raw_req = schema.get("required")
+                required_args = (
+                    [str(r) for r in raw_req if isinstance(r, str)]
+                    if isinstance(raw_req, list)
+                    else []
+                )
                 entry: dict[str, Any] = {
-                    "server": srv_name,
+                    "name": raw_tname,
                     "tool": raw_tname,
+                    "server": srv_name,
                     "mode": cfg.get("mode", "direct"),
                     "read_only": is_ro,
                     "description": desc,
-                    "inputSchema": tdef.get("inputSchema", {"type": "object", "properties": {}}),
+                    "required_args": required_args,
                 }
                 if cfg.get("mode") == "direct":
-                    entry["exposed_name"] = make_exposed_tool_name(srv_name, raw_tname)
+                    entry["exposed_name"] = rev_index.get((srv_name, raw_tname)) or make_exposed_tool_name(
+                        srv_name, raw_tname
+                    )
+                if inc_schema:
+                    entry["inputSchema"] = schema
                 all_matches.append(entry)
 
-        returned = all_matches[:limit]
-        data = {
+        returned = all_matches[:lim]
+        return {
             "ok": True,
             "total_matches": len(all_matches),
             "returned": len(returned),
+            "include_schema": inc_schema,
             "tools": returned,
         }
+
+    def _search_catalog_tools(
+        self,
+        arguments: dict[str, Any],
+        *,
+        read_only: bool,
+    ) -> dict[str, Any]:
+        query = str(arguments.get("query") or "")
+        server_filter = str(arguments.get("server") or "")
+        try:
+            limit = max(1, min(100, int(arguments.get("limit", 25))))
+        except (TypeError, ValueError):
+            limit = 25
+        include_schema = bool(arguments.get("include_schema", False))
+        data = self.search_tools(
+            query,
+            server=server_filter,
+            limit=limit,
+            read_only=read_only,
+            include_schema=include_schema,
+        )
         return {
             "content": [{"type": "text", "text": json.dumps(data, separators=(",", ":"), ensure_ascii=False)}],
             "structuredContent": data,
@@ -2021,6 +2826,7 @@ class McpHub:
         Returns `(handled: bool, result_dict: dict | None)` where `result_dict` is ready for
         MCP `tools/call` (`{"content": [...], "structuredContent"?: ..., "isError"?: bool}`).
         """
+        self._capture_loop()
         args = arguments if isinstance(arguments, dict) else {}
 
         if name == "mcp_hub_search":
@@ -2096,6 +2902,7 @@ class McpHub:
             return
         try:
             loop = asyncio.get_running_loop()
+            self._loop = loop
         except RuntimeError:
             return
         self._reaper_task = loop.create_task(self._idle_reaper_loop(), name="mcp-hub-idle-reaper")
@@ -2114,13 +2921,15 @@ class McpHub:
                     cfg = cfg_snapshot.get(name)
                     if cfg and cfg.get("keep_alive", False):
                         continue
-                    if rt.pending:
+                    if rt.pending or rt.active_calls > 0:
                         continue
                     if rt.last_used > 0 and (now - rt.last_used) >= self.idle_timeout_sec:
                         to_reap.append(name)
                 for name in to_reap:
                     try:
-                        await self.stop_server(name)
+                        await asyncio.shield(self._stop_if_idle(name))
+                    except asyncio.CancelledError:
+                        return
                     except Exception as exc:
                         log.debug("Idle reap failed for %s: %s", name, exc)
         except asyncio.CancelledError:
@@ -2143,28 +2952,45 @@ class McpHub:
                 f"Circuit breaker open after {len(rt.restart_timestamps)} crashes in 5m: {redacted_reason}"
             )
 
+    async def _stop_runtime_async(self, name: str) -> bool:
+        """Internal async stop target used by cross-thread scheduling."""
+        return await self.stop_server(name)
+
     def _schedule_stop_runtime(self, name: str) -> None:
         rt = self._runtimes.get(name)
-        if rt is None or not rt.is_running():
+        if rt is None or not (rt.is_running() or rt.stdout_task is not None or rt.stderr_task is not None):
             return
+
+        cur_loop: asyncio.AbstractEventLoop | None = None
         try:
-            loop = asyncio.get_running_loop()
-            loop.create_task(self.stop_server(name), name=f"mcp-hub-stop-{name}")
+            cur_loop = asyncio.get_running_loop()
+            if self._loop is None or self._loop.is_closed():
+                self._loop = cur_loop
         except RuntimeError:
-            # No running loop on current thread: best-effort sync kill
-            rt.stopping = True
-            proc = rt.process
-            pid = rt.pid
-            if proc is not None and proc.stdin is not None:
-                try:
-                    proc.stdin.close()
-                except Exception:
-                    pass
-            if pid:
-                try:
-                    self._kill_tree_fn(pid)
-                except Exception:
-                    pass
+            cur_loop = None
+
+        target_loop = rt.loop if (rt.loop is not None and not rt.loop.is_closed()) else self._loop
+        if cur_loop is not None and (target_loop is None or target_loop is cur_loop):
+            cur_loop.create_task(self._stop_runtime_async(name), name=f"mcp-hub-stop-{name}")
+            return
+
+        if target_loop is not None and not target_loop.is_closed() and target_loop.is_running():
+            coro = self._stop_runtime_async(name)
+            try:
+                target_loop.call_soon_threadsafe(asyncio.ensure_future, coro)
+                return
+            except RuntimeError:
+                coro.close()
+
+        # Last-resort fallback when NO owning event loop is running (e.g., loop already closed):
+        # NEVER touch asyncio StreamWriter (`proc.stdin.close()`) from a worker thread and
+        # NEVER leave `rt.stopping = True` stuck. Only kill the OS process tree if a PID exists.
+        pid = rt.pid
+        if pid:
+            try:
+                self._kill_tree_fn(pid)
+            except Exception:
+                pass
 
     async def _terminate_process(self, rt: _ServerRuntime) -> None:
         """Close stdin (1.5s grace), then kill_tree_fn(pid) and reap tasks cleanly."""
@@ -2172,71 +2998,144 @@ class McpHub:
         pid = rt.pid
         stdout_task = rt.stdout_task
         stderr_task = rt.stderr_task
+        refresh_task = rt.tools_refresh_task
 
         rt.stopping = True
         rt.initialized = False
+        rt.tools_refresh_pending = False
         rt.process = None
         rt.pid = None
+        rt.loop = None
         rt.stdout_task = None
         rt.stderr_task = None
+        rt.tools_refresh_task = None
 
-        # Fail any in-flight RPCs
-        for req_id, fut in list(rt.pending.items()):
-            if not fut.done():
-                fut.set_exception(RuntimeError(f"MCP server '{rt.name}' stopped"))
-            rt.pending.pop(req_id, None)
+        try:
+            # Fail any in-flight RPCs
+            for req_id, fut in list(rt.pending.items()):
+                if not fut.done():
+                    fut.set_exception(RuntimeError(f"MCP server '{rt.name}' stopped"))
+                rt.pending.pop(req_id, None)
 
-        if proc is not None:
-            if proc.stdin is not None:
-                try:
-                    proc.stdin.close()
-                except Exception:
-                    pass
-                try:
-                    await asyncio.wait_for(proc.stdin.wait_closed(), timeout=0.3)
-                except Exception:
-                    pass
-
-            if proc.returncode is None:
-                try:
-                    await asyncio.wait_for(proc.wait(), timeout=self.grace_shutdown_sec)
-                except asyncio.TimeoutError:
-                    if pid:
-                        try:
-                            await asyncio.to_thread(self._kill_tree_fn, pid)
-                        except Exception:
-                            pass
-                    if proc.returncode is None:
-                        try:
-                            proc.kill()
-                        except Exception:
-                            pass
+            if proc is not None:
+                if proc.stdin is not None and proc.returncode is None and not proc.stdin.is_closing():
                     try:
-                        await asyncio.wait_for(proc.wait(), timeout=2.0)
+                        proc.stdin.close()
+                    except Exception:
+                        pass
+                    try:
+                        await asyncio.wait_for(proc.stdin.wait_closed(), timeout=0.3)
                     except Exception:
                         pass
 
-        for task in (stdout_task, stderr_task):
-            if task is not None and not task.done():
-                task.cancel()
-        tasks_to_await = [t for t in (stdout_task, stderr_task) if t is not None]
-        if tasks_to_await:
-            await asyncio.gather(*tasks_to_await, return_exceptions=True)
+                if proc.returncode is None:
+                    try:
+                        await asyncio.wait_for(proc.wait(), timeout=self.grace_shutdown_sec)
+                    except asyncio.TimeoutError:
+                        if pid:
+                            try:
+                                await asyncio.to_thread(self._kill_tree_fn, pid)
+                            except Exception:
+                                pass
+                        if proc.returncode is None:
+                            try:
+                                proc.kill()
+                            except Exception:
+                                pass
+                        try:
+                            await asyncio.wait_for(proc.wait(), timeout=2.0)
+                        except Exception:
+                            pass
 
-        rt.stopping = False
+            cur_task = asyncio.current_task()
+            tasks_to_await: list[asyncio.Task[Any]] = []
+            for task in (stdout_task, stderr_task, refresh_task):
+                if task is None or task is cur_task:
+                    continue
+                if not task.done():
+                    task.cancel()
+                tasks_to_await.append(task)
+            if tasks_to_await:
+                await asyncio.gather(*tasks_to_await, return_exceptions=True)
+        except asyncio.CancelledError:
+            # Never leave a child process orphaned if shutdown itself is cancelled
+            if proc is not None and proc.returncode is None:
+                if pid:
+                    try:
+                        self._kill_tree_fn(pid)
+                    except Exception:
+                        pass
+                if proc.returncode is None:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+            raise
+        finally:
+            rt.stopping = False
 
     async def stop_server(self, name: str) -> bool:
         """Gracefully stop a running bridged MCP server (1.5s stdin grace, then kill_tree_fn)."""
+        self._capture_loop()
         rt = self._runtimes.get(name)
         if rt is None:
             return False
         async with rt.lifecycle_lock:
-            was_running = rt.is_running() or rt.stdout_task is not None or rt.stderr_task is not None
+            was_running = (
+                rt.is_running()
+                or rt.stdout_task is not None
+                or rt.stderr_task is not None
+                or rt.tools_refresh_task is not None
+            )
             await self._terminate_process(rt)
             return was_running
 
+    async def _stop_if_idle(self, name: str) -> bool:
+        """Stop server ONLY if still idle with no pending/active RPCs, verified inside `lifecycle_lock`."""
+        self._capture_loop()
+        rt = self._runtimes.get(name)
+        if rt is None:
+            return False
+        async with rt.lifecycle_lock:
+            if not rt.is_running():
+                return False
+            with self._config_lock:
+                cfg = self._servers.get(name)
+                keep_alive = bool(cfg.get("keep_alive", False)) if cfg else False
+            if keep_alive:
+                return False
+            if rt.pending or rt.active_calls > 0:
+                return False
+            now = time.monotonic()
+            if rt.last_used <= 0 or (now - rt.last_used) < self.idle_timeout_sec:
+                return False
+            await self._terminate_process(rt)
+            return True
+
+    async def _stop_if_unused(self, name: str, *, expected_gen: int | None = None) -> bool:
+        """Stop temporary probe server ONLY if no active/pending RPCs are in-flight, inside `lifecycle_lock`."""
+        self._capture_loop()
+        rt = self._runtimes.get(name)
+        if rt is None:
+            return False
+        async with rt.lifecycle_lock:
+            if expected_gen is not None and rt.generation != expected_gen:
+                return False
+            if not (rt.is_running() or rt.stdout_task is not None or rt.stderr_task is not None):
+                return False
+            with self._config_lock:
+                cfg = self._servers.get(name)
+                keep_alive = bool(cfg.get("keep_alive", False)) if cfg else False
+            if keep_alive:
+                return False
+            if rt.pending or rt.active_calls > 0:
+                return False
+            await self._terminate_process(rt)
+            return True
+
     async def close_all(self) -> None:
         """Shut down idle reaper and all running bridged child processes cleanly."""
+        self._capture_loop()
         self._closed = True
         reaper = self._reaper_task
         self._reaper_task = None
@@ -2247,6 +3146,83 @@ class McpHub:
         names = list(self._runtimes.keys())
         if names:
             await asyncio.gather(*(self.stop_server(n) for n in names), return_exceptions=True)
+
+    async def _fetch_tools_list(
+        self,
+        rt: _ServerRuntime,
+        *,
+        timeout_sec: float,
+    ) -> list[dict[str, Any]]:
+        collected: list[dict[str, Any]] = []
+        cursor: str | None = None
+        for _ in range(MAX_TOOLS_LIST_PAGES):
+            params: dict[str, Any] = {"cursor": cursor} if cursor else {}
+            resp = await self._send_rpc(rt, "tools/list", params, timeout_sec=timeout_sec)
+            if "error" in resp:
+                err_obj = resp["error"]
+                err_msg = err_obj.get("message", str(err_obj)) if isinstance(err_obj, dict) else str(err_obj)
+                raise RuntimeError(f"tools/list error: {err_msg}")
+            res = resp.get("result") if isinstance(resp.get("result"), dict) else {}
+            batch = res.get("tools")
+            if isinstance(batch, list):
+                collected.extend(t for t in batch if isinstance(t, dict))
+            next_cursor = res.get("nextCursor")
+            if isinstance(next_cursor, str) and next_cursor.strip():
+                cursor = next_cursor.strip()
+            else:
+                break
+        extra_secrets = self._collect_secret_values(rt.name)
+        redacted_tools = self._redact_value(collected, extra_secrets)
+        return _normalize_cached_tools(redacted_tools)
+
+    def _schedule_tools_refresh(self, rt: _ServerRuntime, gen: int) -> None:
+        if self._closed or rt.stopping or rt.generation != gen:
+            return
+        rt.tools_refresh_pending = True
+        if rt.tools_refresh_task is not None and not rt.tools_refresh_task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+            self._loop = loop
+        except RuntimeError:
+            return
+        rt.tools_refresh_task = loop.create_task(
+            self._debounced_refresh_tools(rt, gen),
+            name=f"mcp-hub-refresh-{rt.name}",
+        )
+
+    async def _debounced_refresh_tools(self, rt: _ServerRuntime, gen: int) -> None:
+        try:
+            while rt.tools_refresh_pending and not self._closed and not rt.stopping and rt.generation == gen:
+                rt.tools_refresh_pending = False
+                await asyncio.sleep(TOOLS_CHANGED_DEBOUNCE_SEC)
+                if (
+                    self._closed
+                    or rt.stopping
+                    or rt.generation != gen
+                    or not rt.is_running()
+                    or not rt.initialized
+                ):
+                    return
+                normalized = await self._fetch_tools_list(rt, timeout_sec=self.probe_timeout_sec)
+                if self._closed or rt.stopping or rt.generation != gen:
+                    return
+                updated = False
+                with self._config_lock:
+                    if rt.name in self._servers:
+                        self._servers[rt.name]["cached_tools"] = normalized
+                        self._save_config_locked()
+                        rt.last_probe_at = time.time()
+                        updated = True
+                if updated:
+                    self._emit_tools_changed()
+        except asyncio.CancelledError:
+            return
+        except Exception as exc:
+            log.debug("Debounced tools/list refresh failed for %s: %s", rt.name, exc)
+        finally:
+            if rt.tools_refresh_task is asyncio.current_task():
+                rt.tools_refresh_task = None
 
     async def _stdout_reader(self, rt: _ServerRuntime, proc: asyncio.subprocess.Process, gen: int) -> None:
         assert proc.stdout is not None
@@ -2278,7 +3254,7 @@ class McpHub:
                         fut = rt.pending.pop(int(req_id), None)
                     if fut is not None and not fut.done():
                         fut.set_result(msg)
-                elif "method" in msg and "id" in msg:
+                elif "method" in msg and "id" in msg and msg.get("id") is not None:
                     # Polite handling of server-to-client JSON-RPC requests (e.g. ping)
                     method = str(msg.get("method") or "")
                     req_id = msg["id"]
@@ -2294,6 +3270,11 @@ class McpHub:
                         await self._write_json_line(rt, proc, reply)
                     except Exception:
                         pass
+                elif "method" in msg and ("id" not in msg or msg.get("id") is None):
+                    # Server-to-client JSON-RPC notifications (e.g., notifications/tools/list_changed)
+                    method = str(msg.get("method") or "")
+                    if method == "notifications/tools/list_changed":
+                        self._schedule_tools_refresh(rt, gen)
         except asyncio.CancelledError:
             return
         except Exception as exc:
@@ -2306,19 +3287,37 @@ class McpHub:
                         rc = await asyncio.wait_for(proc.wait(), timeout=1.0)
                     except Exception:
                         rc = proc.returncode
-                stderr_hint = rt.get_stderr_tail().strip()[-300:]
-                err_msg = f"MCP server '{rt.name}' exited unexpectedly (rc={rc})"
-                if stderr_hint:
-                    err_msg += f": {stderr_hint}"
-                self._record_crash(rt, gen, err_msg)
-                rt.initialized = False
-                if rt.process is proc:
-                    rt.process = None
-                    rt.pid = None
-                for req_id, fut in list(rt.pending.items()):
-                    if not fut.done():
-                        fut.set_exception(RuntimeError(rt.last_error or err_msg))
-                    rt.pending.pop(req_id, None)
+                if not rt.stopping and proc.returncode is None:
+                    # Child closed stdout without exiting: kill process tree before clearing handle
+                    if proc.pid:
+                        try:
+                            await asyncio.to_thread(self._kill_tree_fn, proc.pid)
+                        except Exception:
+                            pass
+                    if proc.returncode is None:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+                    try:
+                        rc = await asyncio.wait_for(proc.wait(), timeout=2.0)
+                    except Exception:
+                        rc = proc.returncode
+                if rt.generation == gen and not rt.stopping:
+                    stderr_hint = rt.get_stderr_tail().strip()[-300:]
+                    err_msg = f"MCP server '{rt.name}' exited unexpectedly (rc={rc})"
+                    if stderr_hint:
+                        err_msg += f": {stderr_hint}"
+                    self._record_crash(rt, gen, err_msg)
+                    rt.initialized = False
+                    if rt.process is proc:
+                        rt.process = None
+                        rt.pid = None
+                        rt.loop = None
+                    for req_id, fut in list(rt.pending.items()):
+                        if not fut.done():
+                            fut.set_exception(RuntimeError(rt.last_error or err_msg))
+                        rt.pending.pop(req_id, None)
 
     async def _stderr_reader(self, rt: _ServerRuntime, proc: asyncio.subprocess.Process) -> None:
         assert proc.stderr is not None
@@ -2432,11 +3431,16 @@ class McpHub:
         allow_disabled: bool = False,
         reset_circuit: bool = False,
         init_timeout: float | None = None,
+        acquire_call: bool = False,
     ) -> tuple[_ServerRuntime, dict[str, Any], bool]:
         """
         Ensure server is running & initialized.
         Returns `(runtime, server_cfg_snapshot, spawned_now)`.
+        When `acquire_call=True`, increments `rt.active_calls` while holding `rt.lifecycle_lock`
+        so concurrent idle reaping or probe teardown cannot stop the child before `_send_rpc`.
         """
+        loop = asyncio.get_running_loop()
+        self._loop = loop
         with self._config_lock:
             entry = self._servers.get(name)
             if entry is None:
@@ -2457,6 +3461,9 @@ class McpHub:
 
             if rt.is_running() and rt.initialized and rt.config_fp == fp:
                 rt.last_used = time.monotonic()
+                rt.loop = loop
+                if acquire_call:
+                    rt.active_calls += 1
                 return rt, cfg, False
 
             if rt.is_running() or rt.stdout_task is not None or rt.stderr_task is not None:
@@ -2510,10 +3517,10 @@ class McpHub:
 
             rt.process = proc
             rt.pid = proc.pid
+            rt.loop = loop
             rt.started_at = time.time()
             rt.last_used = time.monotonic()
 
-            loop = asyncio.get_running_loop()
             rt.stdout_task = loop.create_task(self._stdout_reader(rt, proc, gen), name=f"mcp-hub-out-{name}")
             rt.stderr_task = loop.create_task(self._stderr_reader(rt, proc), name=f"mcp-hub-err-{name}")
             self._ensure_reaper_running()
@@ -2545,6 +3552,8 @@ class McpHub:
                 await self._terminate_process(rt)
                 raise
 
+            if acquire_call:
+                rt.active_calls += 1
             return rt, cfg, True
 
     async def probe_server(
@@ -2560,11 +3569,13 @@ class McpHub:
         `initialize` + `notifications/initialized` + `tools/list`, cache tools/annotations
         in `mcp_hub.json`, and return redacted status metadata.
         """
+        self._capture_loop()
         hub_name = validate_server_name(name)
         timeout = float(timeout_sec) if timeout_sec is not None else self.probe_timeout_sec
         spawned_now = False
         keep_alive = False
         rt: _ServerRuntime | None = None
+        gen: int | None = None
         auto_switched = False
 
         try:
@@ -2574,30 +3585,11 @@ class McpHub:
                 reset_circuit=True,
                 init_timeout=timeout,
             )
+            gen = rt.generation
             keep_alive = bool(cfg.get("keep_alive", False))
 
-            collected: list[dict[str, Any]] = []
-            cursor: str | None = None
-            for _ in range(MAX_TOOLS_LIST_PAGES):
-                params: dict[str, Any] = {"cursor": cursor} if cursor else {}
-                resp = await self._send_rpc(rt, "tools/list", params, timeout_sec=timeout)
-                if "error" in resp:
-                    err_obj = resp["error"]
-                    err_msg = err_obj.get("message", str(err_obj)) if isinstance(err_obj, dict) else str(err_obj)
-                    raise RuntimeError(f"tools/list error: {err_msg}")
-                res = resp.get("result") if isinstance(resp.get("result"), dict) else {}
-                batch = res.get("tools")
-                if isinstance(batch, list):
-                    collected.extend(t for t in batch if isinstance(t, dict))
-                next_cursor = res.get("nextCursor")
-                if isinstance(next_cursor, str) and next_cursor.strip():
-                    cursor = next_cursor.strip()
-                else:
-                    break
-
+            normalized = await self._fetch_tools_list(rt, timeout_sec=timeout)
             extra_secrets = self._collect_secret_values(hub_name)
-            redacted_tools = self._redact_value(collected, extra_secrets)
-            normalized = _normalize_cached_tools(redacted_tools)
 
             with self._config_lock:
                 if hub_name not in self._servers:
@@ -2613,7 +3605,7 @@ class McpHub:
                 masked = self._mask_server_entry(hub_name, self._servers[hub_name])
 
             if spawned_now and not keep_alive:
-                await self.stop_server(hub_name)
+                await self._stop_if_unused(hub_name, expected_gen=gen)
                 with self._config_lock:
                     if hub_name in self._servers:
                         masked = self._mask_server_entry(hub_name, self._servers[hub_name])
@@ -2636,7 +3628,7 @@ class McpHub:
                 rt.last_error = err_text
             if spawned_now and not keep_alive:
                 try:
-                    await self.stop_server(hub_name)
+                    await self._stop_if_unused(hub_name, expected_gen=gen)
                 except Exception:
                     pass
             return {
@@ -2656,6 +3648,7 @@ class McpHub:
         timeout_sec: float | None = None,
     ) -> dict[str, Any]:
         """Probe multiple configured MCP servers concurrently with bounded parallelism."""
+        self._capture_loop()
         with self._config_lock:
             if names is None:
                 target_names = [n for n, cfg in self._servers.items() if cfg.get("enabled", False)]
@@ -2715,6 +3708,16 @@ class McpHub:
         *,
         extra_secrets: Sequence[str],
     ) -> dict[str, Any]:
+        total_text_used = 0
+
+        def _cap_text(raw_text: str) -> str:
+            nonlocal total_text_used
+            remaining = MAX_BRIDGED_TOTAL_TEXT_CHARS - total_text_used
+            budget = min(MAX_BRIDGED_TEXT_CHARS, max(0, remaining))
+            capped = _truncate_bridged_text(raw_text, budget)
+            total_text_used += len(capped)
+            return capped
+
         if not isinstance(raw_result, dict):
             redacted = self._redact_value(raw_result, extra_secrets)
             text = (
@@ -2722,7 +3725,7 @@ class McpHub:
                 if isinstance(redacted, str)
                 else json.dumps(redacted, separators=(",", ":"), ensure_ascii=False)
             )
-            return {"content": [{"type": "text", "text": text}], "isError": False}
+            return {"content": [{"type": "text", "text": _cap_text(text)}], "isError": False}
 
         is_err = bool(raw_result.get("isError", False))
         raw_content = raw_result.get("content")
@@ -2732,7 +3735,7 @@ class McpHub:
             for item in raw_content:
                 if not isinstance(item, dict):
                     sanitized_content.append(
-                        {"type": "text", "text": self._redact_text(str(item), extra_secrets)}
+                        {"type": "text", "text": _cap_text(self._redact_text(str(item), extra_secrets))}
                     )
                     continue
                 ctype = str(item.get("type") or "").strip().lower()
@@ -2778,20 +3781,27 @@ class McpHub:
                     clean_res: dict[str, Any] = {}
                     for rk, rv in res_obj.items():
                         clean_res[rk] = rv if (rk == "blob" and isinstance(rv, str)) else self._redact_value(rv, extra_secrets)
+                    if isinstance(clean_res.get("text"), str):
+                        clean_res["text"] = _cap_text(clean_res["text"])
                     clean_item = {
                         k: (clean_res if k == "resource" else self._redact_value(v, extra_secrets))
                         for k, v in item.items()
                     }
                     sanitized_content.append(clean_item)
                 else:
-                    sanitized_content.append(self._redact_value(item, extra_secrets))
+                    clean_item = self._redact_value(item, extra_secrets)
+                    if isinstance(clean_item, dict) and isinstance(clean_item.get("text"), str):
+                        clean_item["text"] = _cap_text(clean_item["text"])
+                    sanitized_content.append(clean_item)
         elif raw_content is not None:
             sanitized_content.append(
                 {
                     "type": "text",
-                    "text": self._redact_text(
-                        json.dumps(raw_content, separators=(",", ":"), ensure_ascii=False),
-                        extra_secrets,
+                    "text": _cap_text(
+                        self._redact_text(
+                            json.dumps(raw_content, separators=(",", ":"), ensure_ascii=False),
+                            extra_secrets,
+                        )
                     ),
                 }
             )
@@ -2801,8 +3811,38 @@ class McpHub:
             "isError": is_err,
         }
         if "structuredContent" in raw_result and raw_result["structuredContent"] is not None:
-            out["structuredContent"] = self._redact_value(raw_result["structuredContent"], extra_secrets)
+            redacted_sc = self._redact_value(raw_result["structuredContent"], extra_secrets)
+            try:
+                sc_len = len(json.dumps(redacted_sc, separators=(",", ":"), ensure_ascii=False))
+            except Exception:
+                sc_len = 0
+            if sc_len > MAX_BRIDGED_TOTAL_TEXT_CHARS:
+                out["structuredContent"] = {
+                    "_truncated": True,
+                    "notice": f"[truncated {sc_len - MAX_BRIDGED_TOTAL_TEXT_CHARS} chars by GemBridge Hub]",
+                }
+            else:
+                out["structuredContent"] = redacted_sc
         return out
+
+    @staticmethod
+    def _is_stale_child_error(exc: BaseException) -> bool:
+        """Return True when an error indicates a reused idle child died before/during stdin write or EOF."""
+        if isinstance(exc, (BrokenPipeError, ConnectionResetError, EOFError)):
+            return True
+        if isinstance(exc, OSError):
+            if getattr(exc, "errno", None) in (22, 32, 104):
+                return True
+            if getattr(exc, "winerror", None) in (109, 232):
+                return True
+        if isinstance(exc, RuntimeError):
+            msg = str(exc).lower()
+            if any(
+                tok in msg
+                for tok in ("stdin is closed", "is not running", "exited unexpectedly", "broken pipe")
+            ):
+                return True
+        return False
 
     async def call_tool(
         self,
@@ -2816,12 +3856,13 @@ class McpHub:
     ) -> dict[str, Any]:
         """
         Invoke a bridged MCP tool with lazy spawn, write/read-only gating, redaction,
-        media size cap, and crash circuit-breaking.
+        48KB/64KB text budget, media size cap, 1-shot stale-child retry, and crash circuit-breaking.
 
         Accepts either:
         - `call_tool("srv__tool", args, read_only=..., writes_paused=...)` (exposed direct name), OR
         - `call_tool("tool", args, server_name="srv", read_only=..., writes_paused=...)`.
         """
+        self._capture_loop()
         args = arguments if isinstance(arguments, dict) else {}
         resolved_server = (server_name or "").strip()
         raw_tool = (tool_name or "").strip()
@@ -2865,22 +3906,49 @@ class McpHub:
         timeout = float(timeout_sec) if timeout_sec is not None else self.call_timeout_sec
         extra_secrets = self._collect_secret_values(resolved_server)
 
-        try:
-            rt, _, _ = await self._ensure_started(resolved_server)
-            resp = await self._send_rpc(
-                rt,
-                "tools/call",
-                {"name": raw_tool, "arguments": args},
-                timeout_sec=timeout,
-            )
-        except TimeoutError as exc:
-            return self._make_error_result(504, str(exc), server=resolved_server, tool=raw_tool)
-        except PermissionError as exc:
-            return self._make_error_result(403, str(exc), server=resolved_server, tool=raw_tool)
-        except KeyError as exc:
-            return self._make_error_result(404, str(exc), server=resolved_server, tool=raw_tool)
-        except Exception as exc:
-            return self._make_error_result(502, str(exc), server=resolved_server, tool=raw_tool)
+        resp: dict[str, Any] = {}
+        for attempt in range(2):
+            rt: _ServerRuntime | None = None
+            spawned_now = False
+            try:
+                rt, _, spawned_now = await self._ensure_started(resolved_server, acquire_call=True)
+                resp = await self._send_rpc(
+                    rt,
+                    "tools/call",
+                    {"name": raw_tool, "arguments": args},
+                    timeout_sec=timeout,
+                )
+                break
+            except TimeoutError as exc:
+                return self._make_error_result(504, str(exc), server=resolved_server, tool=raw_tool)
+            except PermissionError as exc:
+                return self._make_error_result(403, str(exc), server=resolved_server, tool=raw_tool)
+            except KeyError as exc:
+                return self._make_error_result(404, str(exc), server=resolved_server, tool=raw_tool)
+            except Exception as exc:
+                can_retry = (
+                    attempt == 0
+                    and not spawned_now
+                    and self._is_stale_child_error(exc)
+                )
+                if not can_retry:
+                    return self._make_error_result(502, str(exc), server=resolved_server, tool=raw_tool)
+                log.info(
+                    "Bridged MCP server '%s' stale idle child failed before response (%s); retrying once",
+                    resolved_server,
+                    exc,
+                )
+                if rt is not None:
+                    rt.active_calls = max(0, rt.active_calls - 1)
+                    rt = None
+                try:
+                    await self.stop_server(resolved_server)
+                except Exception:
+                    pass
+                continue
+            finally:
+                if rt is not None:
+                    rt.active_calls = max(0, rt.active_calls - 1)
 
         if "error" in resp:
             err_obj = resp["error"]

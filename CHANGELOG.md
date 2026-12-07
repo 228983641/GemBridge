@@ -1,0 +1,104 @@
+# Changelog
+
+All notable changes to **GemBridge** are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [0.7.0] - 2026-12-08
+
+### Added
+- **Batched code exploration**: `files_search_batch` (`POST /v1/files/search_batch`, available across all profiles) executes 1 to 8 concurrent `search`, `glob`, or `outline` queries in a single roundtrip (unified default `max_results=30`), with `output_mode` (`content`, `files_with_matches`, `count`) and `context_lines` (`0..3`) on `files_search`, plus optional `line_numbers` on `files_read` and `files_read_batch`.
+- **MCP atomic checkpoint rollback**: Exposed `checkpoints_manage` (`list`, `diff`, `restore`) directly to MCP agents in `power` and `standard` modes so accidental edits can be rolled back atomically in-conversation.
+- **1-shot session orientation & Turn-0 instructions**: `workspace_spec(include=["tree", "git", "runtime", "ports", "hub"], tree_max_entries=60)` gathers BFS repository tree (auto depth-1 on broad drive roots with 1.5s deadline), git state, dynamically detected shell dialect (e.g. `PowerShell 7.x` vs `Windows PowerShell 5.1`), local loopback dev ports with process/service names (15ms Win32 Toolhelp32 on Windows, `lsof`/`ss` on Unix), and Hub summary concurrently with per-section timeout isolation; MCP `initialize.instructions` dynamically advertises shell dialect, `@mount` aliases, broad-root memory scoping guardrails, local `agent-desktop` CLI presence, and batching rules.
+- **2-minute one-time OAuth pairing codes**: `gembridge pair` and `/ui` **Generate 2m Pairing Code** issue single-use 8-character Crockford base32 codes (`XXXX-XXXX`, SHA-256 hashed, 120s TTL, IP rate-limited) accepted by `/oauth/authorize` without copying the master token.
+- **Opt-in local Desktop Handoff**: `gateway/desktop_bridge.py` (`POST /v1/desktop/handoff`, MCP `desktop_handoff`, default OFF via `TASK_GATEWAY_ALLOW_DESKTOP_HANDOFF=0`) supporting safe `open_url`, non-executable workspace `open_file`, rate-limited `notify`, `clipboard_write`, and separately gated redacted `clipboard_read` (`TASK_GATEWAY_ALLOW_CLIPBOARD_READ=0`).
+- **Local MCP Hub 1-click presets & output budgets**: Added curated opt-in presets (`chrome-devtools` with automatic `127.0.0.1:9222` CDP detection, `playwright`, `context7`, `memory`, `sequential-thinking`), Windsurf and Codex CLI discovery, compact `mcp_hub_search` schema mode (`include_schema=False` default), and 48 KB/block (64 KB total) bridged output truncation.
+- **Wheel-packaged CLI operations**: Added `gembridge doctor` (`--json`, `--live`), `gembridge service {install,uninstall,status,render}` (Windows Task Scheduler, Linux `systemd --user`, macOS `launchd`, with cross-platform ephemeral `uvx` cache detection), and `gembridge --version` / `-V`.
+- **OSS governance, unit tests & CI modernization**: Added `SECURITY.md`, `CHANGELOG.md`, fast stdlib `unittest` suite under `tests/`, and a Python `3.11`/`3.12`/`3.13` `unit-and-lint` CI job with version-sync and `node --check` JS syntax verification on Node-24 GitHub Actions.
+
+### Changed
+- **Event-driven waiting & anti-sleep guardrail**: Async jobs use `threading.Event` wakeup with `wait_sec` raised from `20s` to `25s` and incremental `stdout_offset`/`stderr_offset` cursors; `proc_manage(read|write)` supports `wait_sec` and `wait_pattern`; pure no-op sleep commands in `shell_exec` fast-fail with `400` (`code: "sleep_rejected"`) and actionable hints.
+- **Modular `/ui` assets, nonce CSP & silent CSRF recovery**: Split `/ui` frontend templates into `gateway/ui_assets/` with server-side single-HTML assembly, per-request nonce Content Security Policy, and transparent same-origin CSRF token refresh across gateway restarts.
+- **Docs & schema alignment**: Synced `AGENTS.md`, `README.md`, `README_zh.md`, `templates/local-architect-skill.tmpl.md`, `templates/gateway.env.example`, and MCP tool schemas to match actual runtime limits (`800` read lines, `2000` batch lines, `2 MiB` write, `4 MiB` patch, `20` multi-patch files) and all 3 security profiles (`22` / `20` / `13` native MCP tools).
+
+### Fixed & Security
+- **Tunnel URL hot-sync & CLI lifecycle**: Added loopback `POST /_local/api/runtime-url` so live tunnel URLs sync immediately to `/ui` without writing ephemeral `*.trycloudflare.com` URLs into `gateway.env`; fixed `gembridge up` clobbering custom `TASK_GATEWAY_PORT`; wired PID file tracking so `gembridge stop` cleanly stops `gembridge up`; enforced wheel workspace/port guardrails and `.ripgreprc` creation.
+- **OAuth 2.1 & SSE lifecycle hardening**: Guarded `consume_csrf` and `exchange_code` with atomic single-use locks; added refresh token family revocation on post-grace replay; blocked userinfo spoofing and dangerous schemes in `redirect_uri`; fixed SSE slot leaks and added immediate session teardown on `DELETE /mcp` and revocation.
+- **MCP Hub concurrency & Windows `.cmd` hardening**: Made UI Hub upsert/toggle callbacks async to prevent cross-thread asyncio corruption; propagated child `notifications/tools/list_changed` to SSE; protected active RPCs from the idle reaper and `probe_server`; tree-killed orphan processes on stdout EOF; preserved trailing args and hardened quoting in Windows `.cmd` shims.
+- **Filesystem, `git push` & process safety**: Added mid-write rollback atomicity to `files_patch_multi`; skipped symlinks/NTFS junctions cleanly in `files_list` and `workspace_spec(tree)` to prevent duplicate/mis-typed entries (e.g. `C:\Documents and Settings` -> `Users`); enforced recursive sensitive-subtree checks in `files_move`; hardened `CheckpointStore` symlink/ancestor confinement and sensitive filtering; preserved POSIX file mode + `fsync` on atomic writes; blocked `git push --mirror` and protected-branch deletion refspecs; pruned/blocked broad roots when disabling `allow_broad_roots` and expanded POSIX system-dir blocks; eliminated `proc_manage` stdin-full deadlocks on `stop()`.
+
+## [0.6.2] - 2026-12-07
+
+### Added
+- `job_submit` initial `wait_sec` long-poll support and live Job log streaming viewer in `/ui`.
+- Dynamic version verification in CI reading expected CLI banner version directly from `pyproject.toml`.
+
+### Changed
+- Polished CLI tunnel handoff output and OAuth 2.1 consent page UX.
+
+## [0.6.1] - 2026-12-07
+
+### Added
+- PyPI packaging (`pyproject.toml`, `gembridge` console entry point), OIDC Trusted Publisher release workflow (`.github/workflows/publish-pypi.yml`), and 20s demo GIF.
+- `job_status` `wait_sec` long-poll support and comprehensive audit logging across all `/mcp` paths.
+
+### Changed
+- Raised Uvicorn keep-alive timeout to 120s for more stable cloud-to-local tunnel sessions.
+- Refreshed `README.md` and `README_zh.md` with Light/Dark Local Console screenshots and v0.6.0 architecture SVGs.
+
+## [0.6.0] - 2026-12-07
+
+### Added
+- **Power-default gateway & live profile switching**: Defaulted to `power` profile (20 native MCP tools including `shell_exec` and `proc_manage`), with zero-restart switching to `standard` (18 tools) and `readonly` (12 tools).
+- **Native Local Control Center (`/ui`)**: Loopback-only web console (`404` on any proxy header) with Light / Warm Paper / Dark themes, ZH/EN i18n, 2-step first-run onboarding, visual folder picker, `@mount` RO/RW directory manager, opt-in whole-drive access (`TASK_GATEWAY_ALLOW_BROAD_ROOTS`), and emergency **Pause writes** (`423 Locked`).
+- **Local MCP Hub (`gateway/mcp_hub.py`)**: Stdlib `stdio` MCP aggregator with multi-editor discovery (Claude Desktop, Claude Code, Cursor, Antigravity, Gemini CLI, VS Code), `direct` and 2-tool `catalog` routing, and idle child reaping.
+- **Code intelligence, checkpoints & unified CLI**: Multimodal image reading (`files_read_image`), file move/delete (including safe recursive delete), EOL/BOM-preserving multi-file patches, automatic pre-mutation file checkpoints with diff/rollback, persistent process manager (`proc_manage`), and unified `gembridge up` launcher.
+- **Rebrand to GemBridge**: Expanded E2E suite in `verify.py` to 37 checks across Windows, Linux, and macOS CI.
+
+### Fixed
+- Hardened Windows headless PowerShell execution using `-InputFormat None -EncodedCommand` and UTF-8 `Console.OutputEncoding` to prevent stdin hangs.
+
+## [0.3.2] - 2026-12-06
+
+### Fixed
+- Removed Chromium `form-action` CSP redirect block on the OAuth 2.1 consent page and polished live Gemini Web OAuth and `HEAD` metadata discovery compatibility.
+
+## [0.3.1] - 2026-12-06
+
+### Security
+- Hardened OAuth 2.1 consent page against workspace path disclosure, added bounded Dynamic Client Registration (DCR) eviction, tightened CSRF binding, and hardened MCP session IDs.
+
+## [0.3.0] - 2026-12-06
+
+### Added
+- **Native Remote MCP (`/mcp`)**: Streamable HTTP MCP server with built-in OAuth 2.1 (PKCE S256, Dynamic Client Registration, RFC metadata discovery) and Bearer auth.
+- **Pure-Python search fallback**: Automatic fallback in `/v1/files/search` when `ripgrep` (`rg`) is not installed.
+- **Zero-account Quick Tunnel & Agent setup guardrails**: Added Cloudflare Quick Tunnel (`cloudflared`) trial option, `--public-url`, `AGENTS.md` setup contract, and `init.py` workspace safety prompts.
+
+## [0.2.0] - 2026-12-06
+
+### Added
+- Cross-platform supervisor (`gateway/task_gateway_ctl.py`) with Win32 Job Object / Unix process-group cleanup, singleton verification, rotated stderr logs, and atomic `rotate-token`.
+- Optional Windows C shim (`native/rg_shim.c`) with constant `O(1)`-RAM streaming JSON line capping to prevent 64 KiB pipe stalls on minified files.
+- Single-repo `.worktrees/<task>` support in `gateway/wt.py` with automatic `.git/info/exclude` management, plus `verify.py --spawn-temp` (29 checks) and 3-OS CI.
+
+### Security
+- Enforced strong non-placeholder token validation, rightmost trusted-proxy `X-Forwarded-For` LRU rate limiting, pre-resolve symlink/junction/ADS/hardlink path blocking, `.git` and root governance protection, allowlisted tool flag hardening, PATH-only binary resolution, clean subprocess env allowlists, and output secret redaction.
+
+## [0.1.0] - 2026-12-06
+
+### Added
+- Initial public release of `local-agent-gateway-kit`: loopback Starlette/Uvicorn REST task gateway (`/v1/*`, `/jobs`), `session_sync.py` SQLite WAL handoff (`ACTIVE_SESSIONS.md`), `wt.py` worktree manager, `init.py` setup script, Windows/Linux CI, SVG architecture diagram, and English/Chinese READMEs.
+
+[Unreleased]: https://github.com/mingzi206-gh/GemBridge/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/mingzi206-gh/GemBridge/compare/v0.6.2...v0.7.0
+[0.6.2]: https://github.com/mingzi206-gh/GemBridge/compare/v0.6.1...v0.6.2
+[0.6.1]: https://github.com/mingzi206-gh/GemBridge/compare/v0.6.0...v0.6.1
+[0.6.0]: https://github.com/mingzi206-gh/GemBridge/compare/v0.3.2...v0.6.0
+[0.3.2]: https://github.com/mingzi206-gh/GemBridge/compare/v0.3.1...v0.3.2
+[0.3.1]: https://github.com/mingzi206-gh/GemBridge/compare/v0.3.0...v0.3.1
+[0.3.0]: https://github.com/mingzi206-gh/GemBridge/compare/v0.2.0...v0.3.0
+[0.2.0]: https://github.com/mingzi206-gh/GemBridge/compare/v0.1.0...v0.2.0
+[0.1.0]: https://github.com/mingzi206-gh/GemBridge/releases/tag/v0.1.0

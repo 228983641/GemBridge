@@ -33,6 +33,7 @@ import re
 import secrets
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -81,6 +82,7 @@ def _req(
     *,
     token_override: str | None = None,
     extra_headers: dict[str, str] | None = None,
+    timeout: float = 20.0,
 ):
     headers = {"Accept": "application/json"}
     if auth:
@@ -95,7 +97,7 @@ def _req(
     r = urllib.request.Request(url, data=data, headers=headers, method=method)
     opener = _opener_for(url)
     try:
-        with opener.open(r, timeout=20) as resp:
+        with opener.open(r, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
             return resp.status, json.loads(raw), raw
     except urllib.error.HTTPError as e:
@@ -629,13 +631,13 @@ def _check_mcp_and_oauth(base: str, api_token: str, workspace_root: Path) -> tup
     tools = b_l.get("result", {}).get("tools", [])
     tool_names = {t.get("name") for t in tools}
     required_power_tools = {
-        "workspace_spec", "files_list", "files_glob", "files_search", "files_outline",
+        "workspace_spec", "files_list", "files_glob", "files_search", "files_search_batch", "files_outline",
         "files_read", "files_read_batch", "files_read_image",
         "files_patch", "files_write", "files_move", "files_delete",
         "local_http_check", "exec_tool", "job_submit", "job_status", "job_list", "job_cancel",
-        "shell_exec", "proc_manage",
+        "checkpoints_manage", "shell_exec", "proc_manage",
     }
-    if st_l != 200 or len(tools) != 20 or not required_power_tools.issubset(tool_names):
+    if st_l != 200 or len(tools) != 22 or not required_power_tools.issubset(tool_names):
         return False, f"tools_list={st_l} count={len(tools)} names={sorted(tool_names)}"
 
     # Power default: shell_exec works with env isolation & redaction, cwd escape still blocked
@@ -1027,7 +1029,7 @@ def _check_mcp_and_oauth(base: str, api_token: str, workspace_root: Path) -> tup
     if st_out_px != 404:
         return False, f"local_job_output_proxy_404={st_out_px}"
 
-    return True, f"401_15x_no429+meta+dcr+pkce+grace10s+20tools+power_shell+glob+outline+batch+fuzzy409+local_http_put_del+image+move_del+jail+job({jid})"
+    return True, f"401_15x_no429+meta+dcr+pkce+grace10s+22tools+power_shell+glob+outline+batch+fuzzy409+local_http_put_del+image+move_del+jail+job({jid})"
 
 
 def _check_v060_core_features(base: str, api_token: str, workspace_root: Path) -> tuple[bool, str]:
@@ -1244,7 +1246,7 @@ def _check_v060_core_features(base: str, api_token: str, workspace_root: Path) -
 
 
 def _check_local_dashboard_and_pause(base: str, api_token: str, workspace_root: Path, home_dir: Path) -> tuple[bool, str]:
-    """Verify loopback /ui, proxy 404, CSRF, pause 423, folder picker jail, live profile hot-reload (20->18->12->20), RO/RW @mounts, and stdio MCP Hub (direct+catalog+pause)."""
+    """Verify loopback /ui, proxy 404, CSRF, pause 423, folder picker jail, live profile hot-reload (21->19->13->21), RO/RW @mounts, and stdio MCP Hub (direct+catalog+pause)."""
     st_ui, _, html_ui = _http_raw(base, "GET", "/ui")
     if st_ui != 200 or "GemBridge Local Console" not in html_ui or api_token in html_ui:
         return False, f"ui_local={st_ui}"
@@ -1257,7 +1259,7 @@ def _check_local_dashboard_and_pause(base: str, api_token: str, workspace_root: 
 
     st_ov, _, raw_ov = _http_raw(base, "GET", "/_local/api/overview")
     ov_obj = json.loads(raw_ov) if st_ov == 200 else {}
-    if st_ov != 200 or api_token in raw_ov or ov_obj.get("mcp_tools_count") != 20 or ov_obj.get("security_profile") != "power":
+    if st_ov != 200 or api_token in raw_ov or ov_obj.get("mcp_tools_count") != 22 or ov_obj.get("security_profile") != "power":
         return False, f"ui_overview={st_ov} {raw_ov[:180]}"
 
     m_csrf = re.search(r'const UI_CSRF = "([^"]+)"', html_ui)
@@ -1326,27 +1328,27 @@ def _check_local_dashboard_and_pause(base: str, api_token: str, workspace_root: 
     finally:
         (workspace_root / probe_f).unlink(missing_ok=True)
 
-    # Live hot-reload config switching: Power (20) -> Standard (18) -> Read-Only (12) -> Power (20)
+    # Live hot-reload config switching: Power (22) -> Standard (20) -> Read-Only (13) -> Power (22)
     try:
         st_c_std, _ = _ui_post("/_local/api/config", {"security_profile": "standard"})
         _, tl_std = _mcp({"jsonrpc": "2.0", "id": 801, "method": "tools/list", "params": {}})
         std_tools = len((tl_std.get("result") or {}).get("tools") or [])
         st_sh_std, _, _ = _req(base, api_token, "POST", "/v1/shell", {"command": "echo no"})
         st_ag_std, _, _ = _req(base, api_token, "POST", "/v1/files/write", {"path": "AGENTS.md", "content": "x", "overwrite": True})
-        if st_c_std != 200 or std_tools != 18 or st_sh_std != 403 or st_ag_std != 403:
+        if st_c_std != 200 or std_tools != 20 or st_sh_std != 403 or st_ag_std != 403:
             return False, f"hot_std cfg={st_c_std} tools={std_tools} sh={st_sh_std} agents={st_ag_std}"
 
         st_c_ro, _ = _ui_post("/_local/api/config", {"security_profile": "readonly"})
         _, tl_ro = _mcp({"jsonrpc": "2.0", "id": 802, "method": "tools/list", "params": {}})
         ro_tools = len((tl_ro.get("result") or {}).get("tools") or [])
         st_w_ro, _, _ = _req(base, api_token, "POST", "/v1/files/write", {"path": "_ro_no.txt", "content": "x"})
-        if st_c_ro != 200 or ro_tools != 12 or st_w_ro != 403:
+        if st_c_ro != 200 or ro_tools != 13 or st_w_ro != 403:
             return False, f"hot_ro cfg={st_c_ro} tools={ro_tools} w={st_w_ro}"
 
         st_c_pow, _ = _ui_post("/_local/api/config", {"security_profile": "power"})
         _, tl_pow = _mcp({"jsonrpc": "2.0", "id": 803, "method": "tools/list", "params": {}})
         pow_tools = len((tl_pow.get("result") or {}).get("tools") or [])
-        if st_c_pow != 200 or pow_tools != 20:
+        if st_c_pow != 200 or pow_tools != 22:
             return False, f"hot_pow cfg={st_c_pow} tools={pow_tools}"
     finally:
         _ui_post("/_local/api/config", {"security_profile": "power"})
@@ -1475,13 +1477,13 @@ def _check_local_dashboard_and_pause(base: str, api_token: str, workspace_root: 
 
             st_hd, _ = _ui_post("/_local/api/hub/mockhub/delete", {})
             _, tl_post = _mcp({"jsonrpc": "2.0", "id": 857, "method": "tools/list", "params": {}})
-            if st_hd != 200 or len((tl_post.get("result") or {}).get("tools") or []) != 20:
+            if st_hd != 200 or len((tl_post.get("result") or {}).get("tools") or []) != 22:
                 return False, f"hub_delete={st_hd} tools={len((tl_post.get('result') or {}).get('tools') or [])}"
         finally:
             _ui_post("/_local/api/pause", {"paused": False})
             _ui_post("/_local/api/hub/mockhub/delete", {})
 
-    return True, "local_200+proxy_404+csrf_403+fp_jail+pause_423+hot_20_18_12_20+ro_rw_mount+hub_direct_catalog_pause"
+    return True, "local_200+proxy_404+csrf_403+fp_jail+pause_423+hot_22_20_13_22+ro_rw_mount+hub_direct_catalog_pause"
 
 
 def _check_readonly_and_extra_roots(workspace_root: Path) -> tuple[bool, str]:
@@ -1592,10 +1594,10 @@ def _check_readonly_and_extra_roots(workspace_root: Path) -> tuple[bool, str]:
                 headers={"Content-Type": "application/json", "Authorization": f"Bearer {tok}"},
             )
             tnames = {t.get("name") for t in json.loads(raw_tl).get("result", {}).get("tools", [])}
-            if st_tl != 200 or len(tnames) != 12 or bool(tnames & {"files_write", "files_patch", "files_delete", "shell_exec", "job_submit"}):
+            if st_tl != 200 or len(tnames) != 13 or "files_search_batch" not in tnames or bool(tnames & {"files_write", "files_patch", "files_delete", "shell_exec", "job_submit", "desktop_handoff"}):
                 return False, f"ro_mcp_tools={len(tnames)} {sorted(tnames)}"
 
-            return True, "ro_spec+403_writes+git_status_200+12_ro_tools+extra_mount_docs_jailed"
+            return True, "ro_spec+403_writes+git_status_200+13_ro_tools+extra_mount_docs_jailed"
         finally:
             if proc is not None:
                 if os.name == "nt":
@@ -1610,7 +1612,7 @@ def _check_readonly_and_extra_roots(workspace_root: Path) -> tuple[bool, str]:
 
 
 def _check_standard_mode(workspace_root: Path) -> tuple[bool, str]:
-    """Verify explicit TASK_GATEWAY_SECURITY_PROFILE=standard (18 tools, shell 403, AGENTS.md protected 403, git push 403)."""
+    """Verify explicit TASK_GATEWAY_SECURITY_PROFILE=standard (19 tools, shell 403, AGENTS.md protected 403, git push 403)."""
     with tempfile.TemporaryDirectory(prefix="lagk_std_mode_") as td:
         home = Path(td) / "home"
         (home / "state").mkdir(parents=True, exist_ok=True)
@@ -1684,12 +1686,14 @@ def _check_standard_mode(workspace_root: Path) -> tuple[bool, str]:
                 or st_ag != 403
                 or st_gp != 403
                 or st_tl != 200
-                or len(tnames) != 18
+                or len(tnames) != 20
+                or "files_search_batch" not in tnames
+                or "checkpoints_manage" not in tnames
                 or "shell_exec" in tnames
                 or "proc_manage" in tnames
             ):
                 return False, f"std spec={spec_b.get('security_profile')} sh={st_sh} jsh={st_jsh} ag={st_ag} push={st_gp} tools={len(tnames)}"
-            return True, "standard_18_tools+shell_403+agents_403+git_push_403"
+            return True, "standard_20_tools+shell_403+agents_403+git_push_403"
         finally:
             if proc is not None:
                 if os.name == "nt":
@@ -1890,7 +1894,7 @@ def _check_opt_in_shell_mode(workspace_root: Path) -> tuple[bool, str]:
             tools = b_l.get("result", {}).get("tools", [])
             tmap = {t.get("name"): t for t in tools}
             job_enum = ((tmap.get("job_submit") or {}).get("inputSchema") or {}).get("properties", {}).get("tool", {}).get("enum", [])
-            if st_l != 200 or len(tools) != 20 or "shell_exec" not in tmap or "proc_manage" not in tmap or "shell" not in job_enum:
+            if st_l != 200 or len(tools) != 22 or "files_search_batch" not in tmap or "checkpoints_manage" not in tmap or "shell_exec" not in tmap or "proc_manage" not in tmap or "shell" not in job_enum:
                 return False, f"tools_list={st_l} count={len(tools)} job_enum={job_enum}"
 
             # Sync shell_exec + env isolation + secret redaction
@@ -1944,7 +1948,7 @@ def _check_opt_in_shell_mode(workspace_root: Path) -> tuple[bool, str]:
             if jobj.get("status") != "succeeded" or "LIVE_CHUNK_1" not in out_final or "LIVE_CHUNK_2" not in out_final or not saw_live_chunk:
                 return False, f"async_shell_status={jobj} saw_live_chunk={saw_live_chunk}"
 
-            return True, f"spec+consent+20tools+env_clean+redact+cwd_jail+live_stream({saw_live_chunk})+job({jid})"
+            return True, f"spec+consent+22tools+env_clean+redact+cwd_jail+live_stream({saw_live_chunk})+job({jid})"
         finally:
             if proc is not None:
                 if os.name == "nt":
@@ -1956,6 +1960,531 @@ def _check_opt_in_shell_mode(workspace_root: Path) -> tuple[bool, str]:
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait(timeout=3)
+
+
+def _check_ui_inline_js_node(base: str) -> tuple[bool, str]:
+    """Extract all <script> blocks from GET /ui and verify syntax via `node --check` (graceful skip if node absent)."""
+    st_ui, hdr_ui, html_ui = _http_raw(base, "GET", "/ui")
+    if st_ui != 200 or not html_ui:
+        return False, f"get_ui={st_ui}"
+    csp = hdr_ui.get("content-security-policy", "")
+    m_nonce = re.search(r"script-src[^;]*'nonce-([^']+)'", csp)
+    if not m_nonce or "'unsafe-inline'" in (re.search(r"script-src\s+([^;]+)", csp) or [""])[0]:
+        return False, f"bad_csp={csp[:160]}"
+    nonce = m_nonce.group(1)
+    script_tags = re.findall(r"<script\b([^>]*)>", html_ui, flags=re.IGNORECASE)
+    if len(script_tags) < 2 or any(f'nonce="{nonce}"' not in attrs for attrs in script_tags):
+        return False, f"script_nonce_mismatch count={len(script_tags)}"
+
+    node = shutil.which("node")
+    if not node:
+        return True, f"csp_nonce_ok({len(script_tags)}_tags)+node_check_skipped(no_node)"
+    blocks = re.findall(r"<script\b[^>]*>([\s\S]*?)</script>", html_ui, flags=re.IGNORECASE)
+    if not blocks:
+        return False, "no_script_blocks"
+    with tempfile.TemporaryDirectory(prefix="lagk_ui_js_") as td:
+        for idx, code in enumerate(blocks):
+            tmp_js = Path(td) / f"ui_block_{idx}.js"
+            tmp_js.write_text(code, encoding="utf-8")
+            res = subprocess.run(
+                [node, "--check", str(tmp_js)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=10,
+                creationflags=CREATE_NO_WINDOW,
+            )
+            if res.returncode != 0:
+                return False, f"block_{idx}_syntax_error: {(res.stderr or res.stdout).strip()[:200]}"
+    return True, f"csp_nonce_ok+node_check_ok({len(blocks)}_blocks)"
+
+
+def _check_wave2_e2e(
+    base: str,
+    api_token: str,
+    workspace_root: Path,
+    home_dir: Path,
+    env_file: Path,
+) -> tuple[bool, str]:
+    """Verify Wave 2 web-speed, security hardening, pairing code, desktop handoff, presets, and SSE DELETE cleanup."""
+    st_ui, _, html_ui = _http_raw(base, "GET", "/ui")
+    m_csrf = re.search(r'const UI_CSRF = "([^"]+)"', html_ui)
+    if st_ui != 200 or not m_csrf:
+        return False, f"ui_csrf_fetch={st_ui}"
+    ui_csrf = m_csrf.group(1)
+
+    def _ui_post(path: str, payload: dict) -> tuple[int, dict]:
+        st, _, raw = _http_raw(
+            base,
+            "POST",
+            path,
+            body_bytes=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Origin": base, "X-GemBridge-UI-CSRF": ui_csrf},
+            timeout=20.0,
+        )
+        try:
+            return st, json.loads(raw) if raw.strip() else {}
+        except Exception:
+            return st, {"raw": raw}
+
+    def _mcp(payload: dict, *, sid: str = "") -> tuple[int, dict[str, str], dict]:
+        hdrs = {"Content-Type": "application/json", "Authorization": f"Bearer {api_token}"}
+        if sid:
+            hdrs["Mcp-Session-Id"] = sid
+        st, h, raw = _http_raw(base, "POST", "/mcp", body_bytes=json.dumps(payload).encode("utf-8"), headers=hdrs, timeout=30.0)
+        try:
+            parsed = json.loads(raw) if raw.strip() else {}
+        except Exception:
+            parsed = {"raw": raw}
+        return st, h, parsed
+
+    # 1. search_batch + files_search (output_mode, context_lines, single-file :80: non-drop) + files_read(line_numbers=True)
+    colon_file = workspace_root / "_lagk_colon80.txt"
+    outline_file = workspace_root / "_lagk_w2_outline.py"
+    try:
+        colon_file.write_text(
+            "header_line=0\n"
+            "addr=127.0.0.1:80:ok\n"
+            ".env:80:keep_me\n"
+            "footer_line=9\n",
+            encoding="utf-8",
+        )
+        outline_file.write_text("def wave2_probe_fn():\n    return 42\n", encoding="utf-8")
+
+        st_sb, sb_b, _ = _req(
+            base,
+            api_token,
+            "POST",
+            "/v1/files/search_batch",
+            {
+                "queries": [
+                    {"type": "search", "pattern": "http://example.com", "path": "."},
+                    {"type": "glob", "pattern": "**/*.txt", "path": "."},
+                    {"type": "outline", "path": outline_file.name},
+                ]
+            },
+        )
+        sb_res = sb_b.get("results") or []
+        if st_sb != 200 or len(sb_res) != 3 or not all(isinstance(r, dict) and r.get("ok") is True for r in sb_res):
+            return False, f"search_batch st={st_sb} body={sb_b}"
+
+        st_fwm, fwm_b, fwm_raw = _req(
+            base,
+            api_token,
+            "POST",
+            "/v1/files/search",
+            {"pattern": "http://example.com", "path": ".", "output_mode": "files_with_matches"},
+        )
+        st_cnt, cnt_b, cnt_raw = _req(
+            base,
+            api_token,
+            "POST",
+            "/v1/files/search",
+            {"pattern": "http://example.com", "path": ".", "output_mode": "count"},
+        )
+        st_ctx, ctx_b, ctx_raw = _req(
+            base,
+            api_token,
+            "POST",
+            "/v1/files/search",
+            {"pattern": "127.0.0.1:80:ok", "path": colon_file.name, "context_lines": 1},
+        )
+        st_c80, c80_b, c80_raw = _req(
+            base,
+            api_token,
+            "POST",
+            "/v1/files/search",
+            {"pattern": ":80:", "path": colon_file.name},
+        )
+        if (
+            st_fwm != 200
+            or "sample-repo/hello.txt" not in fwm_raw
+            or st_cnt != 200
+            or cnt_b.get("count", 0) < 1
+            or st_ctx != 200
+            or "header_line=0" not in ctx_raw
+            or st_c80 != 200
+            or c80_b.get("count", 0) < 2
+            or "127.0.0.1:80:ok" not in c80_raw
+            or ".env:80:keep_me" not in c80_raw
+        ):
+            return False, f"search_modes fwm={st_fwm} cnt={st_cnt} ctx={st_ctx}({ctx_raw[:100]}) c80={st_c80}({c80_b})"
+
+        st_ln, ln_b, _ = _req(
+            base,
+            api_token,
+            "POST",
+            "/v1/files/read",
+            {"path": colon_file.name, "start_line": 1, "end_line": 4, "line_numbers": True},
+        )
+        ln_content = str(ln_b.get("content") or "")
+        if st_ln != 200 or "L1: header_line=0" not in ln_content or "L2: addr=127.0.0.1:80:ok" not in ln_content:
+            return False, f"read_line_numbers st={st_ln} content={ln_content[:140]!r}"
+    finally:
+        colon_file.unlink(missing_ok=True)
+        outline_file.unlink(missing_ok=True)
+
+    # 2. GET /v1/spec?include=tree,git,runtime,ports,hub (and BIND_PORT excluded from ports)
+    gw_port = int(urlparse(base).port or 8787)
+    st_inc, inc_b, _ = _req(base, api_token, "GET", "/v1/spec?include=tree,git,runtime,ports,hub")
+    ports_sec = inc_b.get("ports") or {}
+    port_nums = [p.get("port") for p in (ports_sec.get("ports") or []) if isinstance(p, dict)]
+    if (
+        st_inc != 200
+        or not all(k in inc_b for k in ("tree", "git", "runtime", "ports", "hub"))
+        or gw_port in port_nums
+    ):
+        return False, f"spec_include st={st_inc} keys={sorted(inc_b.keys())} gw_port={gw_port} ports={port_nums}"
+
+    # 3. Pure Start-Sleep/sleep -> 400 sleep_rejected, while compound sleep + cmd succeeds
+    pure_sleep = "Start-Sleep -Seconds 3" if os.name == "nt" else "sleep 3"
+    comp_sleep = "Start-Sleep -Seconds 1; Write-Output SLEEP_COMPOUND_OK" if os.name == "nt" else "sleep 0.1; echo SLEEP_COMPOUND_OK"
+    st_psl, psl_b, _ = _req(base, api_token, "POST", "/v1/shell", {"command": pure_sleep})
+    st_csl, csl_b, _ = _req(base, api_token, "POST", "/v1/shell", {"command": comp_sleep})
+    if (
+        st_psl != 400
+        or psl_b.get("code") != "sleep_rejected"
+        or st_csl != 200
+        or "SLEEP_COMPOUND_OK" not in str(csl_b.get("stdout") or "")
+    ):
+        return False, f"sleep_guard pure={st_psl}/{psl_b} comp={st_csl}/{csl_b}"
+
+    # 4. Event-driven job_submit(wait_sec=25) + job_status stdout_offset delta logs
+    t_j0 = time.monotonic()
+    st_j25, j25_b, _ = _req(
+        base,
+        api_token,
+        "POST",
+        "/jobs",
+        {"tool": "session_sync", "args": ["list", "--json"], "wait_sec": 25},
+        timeout=30.0,
+    )
+    dt_j25 = time.monotonic() - t_j0
+    if st_j25 != 200 or j25_b.get("status") != "succeeded" or dt_j25 > 8.0:
+        return False, f"job_wait25 st={st_j25} dt={dt_j25:.2f}s body={j25_b}"
+
+    delta_snip = "import time; print('DELTA_ONE', flush=True); time.sleep(0.7); print('DELTA_TWO', flush=True)"
+    delta_cmd = f'& "{sys.executable}" -u -c "{delta_snip}"' if os.name == "nt" else f'"{sys.executable}" -u -c "{delta_snip}"'
+    st_dj, dj_b, _ = _req(base, api_token, "POST", "/jobs", {"tool": "shell", "args": [delta_cmd], "cwd": "."})
+    djid = str(dj_b.get("job_id") or "")
+    if st_dj != 202 or not djid:
+        return False, f"delta_job_submit st={st_dj} body={dj_b}"
+    first_off = 0
+    saw_first = False
+    for _ in range(25):
+        st_p1, p1_b, _ = _req(base, api_token, "GET", f"/jobs/{djid}?stdout_offset=0")
+        j1 = p1_b.get("job") or {}
+        if st_p1 == 200 and "DELTA_ONE" in str(j1.get("stdout") or ""):
+            first_off = int(j1.get("stdout_next_offset") or 0)
+            saw_first = True
+            break
+        if j1.get("status") in ("succeeded", "failed", "timed_out", "cancelled"):
+            break
+        time.sleep(0.1)
+    st_p2, p2_b, _ = _req(base, api_token, "GET", f"/jobs/{djid}?wait_sec=25&stdout_offset={first_off}", timeout=30.0)
+    j2 = p2_b.get("job") or {}
+    delta_tail = str(j2.get("stdout") or "")
+    if (
+        st_p2 != 200
+        or j2.get("status") != "succeeded"
+        or "DELTA_TWO" not in delta_tail
+        or (saw_first and first_off > 0 and "DELTA_ONE" in delta_tail)
+        or int(j2.get("stdout_next_offset") or 0) != int(j2.get("stdout_total_len") or -1)
+    ):
+        return False, f"job_delta st={st_p2} off={first_off} saw1={saw_first} tail={delta_tail!r} job={j2}"
+
+    # 5. files_patch_multi mid-write rollback test (real read-only target/dir write failure restores file #1 byte-for-byte)
+    rb_a = workspace_root / "_lagk_rb_a.txt"
+    rb_dir = workspace_root / "_lagk_rb_dir"
+    rb_b = rb_dir / "_lagk_rb_b.txt"
+    is_posix_root = hasattr(os, "geteuid") and os.geteuid() == 0
+    try:
+        rb_dir.mkdir(exist_ok=True)
+        rb_a.write_text("rb_alpha_orig\n", encoding="utf-8")
+        rb_b.write_text("rb_beta_orig\n", encoding="utf-8")
+        if not is_posix_root:
+            if os.name == "nt":
+                os.chmod(rb_b, stat.S_IREAD)
+            else:
+                os.chmod(rb_dir, 0o555)
+            st_rb, rb_body, _ = _req(
+                base,
+                api_token,
+                "POST",
+                "/v1/files/patch_multi",
+                {
+                    "files": [
+                        {"path": rb_a.name, "edits": [{"target": "rb_alpha_orig", "replacement": "rb_alpha_MUTATED"}]},
+                        {"path": f"{rb_dir.name}/{rb_b.name}", "edits": [{"target": "rb_beta_orig", "replacement": "rb_beta_MUTATED"}]},
+                    ]
+                },
+            )
+            if (
+                st_rb != 500
+                or rb_a.read_text(encoding="utf-8") != "rb_alpha_orig\n"
+                or rb_a.name not in (rb_body.get("rolled_back") or [])
+            ):
+                return False, f"patch_multi_rollback st={st_rb} body={rb_body} a_content={rb_a.read_text(encoding='utf-8')!r}"
+    finally:
+        try:
+            if os.name == "nt" and rb_b.exists():
+                os.chmod(rb_b, stat.S_IWRITE | stat.S_IREAD)
+            elif rb_dir.exists():
+                os.chmod(rb_dir, 0o755)
+        except OSError:
+            pass
+        rb_a.unlink(missing_ok=True)
+        shutil.rmtree(rb_dir, ignore_errors=True)
+
+    # 6. files_move rejects directory containing .env / .git
+    mv_sens_env = workspace_root / "_lagk_mv_sens_env"
+    mv_sens_git = workspace_root / "_lagk_mv_sens_git"
+    try:
+        mv_sens_env.mkdir(exist_ok=True)
+        (mv_sens_env / ".env").write_text("SECRET=1\n", encoding="utf-8")
+        (mv_sens_git / ".git").mkdir(parents=True, exist_ok=True)
+        (mv_sens_git / ".git" / "config").write_text("[core]\n", encoding="utf-8")
+        st_mve, _, _ = _req(base, api_token, "POST", "/v1/files/move", {"src": mv_sens_env.name, "dst": "_lagk_mv_dst_env"})
+        st_mvg, _, _ = _req(base, api_token, "POST", "/v1/files/move", {"src": mv_sens_git.name, "dst": "_lagk_mv_dst_git"})
+        if st_mve != 403 or st_mvg != 403 or not mv_sens_env.exists() or not mv_sens_git.exists():
+            return False, f"files_move_sensitive env={st_mve} git={st_mvg}"
+    finally:
+        shutil.rmtree(mv_sens_env, ignore_errors=True)
+        shutil.rmtree(mv_sens_git, ignore_errors=True)
+
+    # 7. Destructive git push refspecs/flags blocked (403) in Power mode
+    for gp_args in (
+        ["push", "origin", ":main"],
+        ["push", "-d", "origin", "main"],
+        ["push", "--mirror"],
+    ):
+        st_gp, _, _ = _req(base, api_token, "POST", "/v1/exec", {"tool": "git", "args": gp_args, "cwd": "sample-repo"})
+        if st_gp != 403:
+            return False, f"git_push_destructive_not_403 args={gp_args} st={st_gp}"
+
+    # 8. Disabling allow_broad_roots rejects/prunes broad roots
+    user_home_str = str(Path.home().resolve())
+    try:
+        st_br_deny, _ = _ui_post(
+            "/_local/api/config",
+            {"allow_broad_roots": False, "extra_mounts": [{"alias": "homebroad", "path": user_home_str, "mode": "ro"}]},
+        )
+        st_br_on, _ = _ui_post(
+            "/_local/api/config",
+            {"allow_broad_roots": True, "extra_mounts": [{"alias": "homebroad", "path": user_home_str, "mode": "ro"}]},
+        )
+        st_br_off, _ = _ui_post("/_local/api/config", {"allow_broad_roots": False})
+        _, _, raw_ov_br = _http_raw(base, "GET", "/_local/api/overview")
+        ov_br = json.loads(raw_ov_br) if raw_ov_br.strip() else {}
+        aliases_after = [m.get("alias") for m in (ov_br.get("extra_mounts") or []) if isinstance(m, dict)]
+        if st_br_deny not in (400, 403) or st_br_on != 200 or st_br_off != 200 or "homebroad" in aliases_after:
+            return False, f"broad_roots_prune deny={st_br_deny} on={st_br_on} off={st_br_off} aliases={aliases_after}"
+    finally:
+        _ui_post("/_local/api/config", {"allow_broad_roots": False, "extra_mounts": []})
+
+    # 9. POST /_local/api/runtime-url hot-updates mcp_url with persist=False WITHOUT writing gateway.env
+    ephem_url = "https://ephemeral-verify.trycloudflare.com"
+    try:
+        st_ru, ru_b = _ui_post("/_local/api/runtime-url", {"public_url": ephem_url, "persist": False})
+        _, _, raw_ov_ru = _http_raw(base, "GET", "/_local/api/overview")
+        ov_ru = json.loads(raw_ov_ru) if raw_ov_ru.strip() else {}
+        env_text_ru = env_file.read_text(encoding="utf-8") if env_file.is_file() else ""
+        if (
+            st_ru != 200
+            or ru_b.get("mcp_url") != f"{ephem_url}/mcp"
+            or ov_ru.get("mcp_url") != f"{ephem_url}/mcp"
+            or ephem_url in env_text_ru
+        ):
+            return False, f"runtime_url st={st_ru} ru={ru_b} ov_mcp={ov_ru.get('mcp_url')} in_env={ephem_url in env_text_ru}"
+    finally:
+        _ui_post("/_local/api/runtime-url", {"public_url": "", "persist": False})
+
+    # 10. POST /_local/api/oauth/pairing-code -> 1-shot XXXX-XXXX accepted on /oauth/authorize POST, 2nd reuse rejected!
+    st_pc, pc_b = _ui_post("/_local/api/oauth/pairing-code", {})
+    pcode = str(pc_b.get("code") or "")
+    if st_pc != 200 or not re.fullmatch(r"[A-Z0-9]{4}-[A-Z0-9]{4}", pcode):
+        return False, f"pairing_code_create st={st_pc} body={pc_b}"
+
+    cb_uri = "https://pair-client.example/cb"
+    st_pdcr, _, raw_pdcr = _http_raw(
+        base,
+        "POST",
+        "/oauth/register",
+        body_bytes=json.dumps({"client_name": "PairVerifyClient", "redirect_uris": [cb_uri]}).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    if st_pdcr != 201:
+        return False, f"pair_dcr={st_pdcr}"
+    p_cid = json.loads(raw_pdcr)["client_id"]
+    p_ver = secrets.token_urlsafe(40)
+    p_chal = base64.urlsafe_b64encode(hashlib.sha256(p_ver.encode("ascii")).digest()).rstrip(b"=").decode("ascii")
+
+    def _pair_post(st_val: str) -> int:
+        q = urlencode(
+            {
+                "response_type": "code",
+                "client_id": p_cid,
+                "redirect_uri": cb_uri,
+                "code_challenge": p_chal,
+                "code_challenge_method": "S256",
+                "state": st_val,
+                "scope": "mcp:tools",
+            }
+        )
+        stg, _, hg = _http_raw(base, "GET", f"/oauth/authorize?{q}")
+        mc = re.search(r'name="csrf"\s+value="([^"]+)"', hg)
+        if stg != 200 or not mc:
+            return 500
+        form_b = urlencode(
+            {
+                "csrf": mc.group(1),
+                "response_type": "code",
+                "client_id": p_cid,
+                "redirect_uri": cb_uri,
+                "code_challenge": p_chal,
+                "code_challenge_method": "S256",
+                "state": st_val,
+                "scope": "mcp:tools",
+                "gateway_token": pcode,
+                "decision": "approve",
+            }
+        ).encode("utf-8")
+        stp, _, _ = _http_raw(
+            base,
+            "POST",
+            "/oauth/authorize",
+            body_bytes=form_b,
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        return stp
+
+    st_pair1 = _pair_post("pair_st_1")
+    st_pair2 = _pair_post("pair_st_2")
+    if st_pair1 != 302 or st_pair2 != 401:
+        return False, f"pairing_code_use first={st_pair1} second={st_pair2}"
+
+    # 11. Desktop Handoff 403 default -> toggle ON exposes desktop_handoff (23 tools) while clipboard_read stays 403 -> restore OFF (22 tools)
+    try:
+        st_dh0, _, _ = _req(base, api_token, "POST", "/v1/desktop/handoff", {"action": "open_url", "url": "https://example.com"})
+        st_dh_on, _ = _ui_post("/_local/api/config", {"allow_desktop_handoff": True, "allow_clipboard_read": False})
+        _, _, tl_dh = _mcp({"jsonrpc": "2.0", "id": 910, "method": "tools/list", "params": {}})
+        dh_names = {t.get("name") for t in ((tl_dh.get("result") or {}).get("tools") or [])}
+        st_cr0, _, _ = _req(base, api_token, "POST", "/v1/desktop/handoff", {"action": "clipboard_read"})
+        st_dh_off, _ = _ui_post("/_local/api/config", {"allow_desktop_handoff": False, "allow_clipboard_read": False})
+        _, _, tl_off = _mcp({"jsonrpc": "2.0", "id": 911, "method": "tools/list", "params": {}})
+        off_names = {t.get("name") for t in ((tl_off.get("result") or {}).get("tools") or [])}
+        if (
+            st_dh0 != 403
+            or st_dh_on != 200
+            or "desktop_handoff" not in dh_names
+            or len(dh_names) != 23
+            or st_cr0 != 403
+            or st_dh_off != 200
+            or "desktop_handoff" in off_names
+            or len(off_names) != 22
+        ):
+            return False, f"desktop_handoff dh0={st_dh0} on={st_dh_on} n_on={len(dh_names)} cr0={st_cr0} off={st_dh_off} n_off={len(off_names)}"
+    finally:
+        _ui_post("/_local/api/config", {"allow_desktop_handoff": False, "allow_clipboard_read": False})
+
+    # 11b. MCP checkpoints_manage (list -> diff -> restore) + files_search_batch glob default cap (30)
+    cp_probe = workspace_root / "_lagk_mcp_cp_probe.txt"
+    glob_dir = workspace_root / "_lagk_glob_cap_dir"
+    try:
+        cp_probe.write_text("before_mcp_cp\n", encoding="utf-8")
+        st_cpw, cpw_b, _ = _req(base, api_token, "POST", "/v1/files/write", {"path": cp_probe.name, "content": "after_mcp_cp\n", "overwrite": True})
+        cp_id_mcp = str(cpw_b.get("checkpoint_id") or "")
+        st_cpl, _, cpl_b = _mcp({"jsonrpc": "2.0", "id": 912, "method": "tools/call", "params": {"name": "checkpoints_manage", "arguments": {"action": "list", "limit": 10}}})
+        st_cpd, _, cpd_b = _mcp({"jsonrpc": "2.0", "id": 913, "method": "tools/call", "params": {"name": "checkpoints_manage", "arguments": {"action": "diff", "cp_id": cp_id_mcp}}})
+        st_cpr, _, cpr_b = _mcp({"jsonrpc": "2.0", "id": 914, "method": "tools/call", "params": {"name": "checkpoints_manage", "arguments": {"action": "restore", "cp_id": cp_id_mcp}}})
+        restored_txt = cp_probe.read_text(encoding="utf-8") if cp_probe.exists() else ""
+        if (
+            st_cpw != 200
+            or not cp_id_mcp
+            or st_cpl != 200
+            or (cpl_b.get("result") or {}).get("isError") is True
+            or st_cpd != 200
+            or (cpd_b.get("result") or {}).get("isError") is True
+            or st_cpr != 200
+            or (cpr_b.get("result") or {}).get("isError") is True
+            or restored_txt != "before_mcp_cp\n"
+        ):
+            return False, f"mcp_checkpoints cp={cp_id_mcp} l={st_cpl} d={st_cpd} r={st_cpr} txt={restored_txt!r}"
+
+        glob_dir.mkdir(exist_ok=True)
+        for i in range(40):
+            (glob_dir / f"f_{i:02d}.txt").write_text("x\n", encoding="utf-8")
+        st_g30, g30_b, _ = _req(base, api_token, "POST", "/v1/files/search_batch", {"queries": [{"type": "glob", "pattern": "*.txt", "path": glob_dir.name}]})
+        g30_res = (g30_b.get("results") or [{}])[0]
+        if st_g30 != 200 or g30_res.get("count") != 30 or g30_res.get("truncated") is not True:
+            return False, f"search_batch_glob_default_30 st={st_g30} res={g30_res}"
+    finally:
+        cp_probe.unlink(missing_ok=True)
+        shutil.rmtree(glob_dir, ignore_errors=True)
+
+    # 12. GET /_local/api/hub/presets (5 presets) + invalid hub/batch & hub/{bad}/delete -> 400 (never 500)
+    st_pr, _, raw_pr = _http_raw(base, "GET", "/_local/api/hub/presets")
+    pr_obj = json.loads(raw_pr) if st_pr == 200 else {}
+    pr_ids = {p.get("id") for p in (pr_obj.get("presets") or []) if isinstance(p, dict)}
+    expected_presets = {"chrome-devtools", "playwright", "context7", "memory", "sequential-thinking"}
+    st_hb_bad, _ = _ui_post("/_local/api/hub/batch", {"action": "invalid_action_xyz", "names": ["x"]})
+    st_hd_bad, _ = _ui_post("/_local/api/hub/bad!name/delete", {})
+    st_hr_bad, _ = _ui_post("/_local/api/hub/bad!name/refresh", {})
+    if st_pr != 200 or pr_ids != expected_presets or st_hb_bad != 400 or st_hd_bad != 400 or st_hr_bad != 400:
+        return False, f"hub_presets_and_400 pr={st_pr}/{sorted(pr_ids)} batch={st_hb_bad} del={st_hd_bad} ref={st_hr_bad}"
+
+    # 13. DELETE /mcp closes SSE stream cleanly without leaking notify_hub slots
+    st_mi, hdr_mi, _ = _mcp({"jsonrpc": "2.0", "id": 920, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}})
+    sse_sid = hdr_mi.get("mcp-session-id", "")
+    if st_mi != 200 or not sse_sid:
+        return False, f"sse_init={st_mi} sid={sse_sid}"
+
+    sse_opened = threading.Event()
+    sse_closed = threading.Event()
+    sse_status = {"code": 0, "err": ""}
+
+    def _sse_reader() -> None:
+        req = urllib.request.Request(
+            base + "/mcp",
+            headers={
+                "Accept": "text/event-stream",
+                "Authorization": f"Bearer {api_token}",
+                "Mcp-Session-Id": sse_sid,
+            },
+            method="GET",
+        )
+        try:
+            with _LOOPBACK_OPENER.open(req, timeout=8.0) as resp:
+                sse_status["code"] = resp.status
+                sse_opened.set()
+                while True:
+                    chunk = resp.readline()
+                    if not chunk:
+                        break
+        except Exception as exc:
+            sse_status["err"] = str(exc)
+            sse_opened.set()
+        finally:
+            sse_closed.set()
+
+    sse_th = threading.Thread(target=_sse_reader, daemon=True)
+    sse_th.start()
+    if not sse_opened.wait(timeout=4.0) or sse_status["code"] != 200:
+        return False, f"sse_open failed status={sse_status}"
+
+    st_del, _, raw_del = _http_raw(
+        base,
+        "DELETE",
+        "/mcp",
+        headers={"Authorization": f"Bearer {api_token}", "Mcp-Session-Id": sse_sid},
+    )
+    del_obj = json.loads(raw_del) if raw_del.strip() else {}
+    closed_cleanly = sse_closed.wait(timeout=4.0)
+    if st_del != 200 or del_obj.get("closed_streams") != 1 or not closed_cleanly:
+        return False, f"sse_delete st={st_del} body={del_obj} closed={closed_cleanly} sse={sse_status}"
+
+    return True, "search_batch+modes+c80+ln+spec_inc+sleep400+job_wait25_delta+patch_rb+mv_sens+git_push+broad_prune+rt_url+pair1shot+desktop403+5presets_400+sse_del"
 
 
 def _check_rg_shim(shim_exe: Path) -> tuple[bool, str]:
@@ -2344,6 +2873,10 @@ def main(argv: list[str] | None = None) -> None:
             check("readonly_audit_and_extra_roots_e2e", ok_ro, detail_ro)
             ok_setup, detail_setup = _check_setup_onboarding_e2e(workspace_root)
             check("setup_onboarding_503_to_200_e2e", ok_setup, detail_setup)
+            ok_w2, detail_w2 = _check_wave2_e2e(base, token, workspace_root, home_dir, env_file)
+            check("wave2_speed_security_pairing_desktop_presets_sse_e2e", ok_w2, detail_w2)
+            ok_uijs, detail_uijs = _check_ui_inline_js_node(base)
+            check("ui_inline_js_csp_and_node_check", ok_uijs, detail_uijs)
 
         # --- 8. Rightmost XFF spoof 429 + throttled valid-token recovery ---
         test_client_ip = "203.0.113.9"

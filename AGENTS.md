@@ -2,44 +2,81 @@
 
 If a user asked you (Antigravity, Claude Code, Codex, Cursor, or another coding agent) to install or configure `GemBridge` on their machine, follow these rules strictly.
 
-## 1. STOP and Ask Which Folder to Expose FIRST (Mandatory)
+## 1. STOP and Ask Which Folder & Profile FIRST (Mandatory)
 
-Before running `python init.py`, **always ask the user which local code folder (`--workspace`) this gateway should act on**. Never guess the folder, and never point `--workspace` at `GemBridge` itself, the filesystem root (`/` or `C:\`), the user's home directory (`~`), or `Desktop`.
+Before initializing or launching GemBridge, **always ask the user**:
+1. **Which local code folder (`--workspace`) to expose**. Never guess the folder, and never point `--workspace` at `GemBridge` itself, a filesystem root (`/` or `C:\`), the user's home directory (`~`), or `Desktop`.
+2. **Which security profile they want**:
 
-Present the two choices concisely:
-- **Single project folder (strictest isolation)**: e.g. `D:\Projects\my-app` or `~/code/my-app` — the gateway only accesses this one repository (`wt.py` places worktrees under `.worktrees/`).
-- **Multi-project parent folder (manage several repos at once)**: e.g. `D:\Projects` or `~/code` — one gateway covers every project subfolder inside it.
+| Profile | CLI Flag / Env | Scope & Capabilities |
+| :--- | :--- | :--- |
+| **`power`** *(default since v0.6.0)* | *(default)* / `TASK_GATEWAY_SECURITY_PROFILE=power` | Full workspace file operations, 10 allowlisted dev tools, workspace-jailed `shell_exec`, persistent background processes (`proc_manage`), guarded `git push` (protected branches, force-push, `--mirror`, and remote branch deletion blocked), automatic pre-mutation file checkpoints (`checkpoints_manage`), root `AGENTS.md` editable (22 native MCP tools). |
+| **`standard`** | `--standard` / `TASK_GATEWAY_ALLOW_SHELL=0` | Workspace file edits and 10 allowlisted dev tools (`git`, `rg`, `pytest`, `python_check`, `npm_test`, `bun_test`, `go_test`, `cargo_check`, `session_sync`, `wt`), no arbitrary shell, `git push` disabled, root governance files write-protected (20 native MCP tools, incl. `checkpoints_manage`). |
+| **`readonly`** | `--read-only` / `TASK_GATEWAY_READ_ONLY=1` | Read, list, glob, search, batch search, outline, image read, `workspace_spec`, read-only `git`, and loopback `GET` probes only; zero file writes and zero shell (13 native MCP tools). |
 
-Reassure the user on scope: this gateway **only** operates on files and 10 allowlisted dev tools (`git`, `rg`, `pytest`, `python_check`, `npm_test`, `bun_test`, `go_test`, `cargo_check`, `session_sync`, `wt`) inside their chosen folder. It has **zero** desktop GUI, screen, mouse, or keyboard control.
+Present the two folder choices concisely:
+- **Single project folder (strictest isolation)**: e.g. `D:\Projects\my-app` or `~/code/my-app`; the gateway only accesses this one repository (`wt.py` places worktrees under `.worktrees/`).
+- **Multi-project parent folder (manage several repos at once)**: e.g. `D:\Projects` or `~/code`; one gateway covers every project subfolder inside it.
 
-## 2. Install & Verify Sequence
+### Opt-In Capabilities (All Default OFF)
 
-Once the user gives you `<USER_WORKSPACE>`:
+State clearly to the user that the following capabilities are **disabled by default** and are never turned on without their explicit consent:
+- **Local Desktop Handoff** (`TASK_GATEWAY_ALLOW_DESKTOP_HANDOFF=0`): opt-in `desktop_handoff` tool for opening safe `http(s)` URLs or non-executable workspace files, rate-limited notifications, and clipboard writes.
+- **Clipboard Read** (`TASK_GATEWAY_ALLOW_CLIPBOARD_READ=0`): separate opt-in second flag required for secret-redacted clipboard reads (16 KiB cap).
+- **Broad / Whole-Drive Roots** (`TASK_GATEWAY_ALLOW_BROAD_ROOTS=0` / `allow_broad_roots`): opt-in whole-drive or home-directory selection in `/ui` (control dir, secret globs, and OS core folders remain silently isolated).
+- **Local MCP Hub (`stdio` bridging)**: opt-in only via local `/ui` discovery/import or 1-click presets (`chrome-devtools`, `playwright`, `context7`, `memory`, `sequential-thinking`); GemBridge never bridges local browser or desktop MCP servers on its own.
 
-1. Install the 2 Python dependencies (`ripgrep`/`rg` and `gcc` are **optional** — `/v1/files/search` automatically falls back to built-in pure-Python search if `rg` is not installed, so do not block setup asking the user to install `rg`):
+## 2. PyPI-First Install, Launch & Verify Sequence
+
+Once the user gives you `<USER_WORKSPACE>` and confirms their desired profile (`power`, `--standard`, or `--read-only`):
+
+1. **Launch via PyPI** (`ripgrep`/`rg` and `git` are optional; text search automatically falls back to built-in pure Python when `rg` is absent, so do not block setup asking for `rg`):
    ```bash
-   pip install -r requirements.txt
+   # Quick zero-install run via uvx
+   uvx gembridge up --workspace "<USER_WORKSPACE>"
+
+   # Or install persistently (required if registering an OS background service)
+   pip install gembridge
+   # or: uv tool install gembridge
+   gembridge up --workspace "<USER_WORKSPACE>"              # Power mode (default)
+   gembridge up --workspace "<USER_WORKSPACE>" --standard   # Standard mode (no raw shell)
+   gembridge up --workspace "<USER_WORKSPACE>" --read-only  # Read-only audit mode
    ```
-2. Run initialization (add `--install-service` on Windows if the user wants automatic login startup):
+   - `--tunnel auto` (default) prefers permanent Tailscale Funnel (`*.ts.net`) and falls back to zero-account Cloudflare Quick Tunnel (`cloudflared`, temporary `*.trycloudflare.com`). Use `--tunnel none` for local-only testing.
+   - If Tailscale prints a one-click Funnel activation URL on first run, hand that URL to the user to click once.
+2. **Run built-in diagnostics**:
    ```bash
-   python init.py --non-interactive --workspace "<USER_WORKSPACE>"
+   gembridge doctor
+   gembridge doctor --live   # also probes configured permanent HTTPS endpoint
    ```
-3. Run the isolated security & E2E self-test (creates its own throwaway temp dir & token):
+3. **Generate a 2-minute one-time pairing code for OAuth 2.1 web clients** (recommended over pasting the master token):
    ```bash
-   python verify.py --spawn-temp
+   gembridge pair
    ```
-4. Start the gateway and expose HTTPS (offer both options clearly):
-   - Background service: Windows `--install-service` (Task Scheduler), or Linux/macOS service files generated under `~/.local-agent-gateway/generated/` (`task-gateway.service` / `com.lagk.task-gateway.plist`), or foreground `python gateway/task_gateway_ctl.py run` in a separate terminal.
-   - **Quick Trial (no Tailscale / no account required)**: run `cloudflared tunnel --url http://127.0.0.1:8787 --protocol http2`. It immediately prints a temporary `https://<random>.trycloudflare.com` URL (ideal to try out in 30 seconds; changes on restart). Optionally re-run `python init.py --non-interactive --workspace "<USER_WORKSPACE>" --public-url "<TRYCLOUDFLARE_URL>"` to bake it into the Skill template.
-   - **Permanent HTTPS (recommended for daily use & scheduled tasks)**: run `tailscale funnel --bg 8787`. If Tailscale prints a one-click Funnel activation URL on first run, hand that URL to the user to click once.
-   - Live probe: `python verify.py --public-url <HTTPS_URL>`.
+4. **Optional background OS service** (Windows Task Scheduler, Linux `systemd --user`, macOS `launchd`; requires `pip install gembridge` or `uv tool install gembridge`, not an ephemeral `uvx` cache):
+   ```bash
+   gembridge service install
+   gembridge service status
+   ```
+
+### Source-Checkout Path (Contributors & Custom Templates)
+
+If working from a cloned repository and the user needs the full isolated security/E2E suite or the plain-REST Gemini Scheduled Task skill file (`~/.local-agent-gateway/generated/local-architect-skill.md`):
+```bash
+pip install -r requirements.txt
+python init.py --non-interactive --workspace "<USER_WORKSPACE>"
+python verify.py --spawn-temp
+```
 
 ## 3. Secret Hygiene (Hard Line)
 
 - **NEVER** read, print, or echo `TASK_GATEWAY_TOKEN` from `~/.local-agent-gateway/gateway.env` into chat logs.
-- Tell the user their **Custom MCP URL** (`<PUBLIC_HTTPS_URL>/mcp`) — works directly with Gemini Web / Claude Web (OAuth 2.1 consent page: paste `TASK_GATEWAY_TOKEN` once) AND Cursor / Claude Code / Antigravity (Bearer header) without installing any third-party MCP server.
-- Remind the user to copy `TASK_GATEWAY_TOKEN` privately from `~/.local-agent-gateway/gateway.env` (or run `python init.py --workspace "<USER_WORKSPACE>" --copy-token` to place it directly in their clipboard). For Gemini Scheduled Tasks, they can also paste `~/.local-agent-gateway/generated/local-architect-skill.md` into Gemini `/customize/skills` as `local-architect`.
+- Give the user their **Custom MCP URL** (`<PUBLIC_HTTPS_URL>/mcp`) and local console URL (`http://127.0.0.1:8787/ui`).
+- For OAuth 2.1 web clients (Gemini Web, Claude Web), prefer **2-minute one-time pairing codes** (`gembridge pair` or **Generate 2m Pairing Code** in `/ui`) so the master token never enters a browser form.
+- For Bearer clients (Cursor, Claude Code, Antigravity, VS Code), remind the user to copy `TASK_GATEWAY_TOKEN` privately via `gembridge token` (clipboard only, never printed) or `/ui`.
+- If a token is ever exposed, instruct the user to run `gembridge rotate-token` and click **Revoke Sessions** in `/ui`.
 
-## 4. Switching Target Folder Later
+## 4. Switching Workspace or Security Profile Later
 
-Re-run `python init.py --non-interactive --workspace "<NEW_WORKSPACE>"` (preserves the existing token and updates `local-architect-skill.md`), then restart the gateway.
+- **Live hot-reload (no restart)**: open `http://127.0.0.1:8787/ui` to switch workspace folders, `@mount` directories, or security profiles (`power` / `standard` / `readonly`) immediately.
+- **CLI**: re-run `gembridge up --workspace "<NEW_WORKSPACE>"` (preserves the existing token and custom port).

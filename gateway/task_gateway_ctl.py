@@ -14,15 +14,15 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import csv
 from dataclasses import dataclass
-import io
 import json
+import locale
 import logging
 from logging.handlers import RotatingFileHandler
 import os
 from pathlib import Path
 import secrets
+import shutil
 import signal
 import subprocess
 import sys
@@ -179,56 +179,8 @@ def _setup_log(ctx: CtlContext) -> logging.Logger:
     return lg
 
 
-def _get_windows_user_principal() -> str:
-    try:
-        proc = subprocess.run(
-            ["whoami", "/user", "/fo", "csv", "/nh"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=5,
-            creationflags=CREATE_NO_WINDOW,
-        )
-        if proc.returncode == 0 and proc.stdout.strip():
-            rows = list(csv.reader(io.StringIO(proc.stdout.strip())))
-            if rows and len(rows[0]) >= 2:
-                sid = rows[0][1].strip()
-                if sid.startswith("S-1-"):
-                    return f"*{sid}"
-    except Exception:
-        pass
-    domain = os.environ.get("USERDOMAIN", "").strip()
-    user = os.environ.get("USERNAME", "").strip()
-    if domain and user:
-        return f"{domain}\\{user}"
-    return user
-
-
 def _tighten_permissions(path: Path, *, is_dir: bool = False) -> tuple[bool, str]:
-    if IS_WIN:
-        principal = _get_windows_user_principal()
-        if not principal:
-            return False, "unable to resolve current Windows user SID"
-        grant = f"{principal}:(OI)(CI)(F)" if is_dir else f"{principal}:(F)"
-        sys_grant = "*S-1-5-18:(OI)(CI)(F)" if is_dir else "*S-1-5-18:(F)"
-        proc = subprocess.run(
-            ["icacls", str(path), "/inheritance:r", "/grant:r", grant, sys_grant],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            creationflags=CREATE_NO_WINDOW,
-        )
-        if proc.returncode != 0:
-            msg = (proc.stderr or proc.stdout).strip()[:200]
-            return False, f"icacls failed (rc={proc.returncode}): {msg}"
-        return True, ""
-    try:
-        os.chmod(path, 0o700 if is_dir else 0o600)
-        return True, ""
-    except OSError as exc:
-        return False, f"chmod failed: {exc}"
+    return cfg.tighten_file_acl(path, is_dir=is_dir)
 
 
 def _acquire_singleton(ctx: CtlContext):
@@ -381,6 +333,85 @@ def _pid_alive(pid: int) -> bool:
         return True
 
 
+def _powershell_exe() -> str:
+    found = shutil.which("powershell")
+    if found:
+        return found
+    sys_root = os.environ.get("SystemRoot", r"C:\Windows")
+    cand = os.path.join(sys_root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+    return cand if os.path.isfile(cand) else "powershell"
+
+
+def _get_windows_cmdline(pid: int) -> str | None:
+    """Return full command line for a Windows PID via CIM (or wmic fallback), or None on query error."""
+    if not IS_WIN or pid <= 0:
+        return None
+    enc = locale.getpreferredencoding(False)
+    try:
+        proc = subprocess.run(
+            [_powershell_exe(), "-NoProfile", "-Command", f"(Get-CimInstance Win32_Process -Filter 'ProcessId={int(pid)}').CommandLine"],
+            capture_output=True,
+            text=True,
+            encoding=enc,
+            errors="replace",
+            timeout=10,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        if proc.returncode == 0:
+            return (proc.stdout or "").strip()
+    except Exception:
+        pass
+    wmic = shutil.which("wmic")
+    if wmic:
+        try:
+            proc = subprocess.run(
+                [wmic, "process", "where", f"ProcessId={int(pid)}", "get", "CommandLine", "/value"],
+                capture_output=True,
+                text=True,
+                encoding=enc,
+                errors="replace",
+                timeout=8,
+                creationflags=CREATE_NO_WINDOW,
+            )
+            if proc.returncode == 0:
+                for ln in (proc.stdout or "").splitlines():
+                    if ln.strip().lower().startswith("commandline="):
+                        return ln.split("=", 1)[1].strip()
+                return ""
+        except Exception:
+            pass
+    return None
+
+
+def _cmdline_matches_script(cmdline: str, expected_script: str) -> bool:
+    low = (cmdline or "").lower()
+    exp = expected_script.lower()
+    if exp in low:
+        return True
+    if exp == "task_gateway.py" and "gateway.task_gateway" in low:
+        return True
+    if exp == "task_gateway_ctl.py" and "gateway.task_gateway_ctl" in low:
+        return True
+    return False
+
+
+def _pid_image_matches(pid: int, expected_names: tuple[str, ...]) -> bool:
+    if pid <= 0 or not IS_WIN:
+        return False
+    h = _KERNEL32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not h:
+        return False
+    try:
+        buf = ctypes.create_unicode_buffer(1024)
+        size = wintypes.DWORD(len(buf))
+        if not _KERNEL32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+            return False
+        name = Path(buf.value).name.lower()
+        return name in expected_names
+    finally:
+        _KERNEL32.CloseHandle(h)
+
+
 def _pid_is_task_gateway(pid: int, expected_script: str) -> bool:
     if pid <= 0:
         return False
@@ -394,14 +425,23 @@ def _pid_is_task_gateway(pid: int, expected_script: str) -> bool:
             if not _KERNEL32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
                 return False
             name = Path(buf.value).name.lower()
-            return name in ("python.exe", "pythonw.exe", "py.exe")
+            is_py = name in ("python.exe", "pythonw.exe", "py.exe") or (
+                name.startswith("python") and name.endswith(".exe")
+            )
+            if not is_py:
+                return False
         finally:
             _KERNEL32.CloseHandle(h)
+        cmdline = _get_windows_cmdline(pid)
+        if cmdline is None:
+            # Fail closed on Windows if command-line verification is unavailable to prevent PID-reuse kills.
+            return False
+        return _cmdline_matches_script(cmdline, expected_script)
     proc_cmdline = Path(f"/proc/{pid}/cmdline")
     if proc_cmdline.is_file():
         try:
             raw = proc_cmdline.read_bytes().replace(b"\x00", b" ").decode("utf-8", errors="replace")
-            return expected_script in raw
+            return _cmdline_matches_script(raw, expected_script)
         except OSError:
             return False
     try:
@@ -413,9 +453,50 @@ def _pid_is_task_gateway(pid: int, expected_script: str) -> bool:
             errors="replace",
             timeout=3,
         )
-        return p.returncode == 0 and expected_script in (p.stdout or "")
+        return p.returncode == 0 and _cmdline_matches_script(p.stdout or "", expected_script)
     except Exception:
         return False
+
+
+def _pid_is_cloudflared(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if IS_WIN:
+        return _pid_image_matches(pid, ("cloudflared.exe",))
+    return _pid_is_task_gateway(pid, "cloudflared")
+
+
+def _terminate_verified_pid(pid: int, *, wait_s: float = 3.5, use_pgid: bool = False) -> None:
+    if pid <= 0 or pid == os.getpid():
+        return
+    if IS_WIN:
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(pid)],
+            capture_output=True,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        deadline = time.monotonic() + wait_s
+        while time.monotonic() < deadline and _pid_alive(pid):
+            time.sleep(0.15)
+        return
+    try:
+        if use_pgid and os.getpgid(pid) == pid:
+            os.killpg(pid, signal.SIGTERM)
+        else:
+            os.kill(pid, signal.SIGTERM)
+    except OSError:
+        return
+    deadline = time.monotonic() + wait_s
+    while time.monotonic() < deadline and _pid_alive(pid):
+        time.sleep(0.15)
+    if _pid_alive(pid):
+        try:
+            if use_pgid and os.getpgid(pid) == pid:
+                os.killpg(pid, signal.SIGKILL)
+            else:
+                os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
 
 
 def _terminate_child(proc: subprocess.Popen, lg: logging.Logger) -> None:
@@ -497,7 +578,7 @@ def run_forever(ctx: CtlContext) -> None:
     ctx.log_dir.mkdir(parents=True, exist_ok=True)
     lg = _setup_log(ctx)
     if not ctx.env_file.exists():
-        raise FileNotFoundError(f"Missing {ctx.env_file}. Run `python init.py` first.")
+        raise FileNotFoundError(f"Missing {ctx.env_file}. Run `gembridge up` first.")
     lock = _acquire_singleton(ctx)
     if not lock:
         lg.warning("Another Task-Gateway instance is already running on port %d; exiting.", ctx.bind_port)
@@ -591,61 +672,38 @@ def stop(ctx: CtlContext) -> None:
 
     sup_pid = int(data.get("supervisor_pid") or 0)
     srv_pid = int(data.get("server_pid") or 0)
+    tunnel_pid = int(data.get("tunnel_pid") or 0)
+    launcher = str(data.get("launcher") or "")
 
     if not singleton_held:
-        # Supervisor is not running; never blindly kill potentially reused PIDs.
-        if srv_pid > 0 and _pid_is_task_gateway(srv_pid, "task_gateway.py"):
-            if IS_WIN:
-                subprocess.run(["taskkill", "/F", "/T", "/PID", str(srv_pid)], capture_output=True, creationflags=CREATE_NO_WINDOW)
-            else:
-                try:
-                    if os.getpgid(srv_pid) == srv_pid:
-                        os.killpg(srv_pid, signal.SIGTERM)
-                    else:
-                        os.kill(srv_pid, signal.SIGTERM)
-                except OSError:
-                    pass
+        # Either launched via `gembridge up` (cli_up) or supervisor exited leaving an orphan.
+        # Verify command line strictly before terminating to avoid killing reused PIDs.
+        stopped_srv = False
+        if srv_pid > 0 and srv_pid != os.getpid() and _pid_alive(srv_pid) and _pid_is_task_gateway(srv_pid, "task_gateway.py"):
+            _terminate_verified_pid(srv_pid, wait_s=3.5, use_pgid=True)
+            stopped_srv = True
+        if launcher == "cli_up" and tunnel_pid > 0 and _pid_alive(tunnel_pid):
+            # Give `gembridge up` a brief moment to clean up cloudflared on its own exit.
+            t_deadline = time.monotonic() + 0.6
+            while time.monotonic() < t_deadline and _pid_alive(tunnel_pid):
+                time.sleep(0.1)
+            if _pid_alive(tunnel_pid) and _pid_is_cloudflared(tunnel_pid):
+                _terminate_verified_pid(tunnel_pid, wait_s=2.0, use_pgid=True)
         ctx.pid_file.unlink(missing_ok=True)
-        print("[STOP] Cleaned stale PID file (supervisor was not running).")
+        if stopped_srv:
+            print("[STOP] Task-Gateway stopped.")
+        else:
+            print("[STOP] Cleaned stale PID file (supervisor was not running).")
         return
 
     # Terminate supervisor FIRST so it stops respawning and reaps its child cleanly.
     if sup_pid > 0 and sup_pid != os.getpid() and _pid_is_task_gateway(sup_pid, "task_gateway_ctl.py"):
-        if IS_WIN:
-            subprocess.run(["taskkill", "/F", "/T", "/PID", str(sup_pid)], capture_output=True, creationflags=CREATE_NO_WINDOW)
-        else:
-            # NEVER call os.killpg on supervisor_pid (it shares the caller's shell/CI process group).
-            try:
-                os.kill(sup_pid, signal.SIGTERM)
-            except OSError:
-                pass
-        deadline = time.monotonic() + 5.0
-        while time.monotonic() < deadline and _pid_alive(sup_pid):
-            time.sleep(0.15)
+        # NEVER call os.killpg on supervisor_pid (it shares the caller's shell/CI process group).
+        _terminate_verified_pid(sup_pid, wait_s=5.0, use_pgid=False)
 
     # Fallback: terminate verified server_pid if still alive.
     if srv_pid > 0 and srv_pid != os.getpid() and _pid_alive(srv_pid) and _pid_is_task_gateway(srv_pid, "task_gateway.py"):
-        if IS_WIN:
-            subprocess.run(["taskkill", "/F", "/T", "/PID", str(srv_pid)], capture_output=True, creationflags=CREATE_NO_WINDOW)
-        else:
-            try:
-                if os.getpgid(srv_pid) == srv_pid:
-                    os.killpg(srv_pid, signal.SIGTERM)
-                else:
-                    os.kill(srv_pid, signal.SIGTERM)
-            except OSError:
-                pass
-            deadline = time.monotonic() + 3.0
-            while time.monotonic() < deadline and _pid_alive(srv_pid):
-                time.sleep(0.15)
-            if _pid_alive(srv_pid):
-                try:
-                    if os.getpgid(srv_pid) == srv_pid:
-                        os.killpg(srv_pid, signal.SIGKILL)
-                    else:
-                        os.kill(srv_pid, signal.SIGKILL)
-                except OSError:
-                    pass
+        _terminate_verified_pid(srv_pid, wait_s=3.0, use_pgid=True)
 
     ctx.pid_file.unlink(missing_ok=True)
     print("[STOP] Task-Gateway stopped.")
@@ -700,51 +758,10 @@ def status(ctx: CtlContext) -> None:
 
 def rotate_token(ctx: CtlContext) -> None:
     if not ctx.env_file.exists():
-        raise FileNotFoundError(f"Missing {ctx.env_file}. Run `python init.py` first.")
+        raise FileNotFoundError(f"Missing {ctx.env_file}. Run `gembridge up` first.")
     new_tok = secrets.token_hex(32)
-    lines = ctx.env_file.read_text(encoding="utf-8-sig").splitlines()
-    replaced = False
-    out: list[str] = []
-    for ln in lines:
-        stripped = ln.strip()
-        bare = stripped[7:].strip() if stripped.startswith("export ") else stripped
-        if bare.startswith("TASK_GATEWAY_TOKEN="):
-            if not replaced:
-                out.append(f"TASK_GATEWAY_TOKEN={new_tok}")
-                replaced = True
-            # Drop any duplicate TASK_GATEWAY_TOKEN lines so an older entry can never override the new token.
-        else:
-            out.append(ln)
-    if not replaced:
-        out.insert(0, f"TASK_GATEWAY_TOKEN={new_tok}")
-
-    payload = ("\n".join(out) + "\n").encode("utf-8")
-    tmp = ctx.env_file.with_name(f".{ctx.env_file.name}.{secrets.token_hex(6)}.tmp")
-    try:
-        if IS_WIN:
-            with tmp.open("wb") as fh:
-                fh.write(payload)
-                fh.flush()
-                os.fsync(fh.fileno())
-            ok_acl, acl_err = _tighten_permissions(tmp)
-        else:
-            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            try:
-                fh = os.fdopen(fd, "wb")
-                fd = -1
-                with fh:
-                    fh.write(payload)
-                    fh.flush()
-                    os.fsync(fh.fileno())
-            finally:
-                if fd >= 0:
-                    os.close(fd)
-            ok_acl, acl_err = _tighten_permissions(tmp)
-        os.replace(tmp, ctx.env_file)
-    except Exception:
-        tmp.unlink(missing_ok=True)
-        raise
-
+    cfg.upsert_env_values(ctx.env_file, {"TASK_GATEWAY_TOKEN": new_tok})
+    ok_acl, acl_err = cfg.tighten_file_acl(ctx.env_file, is_dir=False)
     if not ok_acl:
         print(f"[WARN] Could not tighten permissions on {ctx.env_file}: {acl_err}", file=sys.stderr)
     print(f"Rotated TASK_GATEWAY_TOKEN in {ctx.env_file} (secret hidden). Restart Task-Gateway to apply.")

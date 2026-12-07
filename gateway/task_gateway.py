@@ -22,8 +22,13 @@ import asyncio
 import base64
 import collections
 from contextlib import asynccontextmanager
+import csv
+import errno
 import fnmatch
+import functools
 import hmac
+import inspect
+import io
 import ipaddress
 import json
 import logging
@@ -34,7 +39,9 @@ import re
 import secrets
 import shutil
 import signal
+import socket
 import sqlite3
+import stat
 import subprocess
 import sys
 import threading
@@ -46,7 +53,7 @@ import urllib.request
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
 from starlette.requests import Request
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -55,6 +62,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 import code_tools  # noqa: E402
 import config as cfg  # noqa: E402
+import desktop_bridge  # noqa: E402
 import local_ui  # noqa: E402
 import mcp_hub  # noqa: E402
 import mcp_server  # noqa: E402
@@ -133,6 +141,8 @@ class RuntimeConfig:
         allow_shell: bool,
         read_only: bool,
         allow_broad_roots: bool = False,
+        allow_desktop_handoff: bool = False,
+        allow_clipboard_read: bool = False,
         public_url: str,
         setup_required: bool,
         api_token: str,
@@ -146,6 +156,8 @@ class RuntimeConfig:
         self._allow_shell = allow_shell
         self._read_only = read_only
         self._allow_broad_roots = bool(allow_broad_roots)
+        self._allow_desktop_handoff = bool(allow_desktop_handoff)
+        self._allow_clipboard_read = bool(allow_clipboard_read)
         self._public_url = public_url
         self._setup_required = setup_required
         self._api_token = api_token
@@ -161,6 +173,8 @@ class RuntimeConfig:
                 "allow_shell": self._allow_shell,
                 "read_only": self._read_only,
                 "allow_broad_roots": self._allow_broad_roots,
+                "allow_desktop_handoff": self._allow_desktop_handoff,
+                "allow_clipboard_read": self._allow_clipboard_read,
                 "public_url": self._public_url,
                 "setup_required": self._setup_required,
                 "api_token": self._api_token,
@@ -210,6 +224,14 @@ class RuntimeConfig:
         with self._lock:
             return self._allow_broad_roots
 
+    def is_allow_desktop_handoff(self) -> bool:
+        with self._lock:
+            return self._allow_desktop_handoff
+
+    def is_allow_clipboard_read(self) -> bool:
+        with self._lock:
+            return self._allow_clipboard_read
+
     def apply_update(
         self,
         *,
@@ -217,6 +239,8 @@ class RuntimeConfig:
         extra_mounts: list[dict[str, Any]] | None = None,
         security_profile: str | None = None,
         allow_broad_roots: bool | None = None,
+        allow_desktop_handoff: bool | None = None,
+        allow_clipboard_read: bool | None = None,
         public_url: str | None = None,
         setup_required: bool | None = None,
         api_token: str | None = None,
@@ -225,6 +249,7 @@ class RuntimeConfig:
         with self._lock:
             prev_profile = self._security_profile
             prev_setup = self._setup_required
+            prev_desktop = self._allow_desktop_handoff
             if workspace_root is not None:
                 self._workspace_root = workspace_root
             if extra_mounts is not None:
@@ -242,13 +267,21 @@ class RuntimeConfig:
                 self._allow_shell = prof == "power"
             if allow_broad_roots is not None:
                 self._allow_broad_roots = bool(allow_broad_roots)
+            if allow_desktop_handoff is not None:
+                self._allow_desktop_handoff = bool(allow_desktop_handoff)
+            if allow_clipboard_read is not None:
+                self._allow_clipboard_read = bool(allow_clipboard_read)
             if public_url is not None:
                 self._public_url = public_url.strip()
             if api_token is not None:
                 self._api_token = api_token
             if setup_required is not None:
                 self._setup_required = bool(setup_required)
-            changed_tools = (self._security_profile != prev_profile) or (self._setup_required != prev_setup)
+            changed_tools = (
+                (self._security_profile != prev_profile)
+                or (self._setup_required != prev_setup)
+                or (self._allow_desktop_handoff != prev_desktop)
+            )
             snap = self.snapshot()
         _sync_legacy_globals(snap)
         return snap, changed_tools
@@ -268,6 +301,8 @@ def _load_initial_token_and_setup() -> tuple[str, bool]:
 _INIT_TOKEN, _INIT_SETUP_REQUIRED = _load_initial_token_and_setup()
 _INIT_PROFILE, _INIT_ALLOW_SHELL, _INIT_READ_ONLY = cfg.get_security_profile(HOME_DIR)
 _INIT_ALLOW_BROAD_ROOTS = cfg.get_allow_broad_roots(HOME_DIR)
+_INIT_ALLOW_DESKTOP_HANDOFF = cfg.get_allow_desktop_handoff(home=HOME_DIR)
+_INIT_ALLOW_CLIPBOARD_READ = cfg.get_allow_clipboard_read(home=HOME_DIR)
 _INIT_WORKSPACE = cfg.get_workspace_root(HOME_DIR)
 _INIT_EXTRA_MOUNTS = cfg.get_extra_mounts(HOME_DIR, forbidden_dirs=(HOME_DIR,), allow_broad_roots=_INIT_ALLOW_BROAD_ROOTS)
 _INIT_PUBLIC_URL = cfg.get_setting("TASK_GATEWAY_PUBLIC_URL", "", home=HOME_DIR).strip()
@@ -297,6 +332,8 @@ RUNTIME = RuntimeConfig(
     allow_shell=_INIT_ALLOW_SHELL,
     read_only=_INIT_READ_ONLY,
     allow_broad_roots=_INIT_ALLOW_BROAD_ROOTS,
+    allow_desktop_handoff=_INIT_ALLOW_DESKTOP_HANDOFF,
+    allow_clipboard_read=_INIT_ALLOW_CLIPBOARD_READ,
     public_url=_INIT_PUBLIC_URL,
     setup_required=_INIT_SETUP_REQUIRED,
     api_token=_INIT_TOKEN,
@@ -316,7 +353,7 @@ def _setup_required_response() -> JSONResponse:
 
 
 class _SetupGateMiddleware:
-    """Pure-ASGI middleware returning 503 for /mcp, /v1/*, /jobs* while setup_required is active."""
+    """Pure-ASGI middleware returning 503 for /mcp, /oauth/authorize, /v1/*, /jobs* while setup_required is active."""
 
     def __init__(self, app: Any) -> None:
         self.app = app
@@ -324,7 +361,13 @@ class _SetupGateMiddleware:
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         if scope.get("type") == "http" and RUNTIME.is_setup_required():
             path = str(scope.get("path") or "")
-            if path == "/mcp" or path.startswith("/v1/") or path == "/jobs" or path.startswith("/jobs/"):
+            if (
+                path == "/mcp"
+                or path == "/oauth/authorize"
+                or path.startswith("/v1/")
+                or path == "/jobs"
+                or path.startswith("/jobs/")
+            ):
                 resp = _setup_required_response()
                 await resp(scope, receive, send)
                 return
@@ -693,6 +736,62 @@ def _is_valid_bearer(tok: str) -> bool:
     return OAUTH_STORE.verify_access_token(tok)
 
 
+async def _is_valid_bearer_async(tok: str) -> bool:
+    if not tok:
+        return False
+    cur_tok = RUNTIME.get_api_token()
+    if cur_tok and hmac.compare_digest(tok, cur_tok):
+        return True
+    return await asyncio.to_thread(OAUTH_STORE.verify_access_token, tok)
+
+
+async def _check_auth_async(request: Request) -> tuple[bool, JSONResponse | None]:
+    if RUNTIME.is_setup_required():
+        return False, _setup_required_response()
+    ip = _client_ip(request)
+    now = time.monotonic()
+    bearer_tok = _extract_bearer_token(request.headers.get("authorization", ""))
+    has_bearer = bool(bearer_tok)
+
+    with _AUTH_LOCK:
+        dq = _prune_auth_locked(now, ip)
+        is_limited = dq is not None and len(dq) >= AUTH_MAX_FAILS
+        can_recover = False
+        if is_limited and has_bearer:
+            last_rec = _AUTH_RECOVERY_LAST.get(ip, 0.0)
+            if (now - last_rec) >= AUTH_RECOVERY_COOLDOWN_S and len(_GLOBAL_RECOVERY_CHECKS) < AUTH_GLOBAL_RECOVERY_MAX_PER_SEC:
+                _AUTH_RECOVERY_LAST[ip] = now
+                _AUTH_RECOVERY_LAST.move_to_end(ip)
+                _GLOBAL_RECOVERY_CHECKS.append(now)
+                can_recover = True
+
+    if is_limited:
+        if can_recover and await _is_valid_bearer_async(bearer_tok):
+            with _AUTH_LOCK:
+                _AUTH_FAILS.pop(ip, None)
+                _AUTH_RECOVERY_LAST.pop(ip, None)
+            return True, None
+        audit_event(ip, request.method, request.url.path, 429, {"reason": "auth_rate_limited"})
+        return False, _error_json(
+            429,
+            "Too many failed auth attempts",
+            hint="Wait 2s and retry with a valid Authorization: Bearer <token> header.",
+            headers={"Retry-After": "2"},
+        )
+
+    if has_bearer and await _is_valid_bearer_async(bearer_tok):
+        return True, None
+
+    _record_auth_failure(ip)
+    audit_event(ip, request.method, request.url.path, 401, {"reason": "unauthorized"})
+    return False, _error_json(
+        401,
+        "Unauthorized",
+        hint="Pass a valid Authorization: Bearer <TASK_GATEWAY_TOKEN> header.",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+
+
 def _record_auth_failure(ip: str) -> None:
     now = time.monotonic()
     with _AUTH_LOCK:
@@ -889,31 +988,12 @@ def _check_pre_resolve_links(
             pass
 
 
-_OS_TOP_SYSTEM_DIRS_WIN = frozenset(
-    {
-        "windows",
-        "program files",
-        "program files (x86)",
-        "programdata",
-        "$recycle.bin",
-        "system volume information",
-        "recovery",
-        "perflogs",
-        "msocache",
-        "config.msi",
-    }
-)
-_OS_TOP_SYSTEM_DIRS_POSIX = frozenset({"proc", "sys", "dev", "system"})
+_OS_TOP_SYSTEM_DIRS_WIN = cfg._OS_TOP_SYSTEM_DIRS_WIN
+_OS_TOP_SYSTEM_DIRS_POSIX = cfg._OS_TOP_SYSTEM_DIRS_POSIX
 
 
 def _is_os_protected_system_path(resolved: Path) -> bool:
-    parts = resolved.parts
-    if len(parts) < 2:
-        return False
-    top = parts[1].lower()
-    if os.name == "nt":
-        return top in _OS_TOP_SYSTEM_DIRS_WIN
-    return top in _OS_TOP_SYSTEM_DIRS_POSIX
+    return cfg.is_os_protected_system_path(resolved)
 
 
 def _is_sensitive_path(resolved: Path, rel_posix: str, *, base_root: Path | None = None) -> bool:
@@ -1631,6 +1711,7 @@ def _build_git_argv(
     post_dashdash_args: list[str] = []
     has_broad_add = False
     push_has_force_with_lease = False
+    push_has_delete = False
 
     for a in sub_args:
         if skip_next:
@@ -1644,6 +1725,14 @@ def _build_git_argv(
             continue
         if a.startswith("-"):
             low = a.lower()
+            if subcmd == "push" and low == "--mirror":
+                raise GatewayPermissionError(
+                    "git push --mirror is blocked",
+                    hint="Push explicit branch refspecs instead of --mirror (which can delete or overwrite protected branches).",
+                )
+            if subcmd == "push" and (low == "--delete" or low == "-d"):
+                push_has_delete = True
+                continue
             if subcmd == "push" and (low == "--force-with-lease" or low.startswith("--force-with-lease=")):
                 push_has_force_with_lease = True
                 continue
@@ -1678,6 +1767,8 @@ def _build_git_argv(
                         f"git flag not allowed: {a}",
                         hint="Destructive/force/file short flags (-f/-F/-D/-B) are blocked; use -d for safe branch deletion.",
                     )
+                if subcmd == "push" and "d" in short_chars:
+                    push_has_delete = True
                 if subcmd == "add" and any(ch in short_chars for ch in ("A", "u")):
                     has_broad_add = True
                 if value_skip_flags and (a in value_skip_flags or (subcmd in ("commit", "merge", "stash", "tag") and short_chars.endswith("m"))):
@@ -1691,9 +1782,20 @@ def _build_git_argv(
             non_flag_args.append(a)
 
     if subcmd == "push":
-        # Block forced refspec '+' on main/master or --force-with-lease targeting main/master
+        # Block forced refspec '+' on main/master, --force-with-lease on main/master,
+        # refspec deletion ':main', and -d/--delete targeting protected branches.
         refspecs = non_flag_args[1:] if len(non_flag_args) >= 2 else []
         for ref in refspecs:
+            if ref.startswith(":") and _is_git_ref_protected_branch(ref):
+                raise GatewayPermissionError(
+                    f"Deleting protected remote branch via refspec is blocked: {ref}",
+                    hint="Deleting main/master on a remote is not allowed.",
+                )
+            if push_has_delete and _is_git_ref_protected_branch(ref):
+                raise GatewayPermissionError(
+                    f"Deleting protected remote branch is blocked: {ref}",
+                    hint="Use git push -d/--delete only on feature branches, never main/master.",
+                )
             if ref.startswith("+") and _is_git_ref_protected_branch(ref):
                 raise GatewayPermissionError(
                     f"Force-pushing protected branch is blocked: {ref}",
@@ -1708,6 +1810,11 @@ def _build_git_argv(
             raise GatewayPermissionError(
                 "git push --force-with-lease requires an explicit non-main/master branch refspec",
                 hint="Specify remote and feature branch explicitly, e.g. ['push', '--force-with-lease', 'origin', 'feat/branch'].",
+            )
+        if push_has_delete and not refspecs:
+            raise GatewayPermissionError(
+                "git push --delete requires an explicit non-main/master branch name",
+                hint="Specify remote and feature branch explicitly, e.g. ['push', '--delete', 'origin', 'feat/branch'].",
             )
 
     if subcmd == "diff":
@@ -2535,9 +2642,15 @@ def _build_shell_argv(command: str, *, interactive_stdin: bool = False) -> list[
             cfg.find_executable_safe(("pwsh.exe",), exclude_dirs=(ws,))
             or _find_safe_exec(("pwsh.exe", "powershell.exe"), "powershell")
         )
+        in_enc = (
+            "try { [Console]::InputEncoding = $OutputEncoding } catch { $Error.Clear() }; "
+            if interactive_stdin
+            else ""
+        )
         script = (
             "$ProgressPreference = 'SilentlyContinue'; "
             "$OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
+            f"{in_enc}"
             "try { [Console]::OutputEncoding = $OutputEncoding } catch { $Error.Clear() }\n"
             + command
         )
@@ -2776,9 +2889,53 @@ def _init_jobs_db() -> None:
 _init_jobs_db()
 
 _RUNNING_PROCS: dict[str, subprocess.Popen] = {}
+_JOB_EVENTS: dict[str, threading.Event] = {}
 _JOBS_LOCK = threading.Lock()
 _JOB_SEMAPHORE = threading.Semaphore(MAX_CONCURRENT_JOBS)
 _SYNC_SEMAPHORE: asyncio.Semaphore | None = None
+
+
+def _get_or_create_job_event(job_id: str) -> threading.Event:
+    with _JOBS_LOCK:
+        ev = _JOB_EVENTS.get(job_id)
+        if ev is None:
+            ev = threading.Event()
+            _JOB_EVENTS[job_id] = ev
+        if len(_JOB_EVENTS) > 256:
+            # Prune completed events that are no longer running
+            stale = [jid for jid, e in _JOB_EVENTS.items() if e.is_set() and jid not in _RUNNING_PROCS and jid != job_id]
+            for jid in stale[:128]:
+                _JOB_EVENTS.pop(jid, None)
+        return ev
+
+
+def _signal_job_event(job_id: str) -> None:
+    with _JOBS_LOCK:
+        ev = _JOB_EVENTS.get(job_id)
+    if ev is not None:
+        ev.set()
+
+
+async def _wait_for_job_done(job_id: str, wait_sec: float, disc_req: Request) -> None:
+    """Wait event-driven on a job's completion threading.Event (wakes <1ms on finish/cancel)."""
+    if wait_sec <= 0.0:
+        return
+    deadline = time.monotonic() + wait_sec
+    ev = _get_or_create_job_event(job_id)
+    while not SHUTDOWN_EVENT.is_set():
+        if ev.is_set():
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            return
+        try:
+            if await disc_req.is_disconnected():
+                return
+        except Exception:
+            pass
+        signaled = await asyncio.to_thread(ev.wait, min(0.5, remaining))
+        if signaled:
+            return
 
 
 def _get_sync_semaphore() -> asyncio.Semaphore:
@@ -2844,6 +3001,7 @@ def _run_job_worker(
 ) -> None:
     if not _JOB_SEMAPHORE.acquire(timeout=30.0):
         _db_exec("UPDATE jobs SET status='failed', error='concurrency queue timeout', finished_at=? WHERE job_id=?", (time.time(), job_id))
+        _signal_job_event(job_id)
         return
     try:
         row = _db_exec("SELECT status FROM jobs WHERE job_id=?", (job_id,), fetchone=True)
@@ -2973,15 +3131,16 @@ def _run_job_worker(
     finally:
         with _JOBS_LOCK:
             _RUNNING_PROCS.pop(job_id, None)
+        _signal_job_event(job_id)
         _JOB_SEMAPHORE.release()
 
 
 def _extract_rg_match_path(line: str) -> str | None:
-    """Extract matched file path prefix from `rg --no-heading --line-number` output."""
+    """Extract matched file path prefix from `rg --no-heading --with-filename --line-number` output."""
     m = re.match(r"^([A-Za-z]:[^:\r\n]+|[^:\r\n]+):\d+:", line)
-    if not m:
-        return None
-    return m.group(1)
+    if m:
+        return m.group(1)
+    return None
 
 
 def _is_rg_line_allowed(line: str, base_dir: Path, *, base_root: Path | None = None) -> bool:
@@ -2999,6 +3158,72 @@ def _is_rg_line_allowed(line: str, base_dir: Path, *, base_root: Path | None = N
         return not _is_sensitive_path(res, rel_posix, base_root=eff_root)
     except (ValueError, OSError):
         return False
+
+
+def _resolve_and_format_rg_path(raw_p: str, base_root: Path, root_prefix: str) -> str | None:
+    """Validate an rg-emitted path against base_root + sensitive rules and format with @mount prefix."""
+    try:
+        p = Path(raw_p)
+        if not p.is_absolute():
+            p = base_root / p
+        res = p.resolve(strict=False)
+        rel = res.relative_to(base_root)
+        rel_posix = rel.as_posix() if str(rel) != "." else ""
+        if not rel_posix or _is_sensitive_path(res, rel_posix, base_root=base_root):
+            return None
+        return f"{root_prefix}/{rel_posix}" if root_prefix else rel_posix
+    except (ValueError, OSError):
+        return None
+
+
+def _normalize_rg_output_line(
+    line: str,
+    base_root: Path,
+    root_prefix: str,
+    *,
+    output_mode: str = "content",
+    context_lines: int = 0,
+) -> str | None:
+    """Validate and normalize one rg output line consistently with Python fallback (@mount/rel:...)."""
+    if output_mode == "files_with_matches":
+        disp = _resolve_and_format_rg_path(line.strip(), base_root, root_prefix)
+        return redact(disp) if disp else None
+
+    if output_mode == "count":
+        m = re.match(r"^(.+):(\d+)$", line)
+        if not m:
+            return None
+        disp = _resolve_and_format_rg_path(m.group(1), base_root, root_prefix)
+        return f"{redact(disp)}:{m.group(2)}" if disp else None
+
+    if line == "--":
+        return "--"
+
+    m = re.match(r"^([A-Za-z]:[^:\r\n]+|[^:\r\n]+):(\d+):(.*)$", line)
+    if m:
+        disp = _resolve_and_format_rg_path(m.group(1), base_root, root_prefix)
+        if not disp:
+            return None
+        return f"{disp}:{m.group(2)}:{redact(m.group(3))}"
+
+    if context_lines > 0:
+        # Context lines use `<path>-<lineno>-<text>`. Scan candidates to support hyphens in filenames/dirs.
+        for cm in re.finditer(r"-(\d+)-", line):
+            cand_p = line[: cm.start()]
+            if not cand_p:
+                continue
+            disp = _resolve_and_format_rg_path(cand_p, base_root, root_prefix)
+            if disp:
+                cand_full = Path(cand_p) if Path(cand_p).is_absolute() else (base_root / cand_p)
+                if cand_full.is_file():
+                    return f"{disp}-{cm.group(1)}-{redact(line[cm.end():])}"
+        # Fallback if file vanished mid-scan
+        cm_first = re.match(r"^(.+?)-(\d+)-(.*)$", line)
+        if cm_first:
+            disp = _resolve_and_format_rg_path(cm_first.group(1), base_root, root_prefix)
+            if disp:
+                return f"{disp}-{cm_first.group(2)}-{redact(cm_first.group(3))}"
+    return None
 
 
 def _expand_simple_braces(glob_pat: str) -> list[str]:
@@ -3051,15 +3276,20 @@ def _python_search_files(
     *,
     base_root: Path | None = None,
     root_prefix: str = "",
+    output_mode: str = "content",
+    context_lines: int = 0,
+    case_sensitive: bool = True,
 ) -> tuple[list[str], bool]:
     """Built-in pure-Python fallback for POST /v1/files/search when ripgrep (rg) is unavailable."""
     eff_root = base_root if base_root is not None else get_workspace_root()
     base_root = eff_root
+    flags = 0 if case_sensitive else re.IGNORECASE
     try:
-        regex = re.compile(pattern)
+        regex = re.compile(pattern, flags)
     except re.error as exc:
         raise ValueError(f"Invalid search regex pattern: {exc}") from exc
 
+    ctx_n = max(0, min(3, int(context_lines))) if output_mode == "content" else 0
     deadline = time.monotonic() + MAX_PY_SEARCH_TIMEOUT_S
     matches: list[str] = []
     scanned_files = 0
@@ -3067,6 +3297,14 @@ def _python_search_files(
 
     def _fmt_rel(rel_posix: str) -> str:
         return f"{root_prefix}/{rel_posix}" if root_prefix else rel_posix
+
+    def _fmt_snippet(ln: str) -> str:
+        safe_ln = redact(ln)
+        return (
+            safe_ln[:MAX_PY_SEARCH_PREVIEW_CHARS] + "..."
+            if len(safe_ln) > MAX_PY_SEARCH_PREVIEW_CHARS
+            else safe_ln
+        )
 
     def _scan_one_file(file_path: Path, rel_from_target: str, rel_posix: str) -> None:
         nonlocal scanned_files, truncated
@@ -3087,12 +3325,57 @@ def _python_search_files(
         scanned_files += 1
         file_hits = 0
         in_pem = False
+        disp_rel = _fmt_rel(rel_posix)
         try:
             with open(file_path, "rb") as fh:
                 head = fh.read(4096)
                 if b"\x00" in head:
                     return
                 fh.seek(0)
+                if ctx_n > 0:
+                    all_lines: list[tuple[int, str, bool]] = []
+                    hit_indices: list[int] = []
+                    for lineno, raw_ln in enumerate(fh, 1):
+                        if (lineno & 255) == 0 and time.monotonic() >= deadline:
+                            truncated = True
+                            return
+                        ln = _decode_bytes(raw_ln).rstrip("\r\n")
+                        has_begin = ("-----BEGIN " in ln) and bool(cfg.PEM_BEGIN_RE.search(ln))
+                        has_end = ("-----END " in ln) and bool(cfg.PEM_END_RE.search(ln))
+                        if has_begin:
+                            in_pem = True
+                        is_pem = in_pem or has_begin or has_end
+                        all_lines.append((lineno, ln, is_pem))
+                        if is_pem:
+                            if has_end:
+                                in_pem = False
+                            continue
+                        if regex.search(ln[:MAX_PY_SEARCH_LINE_CHARS]):
+                            hit_indices.append(len(all_lines) - 1)
+                            file_hits += 1
+                            if file_hits >= 20:
+                                break
+                    if not hit_indices:
+                        return
+                    emitted: set[int] = set()
+                    hit_set = set(hit_indices)
+                    for hi in hit_indices:
+                        lo_i = max(0, hi - ctx_n)
+                        hi_i = min(len(all_lines) - 1, hi + ctx_n)
+                        for idx_i in range(lo_i, hi_i + 1):
+                            if idx_i in emitted:
+                                continue
+                            emitted.add(idx_i)
+                            lno, ltxt, lpem = all_lines[idx_i]
+                            if lpem:
+                                continue
+                            sep = ":" if idx_i in hit_set else "-"
+                            matches.append(f"{disp_rel}{sep}{lno}{sep}{_fmt_snippet(ltxt)}")
+                            if len(matches) >= max_results:
+                                truncated = True
+                                return
+                    return
+
                 for lineno, raw_ln in enumerate(fh, 1):
                     if (lineno & 255) == 0 and time.monotonic() >= deadline:
                         truncated = True
@@ -3107,18 +3390,22 @@ def _python_search_files(
                             in_pem = False
                         continue
                     if regex.search(ln[:MAX_PY_SEARCH_LINE_CHARS]):
-                        safe_ln = redact(ln)
-                        snippet = (
-                            safe_ln[:MAX_PY_SEARCH_PREVIEW_CHARS] + "..."
-                            if len(safe_ln) > MAX_PY_SEARCH_PREVIEW_CHARS
-                            else safe_ln
-                        )
-                        matches.append(f"{_fmt_rel(rel_posix)}:{lineno}:{snippet}")
                         file_hits += 1
-                        if file_hits >= 20 or len(matches) >= max_results:
+                        if output_mode == "files_with_matches":
+                            matches.append(disp_rel)
                             if len(matches) >= max_results:
                                 truncated = True
                             return
+                        if output_mode == "content":
+                            matches.append(f"{disp_rel}:{lineno}:{_fmt_snippet(ln)}")
+                            if file_hits >= 20 or len(matches) >= max_results:
+                                if len(matches) >= max_results:
+                                    truncated = True
+                                return
+                if output_mode == "count" and file_hits > 0:
+                    matches.append(f"{disp_rel}:{file_hits}")
+                    if len(matches) >= max_results:
+                        truncated = True
         except OSError:
             return
 
@@ -3197,9 +3484,24 @@ def _stream_read_file_slice(resolved: Path, start_line: int, end_line: int) -> t
 
 def _atomic_write_bytes(resolved: Path, out_bytes: bytes) -> None:
     resolved.parent.mkdir(parents=True, exist_ok=True)
+    orig_mode: int | None = None
+    if os.name != "nt":
+        try:
+            if resolved.exists() and not resolved.is_symlink():
+                orig_mode = stat.S_IMODE(resolved.stat().st_mode)
+        except OSError:
+            orig_mode = None
     tmp = resolved.with_name(f".{resolved.name}.tmp.{secrets.token_hex(6)}")
     try:
-        tmp.write_bytes(out_bytes)
+        with tmp.open("wb") as fh:
+            fh.write(out_bytes)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if orig_mode is not None:
+            try:
+                os.chmod(tmp, orig_mode)
+            except OSError:
+                pass
         os.replace(tmp, resolved)
     except Exception:
         try:
@@ -3209,10 +3511,41 @@ def _atomic_write_bytes(resolved: Path, out_bytes: bytes) -> None:
         raise
 
 
-def _checkpoint_path_validator(target: Path) -> bool:
-    """Validate that a checkpoint restore target stays inside live workspace or a writable (:rw) mount."""
+def _checkpoint_sensitive_filter(target: Path) -> bool:
+    """Return True if target is sensitive, protected, or outside active workspace/mounts."""
     try:
         if _is_link_or_junction(target):
+            return True
+        resolved = target.resolve(strict=False)
+        ws = get_workspace_root()
+        matched_root: Path | None = None
+        try:
+            resolved.relative_to(ws)
+            matched_root = ws
+        except ValueError:
+            for m in RUNTIME.get_extra_mounts():
+                eroot = m["path"]
+                try:
+                    resolved.relative_to(eroot)
+                    matched_root = eroot
+                    break
+                except ValueError:
+                    continue
+        if matched_root is None:
+            return True
+        rel = resolved.relative_to(matched_root)
+        rel_posix = rel.as_posix() if str(rel) != "." else ""
+        if not rel_posix:
+            return True
+        return _is_sensitive_path(resolved, rel_posix, base_root=matched_root)
+    except Exception:
+        return True
+
+
+def _checkpoint_path_validator(target: Path) -> bool:
+    """Validate that a checkpoint target stays inside live workspace or a writable (:rw) mount with safe ancestors."""
+    try:
+        if runtime_extras._has_link_or_junction_ancestor(target):
             return False
         resolved = target.resolve(strict=False)
         ws = get_workspace_root()
@@ -3244,6 +3577,11 @@ def _checkpoint_path_validator(target: Path) -> bool:
         low_rel = rel_posix.lower()
         if not matched_prefix and low_rel in _active_write_protected_root_files():
             return False
+        if PROTECT_SUBDIR_GOVERNANCE:
+            if resolved.name.lower() in SUBDIR_GOVERNANCE_NAMES or any(
+                low_rel == sub or low_rel.endswith("/" + sub) for sub in SUBDIR_GOVERNANCE_SUBPATHS
+            ):
+                return False
         return True
     except Exception:
         return False
@@ -3255,11 +3593,12 @@ CHECKPOINTS = runtime_extras.CheckpointStore(
     STATE_DIR,
     redact_fn=redact,
     path_validator=_checkpoint_path_validator,
+    sensitive_filter=_checkpoint_sensitive_filter,
 )
 PROCS = runtime_extras.PersistentProcessManager(
     max_procs=5,
     kill_tree_fn=_kill_proc_tree,
-    env_fn=lambda: _safe_subprocess_env(for_internal_tool=False),
+    env_fn=lambda base_root=None: _safe_subprocess_env(for_internal_tool=False, base_root=base_root),
     redact_fn=redact,
     clean_fn=code_tools.clean_terminal_output,
 )
@@ -3356,6 +3695,7 @@ def _plan_single_file_patch(raw_path: str, edits: Any) -> dict[str, Any]:
     return {
         "resolved": resolved,
         "rel": rel,
+        "orig_bytes": raw,
         "out_bytes": out_bytes,
         "edits_applied": len(edits),
         "eol": "crlf" if native_eol == "\r\n" else "lf",
@@ -3366,11 +3706,498 @@ def _plan_single_file_patch(raw_path: str, edits: Any) -> dict[str, Any]:
 
 def _safe_create_checkpoint(action: str, targets: list[tuple[Path, str]]) -> str | None:
     try:
-        cp = CHECKPOINTS.create_checkpoint(action, targets)
+        cp = CHECKPOINTS.create_checkpoint(action, targets, sensitive_filter=_checkpoint_sensitive_filter)
         return str(cp["id"]) if cp else None
     except Exception as exc:
         log.warning("Checkpoint creation failed for %s: %s", action, exc)
         return None
+
+
+@functools.lru_cache(maxsize=4)
+def _detect_shell_dialect_for_bin(bin_path: str) -> str:
+    if os.name == "nt":
+        name = Path(bin_path).name.lower() if bin_path else ""
+        if name in ("pwsh.exe", "pwsh"):
+            ver = ""
+            try:
+                cp = subprocess.run(
+                    [bin_path, "--version"],
+                    capture_output=True,
+                    timeout=1.5,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                if cp.returncode == 0:
+                    m = re.search(r"(\d+\.\d+(?:\.\d+)*)", _decode_bytes(cp.stdout).strip())
+                    if m:
+                        ver = m.group(1)
+            except Exception:
+                pass
+            ver_tag = f" {ver}" if ver else " 7+"
+            return f"PowerShell{ver_tag} (pwsh; supports '&&' and ';' with UTF-8)"
+        return "Windows PowerShell 5.1 (use ';' not '&&'; avoid bash-only syntax)"
+    base_name = Path(bin_path).name.lower() if bin_path else "sh"
+    if sys.platform == "darwin":
+        return f"macOS POSIX {base_name}"
+    return f"Linux POSIX {base_name}"
+
+
+def _get_shell_dialect() -> str:
+    ws = get_workspace_root()
+    if os.name == "nt":
+        ps_bin = (
+            cfg.find_executable_safe(("pwsh.exe",), exclude_dirs=(ws,))
+            or cfg.find_executable_safe(("powershell.exe",), exclude_dirs=(ws,))
+            or ""
+        )
+        return _detect_shell_dialect_for_bin(ps_bin)
+    sh_bin = cfg.find_executable_safe(("bash", "sh"), exclude_dirs=(ws,)) or "sh"
+    return _detect_shell_dialect_for_bin(sh_bin)
+
+
+_KNOWN_DEV_PORTS: dict[int, str] = {
+    3000: "dev-http",
+    3001: "dev-http",
+    4173: "vite-preview",
+    4200: "angular",
+    4321: "astro",
+    5000: "flask-dev",
+    5173: "vite",
+    5174: "vite",
+    5432: "postgres",
+    6006: "storybook",
+    6379: "redis",
+    8000: "web-server",
+    8080: "web-server",
+    8081: "metro-dev",
+    8888: "jupyter",
+    9000: "dev-server",
+    9222: "chrome-cdp",
+    9229: "node-inspect",
+    11434: "ollama",
+}
+
+_FALLBACK_PROBE_PORTS: tuple[int, ...] = (
+    3000, 3001, 4173, 5000, 5173, 5174, 5432, 6379, 8000, 8080, 8888, 9222, 11434
+)
+
+
+def _spec_collect_tree(ws: Path, max_entries: int = 60, timeout_sec: float = 1.5) -> dict[str, Any]:
+    """Fast breadth-first workspace tree snapshot with internal wall-clock deadline and broad-root shallow cap."""
+    cap = max(10, min(120, int(max_entries)))
+    broad_root = cfg.is_broad_root_dir(ws)
+    max_depth = 1 if broad_root else 2
+    deadline = time.monotonic() + max(0.2, min(5.0, float(timeout_sec)))
+    skip_dirs_low = {
+        ".git", ".worktrees", "node_modules", "__pycache__", ".venv", "venv",
+        "dist", "build", "target", "$recycle.bin", "system volume information",
+        "recovery", "msocache", "windows", "program files", "program files (x86)",
+        "programdata", ".idea", ".vscode", ".claude", ".cache",
+    }
+    entries: list[dict[str, str]] = []
+    seen_entries: set[str] = set()
+    truncated = False
+    timed_out = False
+    q: collections.deque[tuple[Path, int]] = collections.deque([(ws, 1)])
+
+    while q and len(entries) < cap:
+        if time.monotonic() >= deadline:
+            timed_out = True
+            truncated = True
+            break
+        cur, depth = q.popleft()
+        raw_items: list[tuple[bool, str, Path]] = []
+        raw_scanned = 0
+        try:
+            with os.scandir(cur) as it:
+                for ent in it:
+                    raw_scanned += 1
+                    if raw_scanned > 500:
+                        truncated = True
+                        break
+                    if (raw_scanned & 31) == 0 and time.monotonic() >= deadline:
+                        timed_out = True
+                        truncated = True
+                        break
+                    name = ent.name
+                    low = name.lower()
+                    if broad_root and (name.startswith(".") or name.startswith("$") or low in skip_dirs_low):
+                        continue
+                    try:
+                        if ent.is_symlink():
+                            continue
+                        is_dir = ent.is_dir(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    child_p = Path(ent.path)
+                    if _is_link_or_junction(child_p):
+                        continue
+                    raw_items.append((is_dir, name, child_p))
+        except OSError:
+            continue
+
+        raw_items.sort(key=lambda item: (not item[0], item[1].lower()))
+        for is_dir, name, child in raw_items:
+            if len(entries) >= cap:
+                truncated = True
+                break
+            if time.monotonic() >= deadline:
+                timed_out = True
+                truncated = True
+                break
+            try:
+                c_rel = child.relative_to(ws).as_posix()
+            except ValueError:
+                continue
+            key = os.path.normcase(c_rel)
+            if key in seen_entries:
+                continue
+            if _is_sensitive_path(child, c_rel, base_root=ws):
+                continue
+            seen_entries.add(key)
+            entries.append({"path": c_rel, "type": "dir" if is_dir else "file"})
+            if is_dir and depth < max_depth and name.lower() not in skip_dirs_low and not name.startswith("."):
+                q.append((child, depth + 1))
+
+    return {
+        "count": len(entries),
+        "max_depth": max_depth,
+        "broad_root": broad_root,
+        "truncated": truncated or len(entries) >= cap,
+        "timed_out": timed_out,
+        "entries": entries,
+    }
+
+
+def _spec_collect_git(ws: Path, timeout_sec: float = 1.5) -> dict[str, Any]:
+    if not _is_inside_workspace_git_repo(ws, base_root=ws):
+        return {"is_repo": False}
+    deadline = time.monotonic() + max(0.5, min(5.0, float(timeout_sec)))
+    git_bin = _find_safe_exec(("git.exe", "git") if os.name == "nt" else ("git",), "git")
+    env = _safe_subprocess_env(for_internal_tool=False, base_root=ws)
+    base_cmd = [git_bin, "--no-pager", "-c", "core.quotepath=false", "-c", "core.pager=cat"]
+    timed_out = False
+
+    def _run_g(extra: list[str]) -> tuple[int, str]:
+        nonlocal timed_out
+        rem = deadline - time.monotonic()
+        if rem <= 0.15:
+            timed_out = True
+            return -1, ""
+        try:
+            rc, out_b, _ = _run_sync_proc(base_cmd + extra, ws, env, max(1, int(rem + 0.5)))
+            return rc, redact(_decode_bytes(out_b).strip())
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            return -1, ""
+
+    rc_st, status_raw = _run_g(["status", "--porcelain=v1", "-b"])
+    rc_log, log_out = _run_g(["log", "--oneline", "-n", "5"])
+
+    branch = ""
+    status_lines: list[str] = []
+    for idx, ln in enumerate(status_raw.splitlines()):
+        if idx == 0 and ln.startswith("## "):
+            hdr = ln[3:].strip()
+            if hdr.startswith("No commits yet on "):
+                branch = hdr[len("No commits yet on "):].split("...", 1)[0].strip()
+            elif hdr.startswith("HEAD ("):
+                branch = "HEAD"
+            else:
+                branch = hdr.split("...", 1)[0].split(" ", 1)[0].strip()
+            continue
+        if ln.strip():
+            status_lines.append(ln)
+
+    recent_commits = [ln for ln in log_out.splitlines() if ln.strip()][:5]
+    head_sha = recent_commits[0].split(" ", 1)[0].strip() if recent_commits else ""
+    return {
+        "is_repo": rc_st == 0 or rc_log == 0 or bool(head_sha) or bool(branch),
+        "branch": branch,
+        "head": head_sha,
+        "dirty_count": len(status_lines),
+        "modified": status_lines[:25],
+        "recent_commits": recent_commits,
+        "timed_out": timed_out,
+    }
+
+
+def _spec_collect_runtime(eff_shell: bool) -> dict[str, Any]:
+    procs_summary: list[dict[str, Any]] = []
+    if eff_shell:
+        for p in PROCS.list_procs()[:10]:
+            procs_summary.append(
+                {
+                    "proc_id": p.get("proc_id"),
+                    "label": p.get("label"),
+                    "cwd": p.get("cwd"),
+                    "status": p.get("status"),
+                    "exit_code": p.get("exit_code"),
+                }
+            )
+    jobs_rows = (
+        _db_exec(
+            "SELECT job_id, tool, cwd, status, exit_code, created_at, finished_at FROM jobs ORDER BY created_at DESC LIMIT 5",
+            (),
+            fetchall=True,
+        )
+        or []
+    )
+    desktop_clis = [cli for cli in ("agent-desktop",) if shutil.which(cli)] if eff_shell else []
+    return {"procs": procs_summary, "recent_jobs": jobs_rows, "desktop_clis": desktop_clis}
+
+
+_KNOWN_PROCESS_SERVICES: dict[str, str] = {
+    "chrome": "chrome",
+    "msedge": "edge",
+    "firefox": "firefox",
+    "node": "node-dev",
+    "bun": "bun-dev",
+    "deno": "deno-dev",
+    "python": "python-dev",
+    "pythonw": "python-dev",
+    "uvicorn": "uvicorn",
+    "ollama": "ollama",
+    "postgres": "postgres",
+    "redis-server": "redis",
+    "mysqld": "mysql",
+    "mongod": "mongodb",
+    "nginx": "nginx",
+    "caddy": "caddy",
+    "mihomo": "proxy",
+    "clash": "proxy",
+    "clash-verge": "proxy",
+    "cloudflared": "cloudflared",
+    "tailscaled": "tailscale",
+    "dockerd": "docker",
+    "com.docker.backend": "docker",
+    "lm studio": "lm-studio",
+    "lmstudio": "lm-studio",
+    "code": "vscode",
+    "antigravity": "antigravity",
+    "magpie-app": "magpie",
+    "java": "jvm",
+    "javaw": "jvm",
+    "go": "go-dev",
+}
+
+_WIN_NOISY_EPHEMERAL_PROCS = frozenset(
+    {"svchost.exe", "services.exe", "lsass.exe", "wininit.exe", "system", "system idle process"}
+)
+
+
+def _infer_service_from_process(proc_name: str) -> str:
+    if not proc_name:
+        return ""
+    low = proc_name.strip().lower()
+    stem = low[:-4] if low.endswith(".exe") else low
+    if stem in _KNOWN_PROCESS_SERVICES:
+        return _KNOWN_PROCESS_SERVICES[stem]
+    for key, label in _KNOWN_PROCESS_SERVICES.items():
+        if key in stem:
+            return label
+    return stem[:32]
+
+
+def _win_pid_to_image_map() -> dict[int, str]:
+    """Fast (~15ms) zero-subprocess Win32 Toolhelp32 PID -> executable basename lookup."""
+    if os.name != "nt":
+        return {}
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wintypes.DWORD),
+                ("cntUsage", wintypes.DWORD),
+                ("th32ProcessID", wintypes.DWORD),
+                ("th32DefaultHeapID", ctypes.c_void_p),
+                ("th32ModuleID", wintypes.DWORD),
+                ("cntThreads", wintypes.DWORD),
+                ("th32ParentProcessID", wintypes.DWORD),
+                ("pcPriClassBase", wintypes.LONG),
+                ("dwFlags", wintypes.DWORD),
+                ("szExeFile", wintypes.WCHAR * 260),
+            ]
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+        k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+        k32.Process32FirstW.restype = wintypes.BOOL
+        k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+        k32.Process32NextW.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+
+        snap = k32.CreateToolhelp32Snapshot(0x00000002, 0)
+        if not snap or snap == wintypes.HANDLE(-1).value:
+            return {}
+        out: dict[int, str] = {}
+        try:
+            pe = _PROCESSENTRY32W()
+            pe.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+            if k32.Process32FirstW(snap, ctypes.byref(pe)):
+                while True:
+                    img = Path(str(pe.szExeFile)).name
+                    if img:
+                        out[int(pe.th32ProcessID)] = img[:64]
+                    if not k32.Process32NextW(snap, ctypes.byref(pe)):
+                        break
+        finally:
+            k32.CloseHandle(snap)
+        return out
+    except Exception:
+        return {}
+
+
+def _spec_collect_ports(eff_shell: bool) -> dict[str, Any]:
+    """Return safe loopback listening TCP ports (>=1024, strictly excluding BIND_PORT, max 20, zero remote IPs/secrets)."""
+    found_ports: set[int] = set()
+    port_pids: dict[int, int] = {}
+    port_procs: dict[int, str] = {}
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    _ALLOWED_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "0.0.0.0", "[::1]", "::1", "[::]", "::", "*", "localhost"})
+
+    def _try_add_host_port(addr: str, *, pid: int | None = None, proc_name: str = "") -> None:
+        s = addr.strip()
+        if not s or ":" not in s:
+            return
+        host, port_s = s.rsplit(":", 1)
+        host_low = host.strip().lower()
+        if host_low not in _ALLOWED_LOOPBACK_HOSTS:
+            return
+        if not port_s.isdigit():
+            return
+        p = int(port_s)
+        if 1024 <= p <= 65535 and p != BIND_PORT:
+            found_ports.add(p)
+            if pid and pid > 0 and p not in port_pids:
+                port_pids[p] = pid
+            if proc_name and p not in port_procs:
+                port_procs[p] = proc_name[:64]
+
+    try:
+        if os.name == "nt":
+            proc = subprocess.run(
+                ["netstat", "-ano", "-p", "tcp"],
+                capture_output=True,
+                timeout=1.5,
+                creationflags=creationflags,
+            )
+            if proc.returncode == 0:
+                for line in _decode_bytes(proc.stdout).splitlines():
+                    parts = line.split()
+                    if len(parts) < 4 or parts[0].upper() != "TCP":
+                        continue
+                    if parts[2].endswith(":0") or (len(parts) >= 4 and parts[3].upper() == "LISTENING"):
+                        pid_val = int(parts[4]) if (len(parts) >= 5 and parts[4].isdigit()) else None
+                        _try_add_host_port(parts[1], pid=pid_val)
+            if port_pids:
+                pid_to_img = _win_pid_to_image_map()
+                if not pid_to_img:
+                    try:
+                        tl = subprocess.run(
+                            ["tasklist", "/FO", "CSV", "/NH"],
+                            capture_output=True,
+                            timeout=2.0,
+                            creationflags=creationflags,
+                        )
+                        if tl.returncode == 0:
+                            for row in csv.reader(io.StringIO(_decode_bytes(tl.stdout))):
+                                if len(row) >= 2 and row[1].strip().isdigit():
+                                    img = Path(row[0].strip()).name
+                                    if img:
+                                        pid_to_img[int(row[1].strip())] = img[:64]
+                    except Exception:
+                        pass
+                for p, pid_v in port_pids.items():
+                    img = pid_to_img.get(pid_v, "")
+                    if img:
+                        port_procs[p] = img
+        elif sys.platform == "darwin":
+            lsof = shutil.which("lsof")
+            if lsof:
+                proc = subprocess.run([lsof, "-nP", "-iTCP", "-sTCP:LISTEN"], capture_output=True, timeout=1.5)
+                if proc.returncode == 0:
+                    for line in _decode_bytes(proc.stdout).splitlines():
+                        parts = line.split()
+                        pname = parts[0] if parts and parts[0] != "COMMAND" else ""
+                        m = re.search(r"TCP\s+(\S+):(\d+)\s+\(LISTEN\)", line)
+                        if m:
+                            _try_add_host_port(f"{m.group(1)}:{m.group(2)}", proc_name=pname)
+        else:
+            ss_bin = shutil.which("ss")
+            if ss_bin:
+                proc = subprocess.run([ss_bin, "-ltnpH"], capture_output=True, timeout=1.5)
+                if proc.returncode != 0:
+                    proc = subprocess.run([ss_bin, "-ltnH"], capture_output=True, timeout=1.5)
+                if proc.returncode == 0:
+                    for line in _decode_bytes(proc.stdout).splitlines():
+                        parts = line.split()
+                        if len(parts) >= 4:
+                            pm = re.search(r'users:\(\("([^"]+)"', line)
+                            pname = pm.group(1) if pm else ""
+                            _try_add_host_port(parts[3], proc_name=pname)
+    except Exception:
+        pass
+
+    if not found_ports:
+        for p in _FALLBACK_PROBE_PORTS:
+            if p == BIND_PORT:
+                continue
+            try:
+                with socket.create_connection(("127.0.0.1", p), timeout=0.06):
+                    found_ports.add(p)
+            except OSError:
+                continue
+
+    running_procs = PROCS.list_procs() if eff_shell else []
+    candidates: list[tuple[tuple[int, int], dict[str, Any]]] = []
+    for p in sorted(found_ports):
+        proc_name = port_procs.get(p, "")
+        if os.name == "nt" and p >= 49152 and proc_name.lower() in _WIN_NOISY_EPHEMERAL_PROCS:
+            continue
+        matched_proc_id: str | None = None
+        matched_label: str = ""
+        p_token = str(p)
+        for pr in running_procs:
+            if pr.get("status") == "running" and p_token in str(pr.get("command", "")):
+                matched_proc_id = str(pr.get("proc_id") or "")
+                matched_label = str(pr.get("label") or "")
+                break
+        svc = _KNOWN_DEV_PORTS.get(p, "") or _infer_service_from_process(proc_name)
+        item: dict[str, Any] = {"port": p, "service": svc}
+        if proc_name:
+            item["process"] = proc_name
+        if matched_proc_id:
+            item["proc_id"] = matched_proc_id
+        if matched_label:
+            item["proc_label"] = matched_label
+        prio = 0 if (matched_proc_id or p in _KNOWN_DEV_PORTS) else (1 if p < 49152 else 2)
+        candidates.append(((prio, p), item))
+
+    candidates.sort(key=lambda pair: pair[0])
+    port_list = [item for _, item in candidates[:20]]
+    return {"count": len(port_list), "truncated": len(candidates) > 20, "listening": port_list}
+
+
+def _spec_collect_hub() -> dict[str, Any]:
+    raw = MCP_HUB.get_ui_summary()
+    servers: list[dict[str, Any]] = []
+    for srv in raw.get("servers", []):
+        if not srv.get("enabled"):
+            continue
+        servers.append(
+            {
+                "name": srv.get("name"),
+                "mode": srv.get("mode"),
+                "tool_count": int(srv.get("tool_count") or len(srv.get("tools") or [])),
+                "running": bool(srv.get("running", False)),
+                "read_only": bool(srv.get("read_only", False)),
+            }
+        )
+    return {"enabled_count": len(servers), "servers": servers}
 
 
 async def handle_health(request: Request) -> JSONResponse:
@@ -3383,7 +4210,7 @@ async def handle_health(request: Request) -> JSONResponse:
         return JSONResponse(payload)
     if setup_req:
         return JSONResponse({"ok": True, "service": "task-gateway", "authenticated": False, "setup_required": True})
-    ok, err = _check_auth(request)
+    ok, err = await _check_auth_async(request)
     if not ok:
         assert err is not None
         return err
@@ -3391,28 +4218,31 @@ async def handle_health(request: Request) -> JSONResponse:
 
 
 async def handle_spec(request: Request) -> JSONResponse:
-    ok, err = _check_auth(request)
+    ok, err = await _check_auth_async(request)
     if not ok:
         assert err is not None
         return err
     snap = RUNTIME.snapshot()
     eff_ro = bool(snap["read_only"])
     eff_shell = bool(snap["allow_shell"]) and not eff_ro
+    eff_desktop = bool(snap.get("allow_desktop_handoff", False)) and not eff_ro
+    eff_clip_read = bool(snap.get("allow_clipboard_read", False)) and eff_desktop
     active_search_engine = "python" if (SEARCH_ENGINE_PREF == "python" or not _find_rg_exec()) else "rg"
     endpoints: dict[str, str] = {
         "GET /health": "Minimal liveness check (unauthenticated when Authorization header is omitted; audited & throttled when present)",
-        "GET /v1/spec": "Authenticated API specification & limits",
+        "GET /v1/spec": "Authenticated API specification & limits (optional ?include=tree,git,runtime,ports,hub)",
         "GET /v1/files/list": "Query params: path (default '.' or '@mount/...'), depth (1..4)",
         "POST /v1/files/glob": "JSON: {pattern, path='.', max_results=200} -> fast recursive filename/path glob",
-        "POST /v1/files/search": "JSON: {pattern, path='.', glob='', max_results=50} (uses rg when installed; built-in Python fallback otherwise)",
+        "POST /v1/files/search": "JSON: {pattern, path='.', glob='', max_results=50, output_mode='content', context_lines=0, case_sensitive=true}",
+        "POST /v1/files/search_batch": "JSON: {queries:[{type:'search'|'glob'|'outline', ...}], max_total_chars=60000} -> 1..8 concurrent queries in 1 roundtrip",
         "POST /v1/files/outline": "JSON: {path, max_symbols=200} -> zero-dep AST/regex code symbol & heading outline",
-        "POST /v1/files/read": "JSON: {path, start_line=1, end_line=200} -> returns has_more & next_start_line (up to 800 lines)",
-        "POST /v1/files/read_batch": "JSON: {items:[{path, start_line=1, end_line=120}]} -> read up to 10 slices / 2000 total lines in 1 roundtrip",
+        "POST /v1/files/read": "JSON: {path, start_line=1, end_line=200, line_numbers=false} -> returns has_more & next_start_line (up to 800 lines)",
+        "POST /v1/files/read_batch": "JSON: {items:[{path, start_line=1, end_line=120, line_numbers?}], line_numbers=false} -> read up to 10 slices / 2000 total lines",
         "POST /v1/files/read_image": "JSON: {path} -> read PNG/JPEG/WebP/GIF inside workspace (<=4 MiB, magic-byte verified)",
         "POST /v1/net/local_http": "JSON: {port, path='/', method='GET', headers={}, body=null, timeout_sec=5} -> loopback-only local dev server probe (SSRF-proof)",
         "POST /v1/exec": "Sync allowlisted tool (<=30s): {tool, args:[], cwd='.', timeout_sec=20}",
         "GET /jobs": "List recent jobs (?limit=20)",
-        "GET /jobs/{job_id}": "Poll live streaming async job status & redacted output (supports ?tail_chars=N)",
+        "GET /jobs/{job_id}": "Poll live streaming async job status & redacted output (?wait_sec=0..25&stdout_offset=N&stderr_offset=N&tail_chars=N)",
         "GET /v1/checkpoints": "List recent pre-mutation rollback snapshots (?limit=30)",
         "GET /v1/checkpoints/{cp_id}/diff": "Unified redacted diff for a snapshot vs current disk state",
     }
@@ -3420,12 +4250,12 @@ async def handle_spec(request: Request) -> JSONResponse:
         endpoints.update(
             {
                 "POST /v1/files/patch": "JSON: {path, edits:[...]} or {files:[{path, edits:[...]}]} (up to 4 MiB; preserves CRLF/BOM/encoding; auto-checkpoint)",
-                "POST /v1/files/patch_multi": "JSON: {files:[{path, edits:[...]}]} -> atomic multi-file patch (validates all before writing any; auto-checkpoint)",
+                "POST /v1/files/patch_multi": "JSON: {files:[{path, edits:[...]}]} -> atomic multi-file patch with rollback (validates all before writing any; auto-checkpoint)",
                 "POST /v1/files/write": "JSON: {path, content, overwrite=false} (up to 2 MiB default; auto-checkpoint)",
                 "POST /v1/files/move": "JSON: {src, dst, overwrite=false} -> rename/move inside workspace (auto-checkpoint)",
                 "POST /v1/files/delete": "JSON: {path, allow_empty_dir=false, recursive=false} -> delete file, empty dir, or safe subtree (auto-checkpoint)",
                 "POST /v1/checkpoints/{cp_id}/restore": "Atomically roll back files captured in a checkpoint",
-                "POST /jobs": "Async allowlisted job (<=600s, live output streaming): {tool, args:[], cwd='.', timeout_sec=300}",
+                "POST /jobs": "Async allowlisted job (<=600s, wait_sec 0..25 event-driven): {tool, args:[], cwd='.', timeout_sec=300, wait_sec=0}",
                 "POST /jobs/{job_id}/cancel": "Terminate running async job",
             }
         )
@@ -3437,57 +4267,126 @@ async def handle_spec(request: Request) -> JSONResponse:
             "go_test", "cargo_check", "session_sync", "wt",
         ]
     )
-    mcp_tool_names = mcp_server.list_effective_tool_names(allow_shell=eff_shell, read_only=eff_ro)
+    try:
+        mcp_tool_names = mcp_server.list_effective_tool_names(
+            allow_shell=eff_shell,
+            read_only=eff_ro,
+            allow_desktop_handoff=eff_desktop,
+        )
+    except TypeError:
+        mcp_tool_names = mcp_server.list_effective_tool_names(allow_shell=eff_shell, read_only=eff_ro)
     bridged_names = [t["name"] for t in MCP_HUB.list_exposed_tools(read_only=eff_ro)]
     if eff_shell:
-        endpoints["POST /v1/shell"] = "Sync workspace-jailed shell command (<=30s): {command, cwd='.', timeout_sec=20}"
+        endpoints["POST /v1/shell"] = "Sync workspace-jailed shell command (<=30s; pure sleep rejected): {command, cwd='.', timeout_sec=20}"
         endpoints["POST /v1/procs/start"] = "Start persistent dev server / interactive process: {command, cwd='.', label='', ready_pattern='', wait_port=0, wait_timeout_sec=0}"
-        endpoints["POST /v1/procs/read"] = "Read incremental output by monotonic cursor: {proc_id, cursor=0, max_chars=16000}"
-        endpoints["POST /v1/procs/write"] = "Write stdin or send Ctrl+C to a persistent process: {proc_id, input='', send_ctrl_c=false}"
+        endpoints["POST /v1/procs/read"] = "Read incremental output by monotonic cursor: {proc_id, cursor=0, max_chars=16000, wait_sec=0..25, wait_pattern=''}"
+        endpoints["POST /v1/procs/write"] = "Write stdin or send Ctrl+C to a persistent process: {proc_id, input='', send_ctrl_c=false, wait_sec=0..15, wait_pattern=''}"
         endpoints["GET /v1/procs/list"] = "List running and recent persistent processes"
         endpoints["POST /v1/procs/stop"] = "Stop a persistent process tree: {proc_id}"
         allowed_tools.append("shell")
-    return JSONResponse(
-        {
-            "ok": True,
-            "version": mcp_server.MCP_SERVER_VERSION,
-            "security_profile": snap["security_profile"],
-            "workspace_root": str(snap["workspace_root"]),
-            "extra_roots": {m["alias"]: str(m["path"]) for m in snap["extra_mounts"]},
-            "extra_mounts": [{"alias": m["alias"], "path": str(m["path"]), "mode": m["mode"]} for m in snap["extra_mounts"]],
-            "search_engine": active_search_engine,
-            "read_only": eff_ro,
-            "writes_paused": _is_writes_paused(),
-            "allow_shell": eff_shell,
-            "mcp_endpoint": "/mcp",
-            "oauth_metadata": "/.well-known/oauth-protected-resource",
-            "mcp_tools": mcp_tool_names + bridged_names,
-            "endpoints": endpoints,
-            "allowed_tools": allowed_tools,
-            "git_allowed_subcommands": sorted(_active_git_allowed_subcommands()),
-            "npm_bun_allowed_scripts": sorted(NPM_BUN_ALLOWED_SCRIPTS),
-            "limits": {
-                "max_request_body_bytes": MAX_REQUEST_BODY_BYTES,
-                "max_read_lines": MAX_READ_LINES,
-                "max_batch_read_items": MAX_BATCH_READ_ITEMS,
-                "max_batch_read_total_lines": MAX_BATCH_READ_TOTAL_LINES,
-                "max_read_file_bytes": MAX_READ_FILE_BYTES,
-                "max_image_read_bytes": MAX_IMAGE_READ_BYTES,
-                "max_file_write_bytes": MAX_FILE_WRITE_BYTES,
-                "max_file_patch_bytes": MAX_FILE_PATCH_BYTES,
-                "max_output_chars": MAX_OUTPUT_CHARS,
-                "max_sync_timeout": MAX_SYNC_TIMEOUT,
-                "max_job_timeout": MAX_JOB_TIMEOUT,
-                "max_concurrent_sync": MAX_CONCURRENT_SYNC,
-                "max_concurrent_jobs": MAX_CONCURRENT_JOBS,
-                "max_queued_jobs": MAX_QUEUED_JOBS,
-            },
-        }
-    )
+    if eff_desktop:
+        endpoints["POST /v1/desktop/handoff"] = "Opt-in local desktop handoff: {action:'open_url'|'open_file'|'notify'|'clipboard_write'|'clipboard_read', ...}"
+
+    spec_payload: dict[str, Any] = {
+        "ok": True,
+        "version": mcp_server.MCP_SERVER_VERSION,
+        "os": sys.platform,
+        "shell_dialect": _get_shell_dialect(),
+        "security_profile": snap["security_profile"],
+        "workspace_root": str(snap["workspace_root"]),
+        "extra_roots": {m["alias"]: str(m["path"]) for m in snap["extra_mounts"]},
+        "extra_mounts": [{"alias": m["alias"], "path": str(m["path"]), "mode": m["mode"]} for m in snap["extra_mounts"]],
+        "search_engine": active_search_engine,
+        "read_only": eff_ro,
+        "writes_paused": _is_writes_paused(),
+        "allow_shell": eff_shell,
+        "allow_desktop_handoff": eff_desktop,
+        "desktop_handoff_enabled": eff_desktop,
+        "allow_clipboard_read": eff_clip_read,
+        "mcp_endpoint": "/mcp",
+        "oauth_metadata": "/.well-known/oauth-protected-resource",
+        "mcp_tools": mcp_tool_names + bridged_names,
+        "endpoints": endpoints,
+        "allowed_tools": allowed_tools,
+        "git_allowed_subcommands": sorted(_active_git_allowed_subcommands()),
+        "npm_bun_allowed_scripts": sorted(NPM_BUN_ALLOWED_SCRIPTS),
+        "limits": {
+            "max_request_body_bytes": MAX_REQUEST_BODY_BYTES,
+            "max_read_lines": MAX_READ_LINES,
+            "max_batch_read_items": MAX_BATCH_READ_ITEMS,
+            "max_batch_read_total_lines": MAX_BATCH_READ_TOTAL_LINES,
+            "max_read_file_bytes": MAX_READ_FILE_BYTES,
+            "max_image_read_bytes": MAX_IMAGE_READ_BYTES,
+            "max_file_write_bytes": MAX_FILE_WRITE_BYTES,
+            "max_file_patch_bytes": MAX_FILE_PATCH_BYTES,
+            "max_multi_patch_files": MAX_MULTI_PATCH_FILES,
+            "max_output_chars": MAX_OUTPUT_CHARS,
+            "max_sync_timeout": MAX_SYNC_TIMEOUT,
+            "max_job_timeout": MAX_JOB_TIMEOUT,
+            "max_wait_sec": 25,
+            "max_concurrent_sync": MAX_CONCURRENT_SYNC,
+            "max_concurrent_jobs": MAX_CONCURRENT_JOBS,
+            "max_queued_jobs": MAX_QUEUED_JOBS,
+        },
+    }
+
+    include_raw = (request.query_params.get("include") or "").strip()
+    if include_raw:
+        requested = [s.strip().lower() for s in include_raw.split(",") if s.strip()]
+        valid_sections = ("tree", "git", "runtime", "ports", "hub")
+        wanted = [s for s in dict.fromkeys(requested) if s in valid_sections]
+        ws = snap["workspace_root"]
+        try:
+            tree_max = max(10, min(120, int(request.query_params.get("tree_max_entries", "60"))))
+        except ValueError:
+            tree_max = 60
+
+        async def _run_section(sec_name: str) -> tuple[str, dict[str, Any]]:
+            try:
+                if sec_name == "tree":
+                    data = await asyncio.wait_for(asyncio.to_thread(_spec_collect_tree, ws, tree_max, 1.5), timeout=2.5)
+                elif sec_name == "git":
+                    data = await asyncio.wait_for(asyncio.to_thread(_spec_collect_git, ws, 1.5), timeout=2.5)
+                elif sec_name == "runtime":
+                    data = await asyncio.wait_for(asyncio.to_thread(_spec_collect_runtime, eff_shell), timeout=2.5)
+                elif sec_name == "ports":
+                    data = await asyncio.wait_for(asyncio.to_thread(_spec_collect_ports, eff_shell), timeout=2.5)
+                elif sec_name == "hub":
+                    data = await asyncio.wait_for(asyncio.to_thread(_spec_collect_hub), timeout=2.5)
+                else:
+                    return sec_name, {"ok": False, "error": f"Unknown section: {sec_name}"}
+                return sec_name, data
+            except asyncio.TimeoutError:
+                return sec_name, {"ok": False, "timed_out": True, "error": f"Section '{sec_name}' timed out (>2.5s)"}
+            except Exception as exc:
+                return sec_name, {"ok": False, "error": redact(str(exc))}
+
+        if wanted:
+            task_map = {s: asyncio.create_task(_run_section(s)) for s in wanted}
+            done_tasks, pending_tasks = await asyncio.wait(task_map.values(), timeout=3.0)
+            for t in pending_tasks:
+                t.cancel()
+            if pending_tasks:
+                await asyncio.gather(*pending_tasks, return_exceptions=True)
+            for sec_name, task in task_map.items():
+                if task in done_tasks and not task.cancelled():
+                    try:
+                        _, sec_data = task.result()
+                        spec_payload[sec_name] = sec_data
+                    except Exception as exc:
+                        spec_payload[sec_name] = {"ok": False, "error": redact(str(exc))}
+                else:
+                    spec_payload[sec_name] = {
+                        "ok": False,
+                        "timed_out": True,
+                        "error": f"Section '{sec_name}' timed out (>3.0s budget)",
+                    }
+
+    return JSONResponse(spec_payload)
 
 
 async def handle_files_list(request: Request) -> JSONResponse:
-    ok, err = _check_auth(request)
+    ok, err = await _check_auth_async(request)
     if not ok:
         assert err is not None
         return err
@@ -3500,34 +4399,81 @@ async def handle_files_list(request: Request) -> JSONResponse:
         if not resolved.is_dir():
             return _error_json(400, "Target path is not a directory")
         entries: list[dict[str, str]] = []
+        seen_entries: set[str] = set()
         skip_dirs = {".git", ".worktrees", "node_modules", "__pycache__", ".venv", "venv", "dist", "build", "target"}
+        timed_out_flag = [False]
+        truncated_flag = [False]
 
-        def _walk(cur: Path, d: int) -> None:
-            if len(entries) >= 300:
-                return
-            try:
-                children = sorted(cur.iterdir(), key=lambda x: (not x.is_dir(), x.name.lower()))
-            except OSError:
-                return
-            for child in children:
-                if len(entries) >= 300:
-                    return
-                c_res = child.resolve(strict=False)
+        def _walk_bfs(start_dir: Path) -> None:
+            deadline = time.monotonic() + 3.0
+            q: collections.deque[tuple[Path, int]] = collections.deque([(start_dir, 1)])
+            while q and len(entries) < 300:
+                if time.monotonic() >= deadline:
+                    timed_out_flag[0] = True
+                    truncated_flag[0] = True
+                    break
+                cur, d = q.popleft()
+                raw_items: list[tuple[bool, str, Path]] = []
+                scanned = 0
                 try:
-                    c_rel = c_res.relative_to(base_root).as_posix()
-                except ValueError:
+                    with os.scandir(cur) as it:
+                        for ent in it:
+                            scanned += 1
+                            if scanned > 1000:
+                                truncated_flag[0] = True
+                                break
+                            if (scanned & 63) == 0 and time.monotonic() >= deadline:
+                                timed_out_flag[0] = True
+                                truncated_flag[0] = True
+                                break
+                            try:
+                                if ent.is_symlink():
+                                    continue
+                                is_dir = ent.is_dir(follow_symlinks=False)
+                            except OSError:
+                                continue
+                            child_p = Path(ent.path)
+                            if _is_link_or_junction(child_p):
+                                continue
+                            raw_items.append((is_dir, ent.name, child_p))
+                except OSError:
                     continue
-                if _is_sensitive_path(c_res, c_rel, base_root=base_root):
-                    continue
-                is_dir = child.is_dir() and not _is_link_or_junction(child)
-                disp = f"{root_prefix}/{c_rel}" if root_prefix else c_rel
-                entries.append({"path": disp, "type": "dir" if is_dir else "file"})
-                if is_dir and d < depth and child.name not in skip_dirs:
-                    _walk(child, d + 1)
+                raw_items.sort(key=lambda item: (not item[0], item[1].lower()))
+                for is_dir, name, child in raw_items:
+                    if len(entries) >= 300:
+                        truncated_flag[0] = True
+                        break
+                    if time.monotonic() >= deadline:
+                        timed_out_flag[0] = True
+                        truncated_flag[0] = True
+                        break
+                    try:
+                        c_rel = child.relative_to(base_root).as_posix()
+                    except ValueError:
+                        continue
+                    if _is_sensitive_path(child, c_rel, base_root=base_root):
+                        continue
+                    disp = f"{root_prefix}/{c_rel}" if root_prefix else c_rel
+                    key = os.path.normcase(disp)
+                    if key in seen_entries:
+                        continue
+                    seen_entries.add(key)
+                    entries.append({"path": disp, "type": "dir" if is_dir else "file"})
+                    if is_dir and d < depth and name not in skip_dirs:
+                        q.append((child, d + 1))
 
-        await asyncio.to_thread(_walk, resolved, 1)
+        await asyncio.to_thread(_walk_bfs, resolved)
         audit_event(ip, "GET", "/v1/files/list", 200, {"path": rel, "count": len(entries)})
-        return JSONResponse({"ok": True, "path": rel, "count": len(entries), "truncated": len(entries) >= 300, "entries": entries})
+        resp_body: dict[str, Any] = {
+            "ok": True,
+            "path": rel,
+            "count": len(entries),
+            "truncated": truncated_flag[0] or len(entries) >= 300,
+            "entries": entries,
+        }
+        if timed_out_flag[0]:
+            resp_body["timed_out"] = True
+        return JSONResponse(resp_body)
     except PermissionError as e:
         audit_event(ip, "GET", "/v1/files/list", 403, {"error": str(e)})
         return _error_json(403, str(e), hint=getattr(e, "hint", "Check path stays inside WORKSPACE_ROOT."))
@@ -3535,8 +4481,127 @@ async def handle_files_list(request: Request) -> JSONResponse:
         return _error_json(400, str(e))
 
 
+_VALID_SEARCH_OUTPUT_MODES = frozenset({"content", "files_with_matches", "count"})
+
+
+async def _execute_single_search(
+    *,
+    pattern: str,
+    path_raw: str = ".",
+    glob_pat: str = "",
+    max_results: int = 50,
+    output_mode: str = "content",
+    context_lines: int = 0,
+    case_sensitive: bool = True,
+) -> dict[str, Any]:
+    if not pattern:
+        raise ValueError("pattern is required")
+    if glob_pat and (glob_pat.startswith("-") or "\x00" in glob_pat):
+        raise ValueError("Invalid glob pattern (must not start with '-' or contain NUL bytes)")
+    mode = (output_mode or "content").strip().lower()
+    if mode not in _VALID_SEARCH_OUTPUT_MODES:
+        raise ValueError(f"Invalid output_mode {output_mode!r}; expected one of: content, files_with_matches, count")
+    ctx_n = max(0, min(3, int(context_lines or 0))) if mode == "content" else 0
+    cap = max(1, min(200, int(max_results or 50)))
+    resolved, rel, base_root, root_prefix = resolve_workspace_path_with_root(path_raw or ".", must_exist=True)
+
+    rg_bin = None if SEARCH_ENGINE_PREF == "python" else _find_rg_exec()
+    if SEARCH_ENGINE_PREF == "rg" and not rg_bin:
+        raise RuntimeError("ripgrep (rg) not found on PATH while TASK_GATEWAY_SEARCH_ENGINE=rg")
+
+    engine = "python"
+    filtered: list[str] = []
+    truncated = False
+    if rg_bin:
+        cmd: list[str] = [rg_bin]
+        if mode == "files_with_matches":
+            cmd.append("--files-with-matches")
+        elif mode == "count":
+            cmd.extend(["--count", "--with-filename"])
+        else:
+            cmd.extend(
+                [
+                    "--no-heading",
+                    "--with-filename",
+                    "--line-number",
+                    "--max-columns=2048",
+                    "--max-columns-preview",
+                    "--max-count",
+                    "20",
+                ]
+            )
+            if ctx_n > 0:
+                cmd.extend(["-C", str(ctx_n)])
+        if not case_sensitive:
+            cmd.append("-i")
+        if glob_pat:
+            cmd.extend(["--glob", glob_pat])
+        cmd.extend(_RG_DENY_IGLOBS)
+        try:
+            rel_target = "." if resolved == base_root else resolved.relative_to(base_root).as_posix()
+        except ValueError:
+            rel_target = str(resolved)
+        cmd.extend(["--", pattern, rel_target])
+
+        try:
+            async with _get_sync_semaphore():
+                _, out_b, _ = await asyncio.to_thread(
+                    _run_sync_proc,
+                    cmd,
+                    base_root,
+                    _safe_subprocess_env(),
+                    20,
+                )
+            raw_lines = [ln for ln in _decode_bytes(out_b).splitlines() if ln.strip()]
+            allowed_lines: list[str] = []
+            for ln in raw_lines:
+                norm = _normalize_rg_output_line(
+                    ln,
+                    base_root,
+                    root_prefix,
+                    output_mode=mode,
+                    context_lines=ctx_n,
+                )
+                if norm is not None:
+                    allowed_lines.append(norm)
+            truncated = len(allowed_lines) > cap
+            filtered = allowed_lines[:cap]
+            engine = "rg"
+        except FileNotFoundError:
+            if SEARCH_ENGINE_PREF == "rg":
+                raise
+            rg_bin = None
+
+    if not rg_bin:
+        async with _get_sync_semaphore():
+            filtered, truncated = await asyncio.to_thread(
+                _python_search_files,
+                resolved,
+                pattern,
+                glob_pat,
+                cap,
+                base_root=base_root,
+                root_prefix=root_prefix,
+                output_mode=mode,
+                context_lines=ctx_n,
+                case_sensitive=case_sensitive,
+            )
+        engine = "python"
+
+    return {
+        "ok": True,
+        "path": rel,
+        "engine": engine,
+        "output_mode": mode,
+        "context_lines": ctx_n,
+        "count": len(filtered),
+        "truncated": truncated,
+        "matches": filtered,
+    }
+
+
 async def handle_files_search(request: Request) -> JSONResponse:
-    ok, err = _check_auth(request)
+    ok, err = await _check_auth_async(request)
     if not ok:
         assert err is not None
         return err
@@ -3554,88 +4619,232 @@ async def handle_files_search(request: Request) -> JSONResponse:
                 hint="Pass a plain glob like '*.py' or 'src/**/*.ts' without leading '-' or NUL bytes.",
             )
         max_results = max(1, min(200, int(body.get("max_results", 50))))
-        resolved, rel, base_root, root_prefix = resolve_workspace_path_with_root(str(body.get("path", ".")), must_exist=True)
+        output_mode = str(body.get("output_mode", "content") or "content").strip().lower()
+        context_lines = int(body.get("context_lines", 0) or 0)
+        case_sensitive = bool(body.get("case_sensitive", True))
+        path_raw = str(body.get("path", ".") or ".")
 
-        rg_bin = None if SEARCH_ENGINE_PREF == "python" else _find_rg_exec()
-        if SEARCH_ENGINE_PREF == "rg" and not rg_bin:
-            return _error_json(
-                400,
-                "ripgrep (rg) not found on PATH while TASK_GATEWAY_SEARCH_ENGINE=rg",
-                hint="Install ripgrep (rg) or leave TASK_GATEWAY_SEARCH_ENGINE=auto to use the built-in Python fallback.",
-            )
-
-        engine = "python"
-        filtered: list[str]
-        truncated = False
-        if rg_bin:
-            cmd = [
-                rg_bin,
-                "--no-heading", "--line-number", "--max-columns=2048", "--max-columns-preview",
-                "--max-count", "20",
-            ]
-            if glob_pat:
-                cmd.extend(["--glob", glob_pat])
-            cmd.extend(_RG_DENY_IGLOBS)
-            cmd.extend(["--", pattern, str(resolved)])
-
-            try:
-                async with _get_sync_semaphore():
-                    _, out_b, _ = await asyncio.to_thread(
-                        _run_sync_proc,
-                        cmd,
-                        base_root,
-                        _safe_subprocess_env(),
-                        20,
-                    )
-                raw_lines = [ln for ln in _decode_bytes(out_b).splitlines() if ln.strip()]
-                allowed_lines = [
-                    redact(ln) for ln in raw_lines if _is_rg_line_allowed(ln, base_root, base_root=base_root)
-                ]
-                truncated = len(allowed_lines) > max_results
-                filtered = allowed_lines[:max_results]
-                engine = "rg"
-            except FileNotFoundError:
-                if SEARCH_ENGINE_PREF == "rg":
-                    raise
-                rg_bin = None
-
-        if not rg_bin:
-            async with _get_sync_semaphore():
-                filtered, truncated = await asyncio.to_thread(
-                    _python_search_files,
-                    resolved,
-                    pattern,
-                    glob_pat,
-                    max_results,
-                    base_root=base_root,
-                    root_prefix=root_prefix,
-                )
-            engine = "python"
-
-        audit_event(ip, "POST", "/v1/files/search", 200, {"path": rel, "engine": engine, "matches": len(filtered)})
-        return JSONResponse(
-            {
-                "ok": True,
-                "path": rel,
-                "engine": engine,
-                "count": len(filtered),
-                "truncated": truncated,
-                "matches": filtered,
-            }
+        res = await _execute_single_search(
+            pattern=pattern,
+            path_raw=path_raw,
+            glob_pat=glob_pat,
+            max_results=max_results,
+            output_mode=output_mode,
+            context_lines=context_lines,
+            case_sensitive=case_sensitive,
         )
+        audit_event(
+            ip,
+            "POST",
+            "/v1/files/search",
+            200,
+            {
+                "path": res["path"],
+                "pattern": redact(pattern)[:120],
+                "engine": res["engine"],
+                "output_mode": res["output_mode"],
+                "matches": res["count"],
+            },
+        )
+        return JSONResponse(res)
     except BodyTooLargeError as e:
         return _error_json(413, str(e), hint=f"Keep request JSON body under {MAX_REQUEST_BODY_BYTES // (1024 * 1024)} MiB.")
     except PermissionError as e:
         audit_event(ip, "POST", "/v1/files/search", 403, {"error": str(e)})
         return _error_json(403, str(e), hint=getattr(e, "hint", "Check path stays inside WORKSPACE_ROOT and is not sensitive."))
+    except RuntimeError as e:
+        return _error_json(
+            400,
+            str(e),
+            hint="Install ripgrep (rg) or leave TASK_GATEWAY_SEARCH_ENGINE=auto to use the built-in Python fallback.",
+        )
     except ValueError as e:
         return _error_json(400, str(e), hint="Check that pattern is a valid regex and parameters are well-formed.")
     except Exception as e:
         return _error_json(400, str(e))
 
 
+async def handle_files_search_batch(request: Request) -> JSONResponse:
+    ok, err = await _check_auth_async(request)
+    if not ok:
+        assert err is not None
+        return err
+    ip = _client_ip(request)
+    try:
+        body = await _read_json_body(request)
+        queries = body.get("queries")
+        if not isinstance(queries, list) or not queries:
+            return _error_json(400, "'queries' must be a non-empty list of 1..8 search/glob/outline query objects")
+        if len(queries) > 8:
+            return _error_json(400, "Too many batch search queries (max 8)")
+        max_total_chars = max(2000, min(120000, int(body.get("max_total_chars", 60000) or 60000)))
+
+        async def _run_one(idx: int, q: Any) -> dict[str, Any]:
+            if not isinstance(q, dict):
+                return {"ok": False, "index": idx, "error": "query item must be an object"}
+            qtype = str(q.get("type", "search") or "search").strip().lower()
+            try:
+                if qtype == "search":
+                    pat = str(q.get("pattern", "")).strip()
+                    res = await _execute_single_search(
+                        pattern=pat,
+                        path_raw=str(q.get("path", ".") or "."),
+                        glob_pat=str(q.get("glob", "") or "").strip(),
+                        max_results=max(1, min(100, int(q.get("max_results", 30) or 30))),
+                        output_mode=str(q.get("output_mode", "content") or "content"),
+                        context_lines=int(q.get("context_lines", 0) or 0),
+                        case_sensitive=bool(q.get("case_sensitive", True)),
+                    )
+                    return {"index": idx, "type": "search", "pattern": redact(pat)[:120], **res}
+                if qtype == "glob":
+                    pat = str(q.get("pattern", "")).strip()
+                    if not pat or "\x00" in pat:
+                        return {"ok": False, "index": idx, "type": "glob", "error": "pattern is required"}
+                    cap = max(1, min(min(MAX_GLOB_RESULTS, 200), int(q.get("max_results", 30) or 30)))
+                    resolved, rel, base_root, root_prefix = resolve_workspace_path_with_root(
+                        str(q.get("path", ".") or "."), must_exist=True
+                    )
+                    if not resolved.is_dir():
+                        return {"ok": False, "index": idx, "type": "glob", "error": "Target path is not a directory"}
+                    async with _get_sync_semaphore():
+                        matches, truncated = await asyncio.to_thread(
+                            code_tools.glob_workspace_files,
+                            base_root,
+                            resolved,
+                            pat,
+                            max_results=cap,
+                            is_sensitive_fn=lambda p, rp: _is_sensitive_path(p, rp, base_root=base_root),
+                            is_link_fn=_is_link_or_junction,
+                            skip_dirs=PY_SEARCH_SKIP_DIRS,
+                            rel_prefix=root_prefix,
+                        )
+                    return {
+                        "ok": True,
+                        "index": idx,
+                        "type": "glob",
+                        "path": rel,
+                        "pattern": pat,
+                        "count": len(matches),
+                        "truncated": truncated,
+                        "matches": matches,
+                    }
+                if qtype == "outline":
+                    raw_p = str(q.get("path", "") or "").strip()
+                    if not raw_p:
+                        return {"ok": False, "index": idx, "type": "outline", "error": "path is required"}
+                    max_syms = max(1, min(500, int(q.get("max_symbols", 150) or 150)))
+                    resolved, rel = resolve_workspace_path(raw_p, must_exist=True, reject_links=True)
+                    if not resolved.is_file():
+                        return {"ok": False, "index": idx, "type": "outline", "error": "Target path is not a regular file"}
+                    st_size = resolved.stat().st_size
+                    if st_size > MAX_OUTLINE_FILE_BYTES:
+                        return {
+                            "ok": False,
+                            "index": idx,
+                            "type": "outline",
+                            "path": rel,
+                            "error": f"File exceeds {MAX_OUTLINE_FILE_BYTES // (1024 * 1024)} MiB outline limit",
+                        }
+
+                    def _do_out() -> dict[str, Any] | None:
+                        raw = resolved.read_bytes()
+                        if b"\x00" in raw[:4096]:
+                            return None
+                        out = code_tools.extract_code_outline(resolved, _decode_bytes(raw), max_symbols=max_syms)
+                        for sym in out["symbols"]:
+                            sym["signature"] = redact(str(sym.get("signature", "")))
+                        return out
+
+                    async with _get_sync_semaphore():
+                        outline = await asyncio.to_thread(_do_out)
+                    if outline is None:
+                        return {"ok": False, "index": idx, "type": "outline", "path": rel, "error": "Binary file refused"}
+                    return {"ok": True, "index": idx, "type": "outline", "path": rel, **outline}
+                return {
+                    "ok": False,
+                    "index": idx,
+                    "type": qtype,
+                    "error": f"Unsupported query type {qtype!r}; expected 'search', 'glob', or 'outline'",
+                }
+            except Exception as exc:
+                return {"ok": False, "index": idx, "type": qtype, "error": redact(str(exc))}
+
+        raw_results = list(await asyncio.gather(*(_run_one(i, q) for i, q in enumerate(queries))))
+        budget_used = 0
+        budget_truncated = False
+        final_results: list[dict[str, Any]] = []
+        for item in raw_results:
+            if budget_used >= max_total_chars:
+                budget_truncated = True
+                final_results.append(
+                    {
+                        "ok": False,
+                        "index": item.get("index"),
+                        "type": item.get("type"),
+                        "truncated": True,
+                        "error": f"max_total_chars budget ({max_total_chars}) exhausted",
+                    }
+                )
+                continue
+            rem = max_total_chars - budget_used
+            ser = json.dumps(item, ensure_ascii=False)
+            if len(ser) > rem:
+                budget_truncated = True
+                trimmed = dict(item)
+                trimmed["truncated"] = True
+                if isinstance(trimmed.get("matches"), list):
+                    kept: list[str] = []
+                    used_m = 256
+                    for m_ln in trimmed["matches"]:
+                        if used_m + len(str(m_ln)) + 4 > rem:
+                            break
+                        kept.append(m_ln)
+                        used_m += len(str(m_ln)) + 4
+                    trimmed["matches"] = kept
+                    trimmed["count"] = len(kept)
+                elif isinstance(trimmed.get("symbols"), list):
+                    kept_s: list[Any] = []
+                    used_s = 256
+                    for sym in trimmed["symbols"]:
+                        s_len = len(json.dumps(sym, ensure_ascii=False)) + 2
+                        if used_s + s_len > rem:
+                            break
+                        kept_s.append(sym)
+                        used_s += s_len
+                    trimmed["symbols"] = kept_s
+                    trimmed["count"] = len(kept_s)
+                ser = json.dumps(trimmed, ensure_ascii=False)
+                budget_used += len(ser)
+                final_results.append(trimmed)
+            else:
+                budget_used += len(ser)
+                final_results.append(item)
+
+        ok_cnt = sum(1 for r in final_results if r.get("ok"))
+        audit_event(
+            ip,
+            "POST",
+            "/v1/files/search_batch",
+            200,
+            {"count": len(queries), "requested": len(queries), "succeeded": ok_cnt, "budget_truncated": budget_truncated},
+        )
+        return JSONResponse(
+            {
+                "ok": True,
+                "count": len(final_results),
+                "succeeded": ok_cnt,
+                "budget_truncated": budget_truncated,
+                "results": final_results,
+            }
+        )
+    except BodyTooLargeError as e:
+        return _error_json(413, str(e), hint=f"Keep request JSON body under {MAX_REQUEST_BODY_BYTES // (1024 * 1024)} MiB.")
+    except Exception as e:
+        return _error_json(400, str(e))
+
+
 async def handle_files_glob(request: Request) -> JSONResponse:
-    ok, err = _check_auth(request)
+    ok, err = await _check_auth_async(request)
     if not ok:
         assert err is not None
         return err
@@ -3674,7 +4883,7 @@ async def handle_files_glob(request: Request) -> JSONResponse:
 
 
 async def handle_files_outline(request: Request) -> JSONResponse:
-    ok, err = _check_auth(request)
+    ok, err = await _check_auth_async(request)
     if not ok:
         assert err is not None
         return err
@@ -3716,7 +4925,7 @@ async def handle_files_outline(request: Request) -> JSONResponse:
 
 
 async def handle_files_read_batch(request: Request) -> JSONResponse:
-    ok, err = _check_auth(request)
+    ok, err = await _check_auth_async(request)
     if not ok:
         assert err is not None
         return err
@@ -3728,6 +4937,7 @@ async def handle_files_read_batch(request: Request) -> JSONResponse:
             return _error_json(400, "'items' must be a non-empty list of {path, start_line?, end_line?}")
         if len(items) > MAX_BATCH_READ_ITEMS:
             return _error_json(400, f"Too many batch items (max {MAX_BATCH_READ_ITEMS})")
+        default_line_numbers = bool(body.get("line_numbers", False))
 
         def _process_batch() -> list[dict[str, Any]]:
             results: list[dict[str, Any]] = []
@@ -3746,6 +4956,7 @@ async def handle_files_read_batch(request: Request) -> JSONResponse:
                 try:
                     start_line = max(1, int(it.get("start_line", 1)))
                     req_end = int(it.get("end_line", start_line + 119))
+                    item_line_numbers = bool(it.get("line_numbers", default_line_numbers))
                     cap_span = min(MAX_READ_LINES, remaining_lines)
                     end_line = max(start_line, min(start_line + cap_span - 1, req_end))
                     resolved, rel = resolve_workspace_path(raw_p, must_exist=True)
@@ -3763,6 +4974,11 @@ async def handle_files_read_batch(request: Request) -> JSONResponse:
                     actual_end = min(end_line, total)
                     has_more = total > actual_end
                     remaining_lines -= len(selected)
+                    formatted_lines = (
+                        [f"L{start_line + off}: {ln}" for off, ln in enumerate(selected)]
+                        if item_line_numbers
+                        else selected
+                    )
                     results.append(
                         {
                             "ok": True,
@@ -3772,7 +4988,7 @@ async def handle_files_read_batch(request: Request) -> JSONResponse:
                             "end_line": actual_end,
                             "has_more": has_more,
                             "next_start_line": (actual_end + 1) if has_more else None,
-                            "content": redact("\n".join(selected)),
+                            "content": redact("\n".join(formatted_lines)),
                         }
                     )
                 except PermissionError as exc:
@@ -3785,7 +5001,7 @@ async def handle_files_read_batch(request: Request) -> JSONResponse:
 
         results = await asyncio.to_thread(_process_batch)
         ok_cnt = sum(1 for r in results if r.get("ok"))
-        audit_event(ip, "POST", "/v1/files/read_batch", 200, {"requested": len(items), "succeeded": ok_cnt})
+        audit_event(ip, "POST", "/v1/files/read_batch", 200, {"count": len(items), "requested": len(items), "succeeded": ok_cnt})
         return JSONResponse({"ok": True, "count": len(results), "succeeded": ok_cnt, "results": results})
     except BodyTooLargeError as e:
         return _error_json(413, str(e), hint=f"Keep request JSON body under {MAX_REQUEST_BODY_BYTES // (1024 * 1024)} MiB.")
@@ -3799,7 +5015,7 @@ class _NoRedirectLocal(urllib.request.HTTPRedirectHandler):
 
 
 async def handle_local_http(request: Request) -> JSONResponse:
-    ok, err = _check_auth(request)
+    ok, err = await _check_auth_async(request)
     if not ok:
         assert err is not None
         return err
@@ -3896,7 +5112,7 @@ async def handle_local_http(request: Request) -> JSONResponse:
 
 
 async def handle_files_read(request: Request) -> JSONResponse:
-    ok, err = _check_auth(request)
+    ok, err = await _check_auth_async(request)
     if not ok:
         assert err is not None
         return err
@@ -3905,6 +5121,7 @@ async def handle_files_read(request: Request) -> JSONResponse:
         body = await _read_json_body(request)
         start_line = max(1, int(body.get("start_line", 1)))
         end_line = max(start_line, min(start_line + MAX_READ_LINES - 1, int(body.get("end_line", start_line + 199))))
+        line_numbers = bool(body.get("line_numbers", False))
         resolved, rel = resolve_workspace_path(str(body.get("path", "")), must_exist=True)
         if not resolved.is_file():
             return _error_json(400, "Not a file")
@@ -3921,7 +5138,12 @@ async def handle_files_read(request: Request) -> JSONResponse:
         actual_end = min(end_line, total)
         has_more = total > actual_end
         next_start = (actual_end + 1) if has_more else None
-        content = redact("\n".join(selected))
+        formatted_lines = (
+            [f"L{start_line + off}: {ln}" for off, ln in enumerate(selected)]
+            if line_numbers
+            else selected
+        )
+        content = redact("\n".join(formatted_lines))
         audit_event(ip, "POST", "/v1/files/read", 200, {"path": rel, "lines": f"{start_line}-{actual_end}"})
         return JSONResponse(
             {
@@ -3984,18 +5206,66 @@ async def _execute_multi_file_patch(ip: str, endpoint: str, files_spec: Any) -> 
         [(p["resolved"], p["rel"]) for p in plans],
     )
 
-    def _commit_all() -> None:
+    def _commit_all() -> dict[str, Any] | None:
+        committed: list[dict[str, Any]] = []
         for p in plans:
-            _atomic_write_bytes(p["resolved"], p["out_bytes"])
+            try:
+                _atomic_write_bytes(p["resolved"], p["out_bytes"])
+                committed.append(p)
+            except Exception as commit_exc:
+                rolled_back: list[str] = []
+                rollback_errors: list[str] = []
+                for prev in reversed(committed):
+                    try:
+                        _atomic_write_bytes(prev["resolved"], prev["orig_bytes"])
+                        rolled_back.append(str(prev["rel"]))
+                    except Exception as rb_exc:
+                        rollback_errors.append(f"{prev['rel']}: {rb_exc}")
+                return {
+                    "error": f"Multi-file patch failed while writing {p['rel']}: {commit_exc}",
+                    "failed_path": str(p["rel"]),
+                    "rolled_back": rolled_back,
+                    "rollback_errors": rollback_errors,
+                }
+        return None
 
-    await asyncio.to_thread(_commit_all)
+    commit_err = await asyncio.to_thread(_commit_all)
+    if commit_err is not None:
+        audit_event(
+            ip,
+            "POST",
+            endpoint,
+            500,
+            {
+                "files": [p["rel"] for p in plans[:10]],
+                "count": len(plans),
+                "failed_path": commit_err["failed_path"],
+                "rolled_back": commit_err["rolled_back"],
+            },
+        )
+        return JSONResponse(
+            {
+                "ok": False,
+                "error": redact(commit_err["error"]),
+                "failed_path": commit_err["failed_path"],
+                "rolled_back": commit_err["rolled_back"],
+                "rollback_errors": [redact(e) for e in commit_err["rollback_errors"]],
+                "checkpoint_id": cp_id,
+            },
+            status_code=500,
+        )
     total_edits = sum(int(p["edits_applied"]) for p in plans)
     audit_event(
         ip,
         "POST",
         endpoint,
         200,
-        {"files": [p["rel"] for p in plans[:10]], "total_files": len(plans), "total_edits": total_edits},
+        {
+            "files": [p["rel"] for p in plans[:10]],
+            "count": len(plans),
+            "total_files": len(plans),
+            "total_edits": total_edits,
+        },
     )
     return JSONResponse(
         {
@@ -4018,7 +5288,7 @@ async def _execute_multi_file_patch(ip: str, endpoint: str, files_spec: Any) -> 
 
 
 async def handle_files_patch_multi(request: Request) -> JSONResponse:
-    ok, err = _check_auth(request)
+    ok, err = await _check_auth_async(request)
     if not ok:
         assert err is not None
         return err
@@ -4043,7 +5313,7 @@ async def handle_files_patch_multi(request: Request) -> JSONResponse:
 
 
 async def handle_files_patch(request: Request) -> JSONResponse:
-    ok, err = _check_auth(request)
+    ok, err = await _check_auth_async(request)
     if not ok:
         assert err is not None
         return err
@@ -4084,7 +5354,7 @@ async def handle_files_patch(request: Request) -> JSONResponse:
 
 
 async def handle_files_write(request: Request) -> JSONResponse:
-    ok, err = _check_auth(request)
+    ok, err = await _check_auth_async(request)
     if not ok:
         assert err is not None
         return err
@@ -4144,7 +5414,7 @@ def _read_bounded_image(path: Path) -> bytes:
 
 
 async def handle_files_read_image(request: Request) -> JSONResponse:
-    ok, err = _check_auth(request)
+    ok, err = await _check_auth_async(request)
     if not ok:
         assert err is not None
         return err
@@ -4194,7 +5464,7 @@ async def handle_files_read_image(request: Request) -> JSONResponse:
 
 
 async def handle_files_move(request: Request) -> JSONResponse:
-    ok, err = _check_auth(request)
+    ok, err = await _check_auth_async(request)
     if not ok:
         assert err is not None
         return err
@@ -4209,8 +5479,12 @@ async def handle_files_move(request: Request) -> JSONResponse:
         if not src_raw or not dst_raw:
             return _error_json(400, "Both 'src' and 'dst' paths are required")
         overwrite = bool(body.get("overwrite", False))
-        src_res, src_rel = resolve_workspace_path(src_raw, for_write=True, must_exist=True, reject_links=True)
-        dst_res, dst_rel = resolve_workspace_path(dst_raw, for_write=True, must_exist=False, reject_links=True)
+        src_res, src_rel, src_base_root, _ = resolve_workspace_path_with_root(
+            src_raw, for_write=True, must_exist=True, reject_links=True
+        )
+        dst_res, dst_rel, _, _ = resolve_workspace_path_with_root(
+            dst_raw, for_write=True, must_exist=False, reject_links=True
+        )
         if _is_link_or_junction(src_res):
             return _error_json(403, "Refusing to move symlink or junction")
         if src_rel == dst_rel:
@@ -4221,6 +5495,14 @@ async def handle_files_move(request: Request) -> JSONResponse:
                 return _error_json(400, "Cannot move a directory inside itself")
             except ValueError:
                 pass
+            if (
+                src_res == src_res.parent
+                or src_res == Path.home().resolve()
+                or _is_os_protected_system_path(src_res)
+                or (len(src_res.parts) == 2 and src_res.parts[1].lower() in ("users", "home"))
+            ):
+                return _error_json(403, f"Refusing to move protected system or home directory: {src_rel}")
+            await asyncio.to_thread(_validate_recursive_delete_subtree, src_res, src_base_root)
         if dst_res.exists():
             if dst_res.is_dir():
                 return _error_json(409, "Cannot overwrite an existing directory")
@@ -4234,7 +5516,22 @@ async def handle_files_move(request: Request) -> JSONResponse:
         def _do_move() -> None:
             dst_res.parent.mkdir(parents=True, exist_ok=True)
             if src_res.is_file() and dst_res.exists() and overwrite:
-                os.replace(src_res, dst_res)
+                try:
+                    os.replace(src_res, dst_res)
+                except OSError as exc:
+                    if exc.errno != errno.EXDEV:
+                        raise
+                    tmp_dst = dst_res.with_name(f".{dst_res.name}.mv.{secrets.token_hex(6)}.tmp")
+                    try:
+                        shutil.copy2(str(src_res), str(tmp_dst))
+                        os.replace(tmp_dst, dst_res)
+                        src_res.unlink()
+                    except Exception:
+                        try:
+                            tmp_dst.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        raise
             else:
                 shutil.move(str(src_res), str(dst_res))
 
@@ -4304,7 +5601,7 @@ def _validate_recursive_delete_subtree(target_dir: Path, base_root: Path) -> Non
 
 
 async def handle_files_delete(request: Request) -> JSONResponse:
-    ok, err = _check_auth(request)
+    ok, err = await _check_auth_async(request)
     if not ok:
         assert err is not None
         return err
@@ -4390,8 +5687,53 @@ def _timeout_partial_json(message: str, hint: str, exc: subprocess.TimeoutExpire
     )
 
 
+_PURE_SLEEP_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^(?:start-sleep|sleep)\s+(?:-(?:seconds|s|milliseconds|m)\s+)?\d+(?:\.\d+)?(?:\s*[smhd])?\s*$", re.IGNORECASE),
+    re.compile(r"^timeout(?:\.exe)?\s+(?:/t\s+\d+|\d+)(?:\s+/nobreak)?(?:\s*(?:>\s*(?:nul|/dev/null)|2>&1))*\s*$", re.IGNORECASE),
+    re.compile(
+        r"^ping(?:\.exe)?\s+(?:(?:-n|-c)\s+\d+\s+(?:127\.0\.0\.1|localhost|::1)|(?:127\.0\.0\.1|localhost|::1)\s+(?:-n|-c)\s+\d+)\s*(?:>\s*(?:nul|/dev/null)(?:\s*2>&1)?|2>&1\s*>\s*(?:nul|/dev/null))\s*$",
+        re.IGNORECASE,
+    ),
+)
+_PURE_PY_SLEEP_RE = re.compile(
+    r"^(?:&\s*)?[\"']?(?:python|python3|py)(?:\.exe)?[\"']?\s+-c\s+[\"']\s*import\s+time\s*;\s*time\.sleep\(\s*\d+(?:\.\d+)?\s*\)\s*[\"']\s*$",
+    re.IGNORECASE,
+)
+
+
+def _is_pure_sleep_command(command: str) -> bool:
+    """Return True ONLY for pure no-op sleep commands (compound commands with chained work stay allowed)."""
+    s = (command or "").strip()
+    if not s:
+        return False
+    if "\n" in s or "\r" in s or "|" in s or "&&" in s or "`" in s or "$(" in s:
+        return False
+    if _PURE_PY_SLEEP_RE.fullmatch(s):
+        return True
+    if ";" in s:
+        return False
+    return any(pat.fullmatch(s) for pat in _PURE_SLEEP_PATTERNS)
+
+
+def _get_active_wait_targets() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    active_jobs = (
+        _db_exec(
+            "SELECT job_id, tool, cwd, status FROM jobs WHERE status IN ('queued','running') ORDER BY created_at DESC LIMIT 10",
+            (),
+            fetchall=True,
+        )
+        or []
+    )
+    active_procs = [
+        {"proc_id": p.get("proc_id"), "label": p.get("label"), "cwd": p.get("cwd"), "status": p.get("status")}
+        for p in PROCS.list_procs()
+        if p.get("status") == "running"
+    ]
+    return active_jobs, active_procs
+
+
 async def handle_shell(request: Request) -> JSONResponse:
-    ok, err = _check_auth(request)
+    ok, err = await _check_auth_async(request)
     if not ok:
         assert err is not None
         return err
@@ -4411,6 +5753,26 @@ async def handle_shell(request: Request) -> JSONResponse:
         command = body.get("command")
         if not isinstance(command, str) or not command.strip():
             return _error_json(400, "'command' must be a non-empty string")
+        if _is_pure_sleep_command(command):
+            active_jobs, active_procs = await asyncio.to_thread(_get_active_wait_targets)
+            audit_event(
+                ip,
+                "POST",
+                "/v1/shell",
+                400,
+                {"reason": "sleep_rejected", "cmd": _sanitize_args_for_audit([command]), "command": _sanitize_args_for_audit([command])[0]},
+            )
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "code": "sleep_rejected",
+                    "error": "Pure sleep commands in shell_exec are rejected to avoid wasting roundtrips.",
+                    "active_jobs": active_jobs,
+                    "active_procs": active_procs,
+                    "hint": "Use job_status(job_id=..., wait_sec=25), job_submit(..., wait_sec=25), or proc_manage(action='read', proc_id=..., wait_sec=25, wait_pattern='...') instead of sleeping.",
+                },
+                status_code=400,
+            )
         timeout_sec = max(1, min(MAX_SYNC_TIMEOUT, int(body.get("timeout_sec", 20))))
         cwd_resolved, rel_cwd, base_root, root_prefix = resolve_workspace_path_with_root(
             str(body.get("cwd", ".")), must_exist=True, reject_links=True
@@ -4436,12 +5798,19 @@ async def handle_shell(request: Request) -> JSONResponse:
         elapsed = round(time.monotonic() - t0, 2)
         out_s, tr1 = _format_proc_output(out_b)
         err_s, tr2 = _format_proc_output(err_b)
+        sanitized_cmd = _sanitize_args_for_audit([command])
         audit_event(
             ip,
             "POST",
             "/v1/shell",
             200,
-            {"cwd": rel_cwd, "cmd": _sanitize_args_for_audit([command]), "rc": rc, "elapsed_s": elapsed},
+            {
+                "cwd": rel_cwd,
+                "cmd": sanitized_cmd,
+                "command": sanitized_cmd[0] if sanitized_cmd else "",
+                "rc": rc,
+                "elapsed_s": elapsed,
+            },
         )
         return JSONResponse(
             {
@@ -4469,8 +5838,64 @@ async def handle_shell(request: Request) -> JSONResponse:
         return _error_json(400, str(e))
 
 
+def _desktop_open_file_validator(raw_path: str) -> Path:
+    resolved, _, _, _ = resolve_workspace_path_with_root(raw_path, for_write=False, must_exist=True, reject_links=True)
+    return resolved
+
+
+async def handle_desktop_handoff(request: Request) -> JSONResponse:
+    ok, err = await _check_auth_async(request)
+    if not ok:
+        assert err is not None
+        return err
+    ip = _client_ip(request)
+    w_err = _check_write_allowed(ip, "POST", "/v1/desktop/handoff")
+    if w_err is not None:
+        return w_err
+    try:
+        body = await _read_json_body(request)
+        action = str(body.get("action", "") or "").strip().lower()
+        payload = body.get("payload") if isinstance(body.get("payload"), dict) else body
+        res = await asyncio.to_thread(
+            desktop_bridge.execute_desktop_handoff,
+            action,
+            payload,
+            allow_desktop_handoff=RUNTIME.is_allow_desktop_handoff(),
+            allow_clipboard_read=RUNTIME.is_allow_clipboard_read(),
+            path_validator=_desktop_open_file_validator,
+            redact_fn=redact,
+        )
+        audit_detail: dict[str, Any] = {"action": action}
+        if action == "open_url":
+            audit_detail["url"] = redact(str(res.get("url", "")))[:160]
+        elif action == "open_file":
+            audit_detail["path"] = str(res.get("path", ""))[:160]
+        elif action == "clipboard_write":
+            audit_detail["bytes"] = int(res.get("bytes", 0))
+        elif action == "clipboard_read":
+            audit_detail["chars"] = int(res.get("chars", 0))
+        audit_event(ip, "POST", "/v1/desktop/handoff", 200, audit_detail)
+        return JSONResponse(res)
+    except BodyTooLargeError as e:
+        return _error_json(413, str(e), hint=f"Keep request JSON body under {MAX_REQUEST_BODY_BYTES // (1024 * 1024)} MiB.")
+    except desktop_bridge.DesktopRateLimitError as e:
+        audit_event(ip, "POST", "/v1/desktop/handoff", 429, {"error": str(e)})
+        return _error_json(429, str(e), headers={"Retry-After": "12"})
+    except PermissionError as e:
+        audit_event(ip, "POST", "/v1/desktop/handoff", 403, {"error": str(e)})
+        return _error_json(403, str(e), hint=getattr(e, "hint", "Enable Desktop Handoff in /ui or TASK_GATEWAY_ALLOW_DESKTOP_HANDOFF=1."))
+    except FileNotFoundError as e:
+        return _error_json(404, str(e))
+    except ValueError as e:
+        return _error_json(400, str(e))
+    except RuntimeError as e:
+        return _error_json(503, str(e))
+    except Exception as e:
+        return _error_json(400, str(e))
+
+
 async def handle_exec(request: Request) -> JSONResponse:
-    ok, err = _check_auth(request)
+    ok, err = await _check_auth_async(request)
     if not ok:
         assert err is not None
         return err
@@ -4549,7 +5974,7 @@ async def handle_exec(request: Request) -> JSONResponse:
 
 
 async def handle_jobs_create(request: Request) -> JSONResponse:
-    ok, err = _check_auth(request)
+    ok, err = await _check_auth_async(request)
     if not ok:
         assert err is not None
         return err
@@ -4570,10 +5995,10 @@ async def handle_jobs_create(request: Request) -> JSONResponse:
         try:
             wait_sec = float(raw_wait) if raw_wait is not None else 0.0
         except (TypeError, ValueError):
-            return _error_json(400, "Invalid 'wait_sec' (must be a number 0..20)")
+            return _error_json(400, "Invalid 'wait_sec' (must be a number 0..25)")
         if wait_sec != wait_sec or wait_sec < 0.0:
-            return _error_json(400, "Invalid 'wait_sec' (must be a number 0..20)")
-        wait_sec = min(20.0, wait_sec)
+            return _error_json(400, "Invalid 'wait_sec' (must be a number 0..25)")
+        wait_sec = min(25.0, wait_sec)
         cwd_resolved, _, base_root, root_prefix = resolve_workspace_path_with_root(
             str(body.get("cwd", ".")), must_exist=True
         )
@@ -4610,6 +6035,7 @@ async def handle_jobs_create(request: Request) -> JSONResponse:
             "INSERT INTO jobs (job_id, tool, args_json, cwd, status, created_at, timeout_sec) VALUES (?,?,?,?,?,?,?)",
             (job_id, tool, json.dumps(redacted_args, ensure_ascii=False), rel_eff, "queued", time.time(), timeout_sec),
         )
+        _get_or_create_job_event(job_id)
         await asyncio.to_thread(_prune_old_jobs)
         threading.Thread(
             target=_run_job_worker,
@@ -4623,24 +6049,11 @@ async def handle_jobs_create(request: Request) -> JSONResponse:
             202,
             {"job_id": job_id, "tool": tool, "cwd": rel_eff, "args": _sanitize_args_for_audit(args)},
         )
-        next_hint = f"Use job_status(job_id='{job_id}', wait_sec=15) to wait for completion (returns early when done); do not sleep in shell_exec."
+        next_hint = f"Use job_status(job_id='{job_id}', wait_sec=25) to wait for completion (returns early when done); do not sleep in shell_exec."
         if wait_sec > 0.0:
-            deadline = time.monotonic() + wait_sec
             disc_req = request.scope.get("_orig_request") or request
-            row: dict[str, Any] | None = None
-            while not SHUTDOWN_EVENT.is_set():
-                row = await asyncio.to_thread(_db_exec, "SELECT * FROM jobs WHERE job_id=?", (job_id,), fetchone=True)
-                if row and row["status"] not in ("queued", "running"):
-                    break
-                remaining = deadline - time.monotonic()
-                if remaining <= 0.0:
-                    break
-                try:
-                    if await disc_req.is_disconnected():
-                        break
-                except Exception:
-                    pass
-                await asyncio.sleep(min(0.25, remaining))
+            await _wait_for_job_done(job_id, wait_sec, disc_req)
+            row = await asyncio.to_thread(_db_exec, "SELECT * FROM jobs WHERE job_id=?", (job_id,), fetchone=True)
             if row:
                 raw_jargs = json.loads(row.pop("args_json", "[]"))
                 row["args"] = [redact(str(a)) for a in raw_jargs] if isinstance(raw_jargs, list) else []
@@ -4648,6 +6061,12 @@ async def handle_jobs_create(request: Request) -> JSONResponse:
                     row["error"] = redact(str(row["error"]))
                 row["truncated"] = bool(row["truncated"])
                 row["running_live"] = row["status"] == "running"
+                out_s_val = row.get("stdout") if isinstance(row.get("stdout"), str) else ""
+                err_s_val = row.get("stderr") if isinstance(row.get("stderr"), str) else ""
+                row["stdout_total_len"] = len(out_s_val)
+                row["stderr_total_len"] = len(err_s_val)
+                row["stdout_next_offset"] = len(out_s_val)
+                row["stderr_next_offset"] = len(err_s_val)
                 if row.get("started_at"):
                     row["elapsed_sec"] = round((row["finished_at"] or time.time()) - row["started_at"], 2)
                 done = row["status"] not in ("queued", "running")
@@ -4675,7 +6094,7 @@ async def handle_jobs_create(request: Request) -> JSONResponse:
 
 
 async def handle_jobs_list(request: Request) -> JSONResponse:
-    ok, err = _check_auth(request)
+    ok, err = await _check_auth_async(request)
     if not ok:
         assert err is not None
         return err
@@ -4696,7 +6115,7 @@ async def handle_jobs_list(request: Request) -> JSONResponse:
 
 
 async def handle_jobs_get(request: Request) -> JSONResponse:
-    ok, err = _check_auth(request)
+    ok, err = await _check_auth_async(request)
     if not ok:
         assert err is not None
         return err
@@ -4707,27 +6126,37 @@ async def handle_jobs_get(request: Request) -> JSONResponse:
         try:
             wait_sec = float(wait_raw)
         except ValueError:
-            return _error_json(400, "Invalid 'wait_sec' query parameter (must be a number 0..20)")
+            return _error_json(400, "Invalid 'wait_sec' query parameter (must be a number 0..25)")
         if wait_sec != wait_sec or wait_sec < 0.0:
-            return _error_json(400, "Invalid 'wait_sec' query parameter (must be a number 0..20)")
-        wait_sec = min(20.0, wait_sec)
+            return _error_json(400, "Invalid 'wait_sec' query parameter (must be a number 0..25)")
+        wait_sec = min(25.0, wait_sec)
+
+    stdout_offset: int | None = None
+    stderr_offset: int | None = None
+    out_off_raw = request.query_params.get("stdout_offset", "").strip()
+    if out_off_raw:
+        try:
+            stdout_offset = int(out_off_raw)
+            if stdout_offset < 0:
+                raise ValueError()
+        except ValueError:
+            return _error_json(400, "Invalid 'stdout_offset' query parameter (must be a non-negative integer)")
+    err_off_raw = request.query_params.get("stderr_offset", "").strip()
+    if err_off_raw:
+        try:
+            stderr_offset = int(err_off_raw)
+            if stderr_offset < 0:
+                raise ValueError()
+        except ValueError:
+            return _error_json(400, "Invalid 'stderr_offset' query parameter (must be a non-negative integer)")
+
     row = await asyncio.to_thread(_db_exec, "SELECT * FROM jobs WHERE job_id=?", (job_id,), fetchone=True)
     if not row:
         return _error_json(404, f"Unknown job_id: {job_id}")
     if wait_sec > 0.0 and row["status"] in ("queued", "running"):
-        deadline = time.monotonic() + wait_sec
         disc_req = request.scope.get("_orig_request") or request
-        while row and row["status"] in ("queued", "running") and not SHUTDOWN_EVENT.is_set():
-            remaining = deadline - time.monotonic()
-            if remaining <= 0.0:
-                break
-            try:
-                if await disc_req.is_disconnected():
-                    break
-            except Exception:
-                pass
-            await asyncio.sleep(min(0.5, remaining))
-            row = await asyncio.to_thread(_db_exec, "SELECT * FROM jobs WHERE job_id=?", (job_id,), fetchone=True)
+        await _wait_for_job_done(job_id, wait_sec, disc_req)
+        row = await asyncio.to_thread(_db_exec, "SELECT * FROM jobs WHERE job_id=?", (job_id,), fetchone=True)
         if not row:
             return _error_json(404, f"Unknown job_id: {job_id}")
     raw_args = json.loads(row.pop("args_json", "[]"))
@@ -4736,6 +6165,16 @@ async def handle_jobs_get(request: Request) -> JSONResponse:
         row["error"] = redact(str(row["error"]))
     row["truncated"] = bool(row["truncated"])
     row["running_live"] = row["status"] == "running"
+
+    full_stdout = row.get("stdout") if isinstance(row.get("stdout"), str) else ""
+    full_stderr = row.get("stderr") if isinstance(row.get("stderr"), str) else ""
+    out_total = len(full_stdout)
+    err_total = len(full_stderr)
+    if stdout_offset is not None:
+        row["stdout"] = full_stdout[min(stdout_offset, out_total) :]
+    if stderr_offset is not None:
+        row["stderr"] = full_stderr[min(stderr_offset, err_total) :]
+
     tail_raw = request.query_params.get("tail_chars", "").strip()
     if tail_raw:
         try:
@@ -4748,6 +6187,10 @@ async def handle_jobs_get(request: Request) -> JSONResponse:
                 row["truncated"] = True
         except ValueError:
             pass
+    row["stdout_total_len"] = out_total
+    row["stderr_total_len"] = err_total
+    row["stdout_next_offset"] = out_total
+    row["stderr_next_offset"] = err_total
     if row["started_at"]:
         row["elapsed_sec"] = round((row["finished_at"] or time.time()) - row["started_at"], 2)
     return JSONResponse({"ok": True, "job": row})
@@ -4787,12 +6230,13 @@ async def _cancel_job_by_id(job_id: str, ip: str) -> dict[str, Any]:
         proc = _RUNNING_PROCS.get(job_id)
     if proc and proc.poll() is None:
         await asyncio.to_thread(_kill_proc_tree, proc.pid)
+    _signal_job_event(job_id)
     audit_event(ip, "POST", f"/jobs/{job_id}/cancel", 200, {})
     return {"ok": True, "job_id": job_id, "status": "cancelled"}
 
 
 async def handle_jobs_cancel(request: Request) -> JSONResponse:
-    ok, err = _check_auth(request)
+    ok, err = await _check_auth_async(request)
     if not ok:
         assert err is not None
         return err
@@ -4828,7 +6272,7 @@ async def _do_procs_start(ip: str, endpoint: str, body: dict[str, Any]) -> JSONR
     command = body.get("command")
     if not isinstance(command, str) or not command.strip():
         return _error_json(400, "'command' must be a non-empty string")
-    cwd_resolved, rel_cwd, _, root_prefix = resolve_workspace_path_with_root(
+    cwd_resolved, rel_cwd, base_root, root_prefix = resolve_workspace_path_with_root(
         str(body.get("cwd", ".")), must_exist=True, reject_links=True
     )
     if not cwd_resolved.is_dir():
@@ -4851,6 +6295,7 @@ async def _do_procs_start(ip: str, endpoint: str, body: dict[str, Any]) -> JSONR
         ready_pattern=str(body.get("ready_pattern", "") or ""),
         wait_port=wait_port,
         wait_timeout_sec=float(body.get("wait_timeout_sec", 0.0) or 0.0),
+        base_root=base_root,
     )
     audit_event(
         ip,
@@ -4871,7 +6316,16 @@ async def _do_procs_read(ip: str, endpoint: str, body: dict[str, Any]) -> JSONRe
         return _error_json(400, "'proc_id' is required")
     cursor = max(0, int(body.get("cursor", 0) or 0))
     max_chars = max(100, min(64000, int(body.get("max_chars", 16000) or 16000)))
-    res = await asyncio.to_thread(PROCS.read, proc_id, cursor=cursor, max_chars=max_chars)
+    wait_sec = max(0.0, min(25.0, float(body.get("wait_sec", 0.0) or 0.0)))
+    wait_pattern = str(body.get("wait_pattern", "") or "")
+    res = await asyncio.to_thread(
+        PROCS.read,
+        proc_id,
+        cursor=cursor,
+        max_chars=max_chars,
+        wait_sec=wait_sec,
+        wait_pattern=wait_pattern,
+    )
     return JSONResponse(res)
 
 
@@ -4884,7 +6338,18 @@ async def _do_procs_write(ip: str, endpoint: str, body: dict[str, Any]) -> JSONR
         return _error_json(400, "'proc_id' is required")
     text = str(body.get("input") if "input" in body else body.get("data", ""))
     send_ctrl_c = bool(body.get("send_ctrl_c", False))
-    res = await asyncio.to_thread(PROCS.write, proc_id, text, send_ctrl_c=send_ctrl_c)
+    wait_sec = max(0.0, min(15.0, float(body.get("wait_sec", 0.0) or 0.0)))
+    wait_pattern = str(body.get("wait_pattern", "") or "")
+    max_chars = max(100, min(64000, int(body.get("max_chars", 16000) or 16000)))
+    res = await asyncio.to_thread(
+        PROCS.write,
+        proc_id,
+        text,
+        send_ctrl_c=send_ctrl_c,
+        wait_sec=wait_sec,
+        wait_pattern=wait_pattern,
+        max_chars=max_chars,
+    )
     audit_event(ip, "POST", endpoint, 200, {"proc_id": proc_id, "ctrl_c": send_ctrl_c, "bytes": res.get("bytes_written", 0)})
     return JSONResponse(res)
 
@@ -4910,7 +6375,7 @@ async def _do_procs_stop(ip: str, endpoint: str, body: dict[str, Any]) -> JSONRe
 
 
 async def handle_procs_start(request: Request) -> JSONResponse:
-    ok, err = _check_auth(request)
+    ok, err = await _check_auth_async(request)
     if not ok:
         assert err is not None
         return err
@@ -4930,13 +6395,16 @@ async def handle_procs_start(request: Request) -> JSONResponse:
 
 
 async def handle_procs_read(request: Request) -> JSONResponse:
-    ok, err = _check_auth(request)
+    ok, err = await _check_auth_async(request)
     if not ok:
         assert err is not None
         return err
     ip = _client_ip(request)
     try:
         body = await _read_json_body(request)
+        pp_id = (request.path_params.get("proc_id") or "").strip()
+        if pp_id and not str(body.get("proc_id", "")).strip():
+            body = {**body, "proc_id": pp_id}
         return await _do_procs_read(ip, "/v1/procs/read", body)
     except KeyError as e:
         return _error_json(404, str(e))
@@ -4945,13 +6413,16 @@ async def handle_procs_read(request: Request) -> JSONResponse:
 
 
 async def handle_procs_write(request: Request) -> JSONResponse:
-    ok, err = _check_auth(request)
+    ok, err = await _check_auth_async(request)
     if not ok:
         assert err is not None
         return err
     ip = _client_ip(request)
     try:
         body = await _read_json_body(request)
+        pp_id = (request.path_params.get("proc_id") or "").strip()
+        if pp_id and not str(body.get("proc_id", "")).strip():
+            body = {**body, "proc_id": pp_id}
         return await _do_procs_write(ip, "/v1/procs/write", body)
     except KeyError as e:
         return _error_json(404, str(e))
@@ -4962,7 +6433,7 @@ async def handle_procs_write(request: Request) -> JSONResponse:
 
 
 async def handle_procs_list(request: Request) -> JSONResponse:
-    ok, err = _check_auth(request)
+    ok, err = await _check_auth_async(request)
     if not ok:
         assert err is not None
         return err
@@ -4970,7 +6441,7 @@ async def handle_procs_list(request: Request) -> JSONResponse:
 
 
 async def handle_procs_stop(request: Request) -> JSONResponse:
-    ok, err = _check_auth(request)
+    ok, err = await _check_auth_async(request)
     if not ok:
         assert err is not None
         return err
@@ -4985,7 +6456,7 @@ async def handle_procs_stop(request: Request) -> JSONResponse:
 
 
 async def handle_procs_manage(request: Request) -> JSONResponse:
-    ok, err = _check_auth(request)
+    ok, err = await _check_auth_async(request)
     if not ok:
         assert err is not None
         return err
@@ -5016,7 +6487,7 @@ async def handle_procs_manage(request: Request) -> JSONResponse:
 
 
 async def handle_checkpoints_list(request: Request) -> JSONResponse:
-    ok, err = _check_auth(request)
+    ok, err = await _check_auth_async(request)
     if not ok:
         assert err is not None
         return err
@@ -5029,7 +6500,7 @@ async def handle_checkpoints_list(request: Request) -> JSONResponse:
 
 
 async def handle_checkpoints_diff(request: Request) -> JSONResponse:
-    ok, err = _check_auth(request)
+    ok, err = await _check_auth_async(request)
     if not ok:
         assert err is not None
         return err
@@ -5039,12 +6510,14 @@ async def handle_checkpoints_diff(request: Request) -> JSONResponse:
         return JSONResponse(res)
     except FileNotFoundError as e:
         return _error_json(404, str(e))
+    except PermissionError as e:
+        return _error_json(403, str(e))
     except ValueError as e:
         return _error_json(400, str(e))
 
 
 async def handle_checkpoints_restore(request: Request) -> JSONResponse:
-    ok, err = _check_auth(request)
+    ok, err = await _check_auth_async(request)
     if not ok:
         assert err is not None
         return err
@@ -5117,151 +6590,190 @@ def _validate_candidate_root_dir(raw_dir: str, label: str, *, allow_broad_roots:
     return resolved
 
 
+_UI_CONFIG_LOCK = threading.Lock()
+
+
+def _is_broad_or_disallowed_mount_path(path: Path) -> bool:
+    return (
+        cfg.is_broad_root_dir(path)
+        or _is_os_protected_system_path(path)
+        or cfg._paths_same_or_inside(path, HOME_DIR)
+        or cfg._paths_same_or_inside(HOME_DIR, path)
+    )
+
+
 def _ui_update_config(payload: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise ValueError("Config payload must be an object")
 
-    snap = RUNTIME.snapshot()
-    env_updates: dict[str, str] = {}
-    new_ws: Path | None = None
-    new_mounts: list[dict[str, Any]] | None = None
-    new_profile: str | None = None
-    new_broad: bool | None = None
-    new_public_url: str | None = None
-    new_token: str | None = None
-    new_setup_req: bool | None = None
-    allow_token_create = False
+    with _UI_CONFIG_LOCK:
+        snap = RUNTIME.snapshot()
+        env_updates: dict[str, str | None] = {}
+        new_ws: Path | None = None
+        new_mounts: list[dict[str, Any]] | None = None
+        new_profile: str | None = None
+        new_broad: bool | None = None
+        new_desktop_handoff: bool | None = None
+        new_clipboard_read: bool | None = None
+        new_public_url: str | None = None
+        new_token: str | None = None
+        new_setup_req: bool | None = None
 
-    if "allow_broad_roots" in payload and payload["allow_broad_roots"] is not None:
-        new_broad = bool(payload["allow_broad_roots"])
-        env_updates["TASK_GATEWAY_ALLOW_BROAD_ROOTS"] = "1" if new_broad else "0"
+        if "allow_broad_roots" in payload and payload["allow_broad_roots"] is not None:
+            new_broad = bool(payload["allow_broad_roots"])
+            env_updates["TASK_GATEWAY_ALLOW_BROAD_ROOTS"] = "1" if new_broad else "0"
 
-    eff_broad = bool(snap.get("allow_broad_roots", False)) if new_broad is None else new_broad
+        if "allow_desktop_handoff" in payload and payload["allow_desktop_handoff"] is not None:
+            new_desktop_handoff = bool(payload["allow_desktop_handoff"])
+            env_updates["TASK_GATEWAY_ALLOW_DESKTOP_HANDOFF"] = "1" if new_desktop_handoff else "0"
 
-    if "workspace_root" in payload and payload["workspace_root"] is not None:
-        new_ws = _validate_candidate_root_dir(
-            str(payload["workspace_root"]), "workspace_root", allow_broad_roots=eff_broad
+        if "allow_clipboard_read" in payload and payload["allow_clipboard_read"] is not None:
+            new_clipboard_read = bool(payload["allow_clipboard_read"])
+            env_updates["TASK_GATEWAY_ALLOW_CLIPBOARD_READ"] = "1" if new_clipboard_read else "0"
+
+        eff_broad = bool(snap.get("allow_broad_roots", False)) if new_broad is None else new_broad
+
+        if "workspace_root" in payload and payload["workspace_root"] is not None:
+            new_ws = _validate_candidate_root_dir(
+                str(payload["workspace_root"]), "workspace_root", allow_broad_roots=eff_broad
+            )
+            env_updates["TASK_GATEWAY_WORKSPACE_ROOT"] = str(new_ws)
+
+        if bool(payload.get("mount_all_drives", False)):
+            if not eff_broad:
+                raise ValueError("Enable 'Allow Drive / Full-PC Roots' before mounting all system drives")
+            cur_ws = new_ws or snap["workspace_root"]
+            merged: list[dict[str, Any]] = list(snap["extra_mounts"])
+            existing_paths = {os.path.normcase(str(m["path"])) for m in merged}
+            existing_paths.add(os.path.normcase(str(cur_ws)))
+            existing_aliases = {str(m["alias"]).lower() for m in merged}
+            for dm in cfg.list_system_drive_mounts():
+                p_norm = os.path.normcase(str(dm["path"]))
+                if p_norm in existing_paths:
+                    continue
+                al = str(dm["alias"]).lower()
+                if al in existing_aliases:
+                    continue
+                merged.append(dm)
+                existing_paths.add(p_norm)
+                existing_aliases.add(al)
+            new_mounts = merged[:32]
+            env_updates["TASK_GATEWAY_EXTRA_ROOTS"] = cfg.format_extra_mounts(new_mounts)
+
+        if "extra_mounts" in payload and payload["extra_mounts"] is not None:
+            raw_mounts = payload["extra_mounts"]
+            if not isinstance(raw_mounts, list):
+                raise ValueError("'extra_mounts' must be a list")
+            if len(raw_mounts) > 32:
+                raise ValueError("Too many extra mounts (max 32)")
+            parsed_mounts: list[dict[str, Any]] = []
+            seen_aliases: set[str] = set()
+            for idx, item in enumerate(raw_mounts):
+                if not isinstance(item, dict):
+                    raise ValueError(f"extra_mounts[{idx}] must be an object")
+                alias = str(item.get("alias") or "").strip().lower()
+                if not alias or not cfg._EXTRA_ROOT_ALIAS_RE.fullmatch(alias):
+                    raise ValueError(f"Invalid mount alias: {alias!r}")
+                if alias in seen_aliases:
+                    raise ValueError(f"Duplicate mount alias: {alias!r}")
+                seen_aliases.add(alias)
+                mode = str(item.get("mode") or "rw").strip().lower()
+                if mode not in ("rw", "ro"):
+                    raise ValueError(f"Invalid mount mode for @{alias}: {mode!r} (expected 'rw' or 'ro')")
+                m_path = _validate_candidate_root_dir(
+                    str(item.get("path") or ""), f"mount @{alias}", allow_broad_roots=eff_broad
+                )
+                parsed_mounts.append({"alias": alias, "path": m_path, "mode": mode})
+            new_mounts = parsed_mounts
+            env_updates["TASK_GATEWAY_EXTRA_ROOTS"] = cfg.format_extra_mounts(parsed_mounts)
+
+        # When allow_broad_roots is disabled, reject broad workspace_root and prune any broad extra_mounts.
+        if new_broad is False:
+            cur_ws = new_ws or snap["workspace_root"]
+            if _is_broad_or_disallowed_mount_path(cur_ws):
+                raise ValueError(
+                    f"Cannot disable allow_broad_roots while workspace_root ({cur_ws}) is a filesystem root, "
+                    "user home, or control-plane ancestor; switch workspace_root to a project folder first."
+                )
+            cur_mounts = new_mounts if new_mounts is not None else list(snap["extra_mounts"])
+            kept_mounts = [m for m in cur_mounts if not _is_broad_or_disallowed_mount_path(m["path"])]
+            if len(kept_mounts) != len(cur_mounts):
+                new_mounts = kept_mounts
+                env_updates["TASK_GATEWAY_EXTRA_ROOTS"] = cfg.format_extra_mounts(kept_mounts)
+
+        if "security_profile" in payload and payload["security_profile"] is not None:
+            prof = str(payload["security_profile"]).strip().lower()
+            if prof in ("read_only", "read-only"):
+                prof = "readonly"
+            if prof not in ("power", "standard", "readonly"):
+                raise ValueError(f"Invalid security_profile: {prof!r} (expected 'power', 'standard', or 'readonly')")
+            new_profile = prof
+            env_updates["TASK_GATEWAY_SECURITY_PROFILE"] = prof
+            env_updates["TASK_GATEWAY_ALLOW_SHELL"] = "1" if prof == "power" else "0"
+            env_updates["TASK_GATEWAY_READ_ONLY"] = "1" if prof == "readonly" else "0"
+
+        if "public_url" in payload and payload["public_url"] is not None:
+            pub = str(payload["public_url"]).strip().rstrip("/")
+            if any(ch in pub for ch in ("\x00", "\r", "\n")):
+                raise ValueError("public_url must not contain control characters")
+            if pub and not pub.startswith(("https://", "http://")):
+                raise ValueError("public_url must start with https:// or http://")
+            new_public_url = pub
+            env_updates["TASK_GATEWAY_PUBLIC_URL"] = pub
+
+        complete_setup = bool(payload.get("complete_setup", False))
+        if snap["setup_required"] and (complete_setup or new_ws is not None):
+            if new_ws is None:
+                _validate_candidate_root_dir(
+                    str(snap["workspace_root"]), "workspace_root", allow_broad_roots=eff_broad
+                )
+                env_updates.setdefault("TASK_GATEWAY_WORKSPACE_ROOT", str(snap["workspace_root"]))
+            if not snap["api_token"]:
+                new_token = secrets.token_hex(32)
+                env_updates["TASK_GATEWAY_TOKEN"] = new_token
+            if new_profile is None:
+                env_updates.setdefault("TASK_GATEWAY_SECURITY_PROFILE", snap["security_profile"])
+                env_updates.setdefault("TASK_GATEWAY_ALLOW_SHELL", "1" if snap["allow_shell"] else "0")
+                env_updates.setdefault("TASK_GATEWAY_READ_ONLY", "1" if snap["read_only"] else "0")
+            new_setup_req = False
+
+        if env_updates:
+            HOME_DIR.mkdir(parents=True, exist_ok=True)
+            cfg.tighten_file_acl(HOME_DIR, is_dir=True)
+            cfg.upsert_env_values(ENV_FILE, env_updates)
+
+        if new_token is not None:
+            OAUTH_STORE.set_api_token(new_token)
+
+        updated_snap, changed_tools = RUNTIME.apply_update(
+            workspace_root=new_ws,
+            extra_mounts=new_mounts,
+            security_profile=new_profile,
+            allow_broad_roots=new_broad,
+            allow_desktop_handoff=new_desktop_handoff,
+            allow_clipboard_read=new_clipboard_read,
+            public_url=new_public_url,
+            setup_required=new_setup_req,
+            api_token=new_token,
         )
-        env_updates["TASK_GATEWAY_WORKSPACE_ROOT"] = str(new_ws)
+        if changed_tools:
+            NOTIFY_HUB.notify_tools_changed()
 
-    if bool(payload.get("mount_all_drives", False)):
-        if not eff_broad:
-            raise ValueError("Enable 'Allow Drive / Full-PC Roots' before mounting all system drives")
-        cur_ws = new_ws or snap["workspace_root"]
-        merged: list[dict[str, Any]] = list(snap["extra_mounts"])
-        existing_paths = {os.path.normcase(str(m["path"])) for m in merged}
-        existing_paths.add(os.path.normcase(str(cur_ws)))
-        existing_aliases = {str(m["alias"]).lower() for m in merged}
-        for dm in cfg.list_system_drive_mounts():
-            p_norm = os.path.normcase(str(dm["path"]))
-            if p_norm in existing_paths:
-                continue
-            al = str(dm["alias"]).lower()
-            if al in existing_aliases:
-                continue
-            merged.append(dm)
-            existing_paths.add(p_norm)
-            existing_aliases.add(al)
-        new_mounts = merged[:32]
-        env_updates["TASK_GATEWAY_EXTRA_ROOTS"] = cfg.format_extra_mounts(new_mounts)
-
-    if "extra_mounts" in payload and payload["extra_mounts"] is not None:
-        raw_mounts = payload["extra_mounts"]
-        if not isinstance(raw_mounts, list):
-            raise ValueError("'extra_mounts' must be a list")
-        if len(raw_mounts) > 32:
-            raise ValueError("Too many extra mounts (max 32)")
-        parsed_mounts: list[dict[str, Any]] = []
-        seen_aliases: set[str] = set()
-        for idx, item in enumerate(raw_mounts):
-            if not isinstance(item, dict):
-                raise ValueError(f"extra_mounts[{idx}] must be an object")
-            alias = str(item.get("alias") or "").strip().lower()
-            if not alias or not cfg._EXTRA_ROOT_ALIAS_RE.fullmatch(alias):
-                raise ValueError(f"Invalid mount alias: {alias!r}")
-            if alias in seen_aliases:
-                raise ValueError(f"Duplicate mount alias: {alias!r}")
-            seen_aliases.add(alias)
-            mode = str(item.get("mode") or "rw").strip().lower()
-            if mode not in ("rw", "ro"):
-                raise ValueError(f"Invalid mount mode for @{alias}: {mode!r} (expected 'rw' or 'ro')")
-            m_path = _validate_candidate_root_dir(
-                str(item.get("path") or ""), f"mount @{alias}", allow_broad_roots=eff_broad
-            )
-            parsed_mounts.append({"alias": alias, "path": m_path, "mode": mode})
-        new_mounts = parsed_mounts
-        env_updates["TASK_GATEWAY_EXTRA_ROOTS"] = cfg.format_extra_mounts(parsed_mounts)
-
-    if "security_profile" in payload and payload["security_profile"] is not None:
-        prof = str(payload["security_profile"]).strip().lower()
-        if prof in ("read_only", "read-only"):
-            prof = "readonly"
-        if prof not in ("power", "standard", "readonly"):
-            raise ValueError(f"Invalid security_profile: {prof!r} (expected 'power', 'standard', or 'readonly')")
-        new_profile = prof
-        env_updates["TASK_GATEWAY_SECURITY_PROFILE"] = prof
-        env_updates["TASK_GATEWAY_ALLOW_SHELL"] = "1" if prof == "power" else "0"
-        env_updates["TASK_GATEWAY_READ_ONLY"] = "1" if prof == "readonly" else "0"
-
-    if "public_url" in payload and payload["public_url"] is not None:
-        pub = str(payload["public_url"]).strip().rstrip("/")
-        if any(ch in pub for ch in ("\x00", "\r", "\n")):
-            raise ValueError("public_url must not contain control characters")
-        if pub and not pub.startswith(("https://", "http://")):
-            raise ValueError("public_url must start with https:// or http://")
-        new_public_url = pub
-        env_updates["TASK_GATEWAY_PUBLIC_URL"] = pub
-
-    complete_setup = bool(payload.get("complete_setup", False))
-    if snap["setup_required"] and (complete_setup or new_ws is not None):
-        if new_ws is None:
-            _validate_candidate_root_dir(
-                str(snap["workspace_root"]), "workspace_root", allow_broad_roots=eff_broad
-            )
-            env_updates.setdefault("TASK_GATEWAY_WORKSPACE_ROOT", str(snap["workspace_root"]))
-        if not snap["api_token"]:
-            new_token = secrets.token_hex(32)
-            env_updates["TASK_GATEWAY_TOKEN"] = new_token
-            allow_token_create = True
-        if new_profile is None:
-            env_updates.setdefault("TASK_GATEWAY_SECURITY_PROFILE", snap["security_profile"])
-            env_updates.setdefault("TASK_GATEWAY_ALLOW_SHELL", "1" if snap["allow_shell"] else "0")
-            env_updates.setdefault("TASK_GATEWAY_READ_ONLY", "1" if snap["read_only"] else "0")
-        new_setup_req = False
-
-    if env_updates:
-        HOME_DIR.mkdir(parents=True, exist_ok=True)
-        cfg.tighten_file_acl(HOME_DIR, is_dir=True)
-        cfg.upsert_env_atomic(ENV_FILE, env_updates, allow_token_create=allow_token_create)
-
-    if new_token is not None:
-        OAUTH_STORE.set_api_token(new_token)
-
-    updated_snap, changed_tools = RUNTIME.apply_update(
-        workspace_root=new_ws,
-        extra_mounts=new_mounts,
-        security_profile=new_profile,
-        allow_broad_roots=new_broad,
-        public_url=new_public_url,
-        setup_required=new_setup_req,
-        api_token=new_token,
-    )
-    if changed_tools:
-        NOTIFY_HUB.notify_tools_changed()
-
-    return {
-        "ok": True,
-        "setup_required": updated_snap["setup_required"],
-        "security_profile": updated_snap["security_profile"],
-        "allow_shell": updated_snap["allow_shell"],
-        "read_only": updated_snap["read_only"],
-        "allow_broad_roots": updated_snap["allow_broad_roots"],
-        "workspace_root": str(updated_snap["workspace_root"]),
-        "extra_mounts": [
-            {"alias": m["alias"], "path": str(m["path"]), "mode": m["mode"]}
-            for m in updated_snap["extra_mounts"]
-        ],
-    }
+        return {
+            "ok": True,
+            "setup_required": updated_snap["setup_required"],
+            "security_profile": updated_snap["security_profile"],
+            "allow_shell": updated_snap["allow_shell"],
+            "read_only": updated_snap["read_only"],
+            "allow_broad_roots": updated_snap["allow_broad_roots"],
+            "allow_desktop_handoff": updated_snap["allow_desktop_handoff"],
+            "allow_clipboard_read": updated_snap["allow_clipboard_read"],
+            "workspace_root": str(updated_snap["workspace_root"]),
+            "extra_mounts": [
+                {"alias": m["alias"], "path": str(m["path"]), "mode": m["mode"]}
+                for m in updated_snap["extra_mounts"]
+            ],
+        }
 
 
 def _ui_browse_fs(raw_path: str) -> dict[str, Any]:
@@ -5296,6 +6808,8 @@ def _ui_diff_checkpoint(cp_id: str) -> dict[str, Any]:
         return CHECKPOINTS.diff_checkpoint(cp_id)
     except FileNotFoundError as exc:
         return {"ok": False, "error": str(exc), "status_code": 404}
+    except PermissionError as exc:
+        return {"ok": False, "error": str(exc), "status_code": 403}
     except ValueError as exc:
         return {"ok": False, "error": str(exc), "status_code": 400}
 
@@ -5324,13 +6838,23 @@ async def _ui_hub_import(payload: dict[str, Any]) -> dict[str, Any]:
     mode = str(payload.get("mode") or "auto").strip().lower()
     read_only = bool(payload.get("read_only", False))
     keep_alive = bool(payload.get("keep_alive", False))
-    res = MCP_HUB.import_from_source(
-        source_path,
-        names,
-        default_mode=mode,
-        default_read_only=read_only,
-        keep_alive=keep_alive,
-    )
+    import_async = getattr(MCP_HUB, "import_from_source_async", None)
+    if callable(import_async):
+        res = await import_async(
+            source_path,
+            names,
+            default_mode=mode,
+            default_read_only=read_only,
+            keep_alive=keep_alive,
+        )
+    else:
+        res = MCP_HUB.import_from_source(
+            source_path,
+            names,
+            default_mode=mode,
+            default_read_only=read_only,
+            keep_alive=keep_alive,
+        )
     imported_names = res.get("imported_names") or []
     if imported_names:
         asyncio.create_task(
@@ -5358,12 +6882,24 @@ async def _ui_hub_batch(payload: dict[str, Any]) -> dict[str, Any]:
     raise ValueError(f"Unsupported hub batch action: {action}")
 
 
-def _ui_hub_upsert(payload: dict[str, Any]) -> dict[str, Any]:
+async def _ui_hub_upsert(payload: dict[str, Any]) -> dict[str, Any]:
+    upsert_async = getattr(MCP_HUB, "upsert_from_json_async", None)
+    if callable(upsert_async):
+        return await upsert_async(payload)
     return MCP_HUB.upsert_from_json(payload)
 
 
-def _ui_hub_toggle(name: str, payload: dict[str, Any]) -> dict[str, Any]:
+async def _ui_hub_toggle(name: str, payload: dict[str, Any]) -> dict[str, Any]:
     try:
+        toggle_async = getattr(MCP_HUB, "toggle_server_async", None)
+        if callable(toggle_async):
+            return await toggle_async(
+                name,
+                enabled=payload["enabled"] if "enabled" in payload else None,
+                mode=payload["mode"] if "mode" in payload else None,
+                read_only=payload["read_only"] if "read_only" in payload else None,
+                keep_alive=payload["keep_alive"] if "keep_alive" in payload else None,
+            )
         return MCP_HUB.toggle_server(
             name,
             enabled=payload["enabled"] if "enabled" in payload else None,
@@ -5426,7 +6962,18 @@ def _build_local_ui_overview() -> dict[str, Any]:
         c_copy["restored"] = bool(c_copy.get("restored_at"))
         cps_ui.append(c_copy)
 
-    native_cnt = len(mcp_server.list_effective_tool_names(allow_shell=eff_shell, read_only=eff_ro))
+    eff_desktop = bool(snap.get("allow_desktop_handoff", False)) and not eff_ro
+    eff_clip_read = bool(snap.get("allow_clipboard_read", False)) and eff_desktop
+    try:
+        native_cnt = len(
+            mcp_server.list_effective_tool_names(
+                allow_shell=eff_shell,
+                read_only=eff_ro,
+                allow_desktop_handoff=eff_desktop,
+            )
+        )
+    except TypeError:
+        native_cnt = len(mcp_server.list_effective_tool_names(allow_shell=eff_shell, read_only=eff_ro))
     bridged_cnt = len(MCP_HUB.list_exposed_tools(read_only=eff_ro))
 
     return {
@@ -5444,6 +6991,10 @@ def _build_local_ui_overview() -> dict[str, Any]:
         "writes_paused": _is_writes_paused(),
         "allow_shell": eff_shell,
         "allow_broad_roots": bool(snap.get("allow_broad_roots", False)),
+        "allow_desktop_handoff": bool(snap.get("allow_desktop_handoff", False)),
+        "allow_clipboard_read": bool(snap.get("allow_clipboard_read", False)),
+        "desktop_handoff_enabled": eff_desktop,
+        "clipboard_read_enabled": eff_clip_read,
         "mcp_tools_count": native_cnt + bridged_cnt,
         "mcp_hub": hub_ui,
         "procs": PROCS.list_procs(),
@@ -5458,6 +7009,8 @@ def _get_mcp_runtime_state() -> dict[str, Any]:
     snap = RUNTIME.snapshot()
     eff_ro = bool(snap["read_only"])
     eff_shell = bool(snap["allow_shell"]) and not eff_ro
+    eff_desktop = bool(snap.get("allow_desktop_handoff", False)) and not eff_ro
+    eff_clip_read = bool(snap.get("allow_clipboard_read", False)) and eff_desktop
     allowed = (
         ["git", "rg", "session_sync", "wt"]
         if eff_ro
@@ -5466,20 +7019,184 @@ def _get_mcp_runtime_state() -> dict[str, Any]:
             "go_test", "cargo_check", "session_sync", "wt",
         ] + (["shell"] if eff_shell else [])
     )
+    mount_aliases = [{"alias": m["alias"], "mode": m["mode"]} for m in snap["extra_mounts"]]
+    hub_summary = _spec_collect_hub()
+    desktop_clis = [cli for cli in ("agent-desktop",) if shutil.which(cli)] if eff_shell else []
     return {
         "workspace_root": snap["workspace_root"],
         "public_url": snap["public_url"],
         "allow_shell": eff_shell,
         "read_only": eff_ro,
         "writes_paused": _is_writes_paused(),
+        "allow_desktop_handoff": eff_desktop,
+        "allow_clipboard_read": eff_clip_read,
+        "desktop_clis": desktop_clis,
+        "is_broad_workspace": cfg.is_broad_root_dir(snap["workspace_root"]),
+        "mount_aliases": mount_aliases,
+        "hub_summary": hub_summary,
+        "shell_dialect": _get_shell_dialect(),
+        "os": sys.platform,
         "allowed_tools": allowed,
         "setup_required": bool(snap["setup_required"]),
     }
 
 
+_LOCAL_NO_STORE = {"Cache-Control": "no-store"}
+_LOCAL_UI_CSRF = ""
+
+
+def _compute_live_mcp_url() -> str:
+    pub = str(RUNTIME.get_public_url() or "").strip().rstrip("/")
+    if pub.startswith(("https://", "http://")) and "YOUR-HOST" not in pub:
+        return f"{pub}/mcp"
+    return f"http://127.0.0.1:{BIND_PORT}/mcp"
+
+
+def _guard_local_control(
+    request: Request,
+    *,
+    allow_bearer: bool = True,
+    allow_csrf: bool = True,
+) -> Response | None:
+    if not local_ui.is_strict_local_request(request, BIND_PORT):
+        return Response(status_code=404)
+    if allow_bearer:
+        tok = _extract_bearer_token(request.headers.get("authorization", ""))
+        cur_tok = RUNTIME.get_api_token()
+        if tok and cur_tok and hmac.compare_digest(tok, cur_tok):
+            return None
+    if allow_csrf and _LOCAL_UI_CSRF:
+        if local_ui._is_valid_local_origin(request, BIND_PORT):
+            got = (
+                request.headers.get("x-gembridge-ui-csrf")
+                or request.headers.get("x-gembridge-csrf")
+                or ""
+            ).strip()
+            if got and hmac.compare_digest(got, _LOCAL_UI_CSRF):
+                return None
+    return JSONResponse(
+        {"ok": False, "error": "Unauthorized local control request (requires valid UI CSRF or Bearer token)"},
+        status_code=403,
+        headers=_LOCAL_NO_STORE,
+    )
+
+
+async def handle_local_runtime_url(request: Request) -> Response:
+    blocked = _guard_local_control(request, allow_bearer=True, allow_csrf=True)
+    if blocked is not None:
+        return blocked
+    try:
+        body = await _read_json_body(request, max_bytes=16 * 1024)
+    except Exception:
+        return JSONResponse({"ok": False, "error": "Invalid JSON body"}, status_code=400, headers=_LOCAL_NO_STORE)
+    if "public_url" not in body or body["public_url"] is None:
+        return JSONResponse({"ok": False, "error": "'public_url' is required"}, status_code=400, headers=_LOCAL_NO_STORE)
+    pub = str(body.get("public_url", "")).strip().rstrip("/")
+    if any(ch in pub for ch in ("\x00", "\r", "\n")):
+        return JSONResponse({"ok": False, "error": "public_url must not contain control characters"}, status_code=400, headers=_LOCAL_NO_STORE)
+    if pub and not pub.startswith(("https://", "http://")):
+        return JSONResponse({"ok": False, "error": "public_url must start with https:// or http://"}, status_code=400, headers=_LOCAL_NO_STORE)
+    persist = bool(body.get("persist", False))
+
+    def _apply() -> None:
+        with _UI_CONFIG_LOCK:
+            if persist:
+                HOME_DIR.mkdir(parents=True, exist_ok=True)
+                cfg.tighten_file_acl(HOME_DIR, is_dir=True)
+                cfg.upsert_env_values(ENV_FILE, {"TASK_GATEWAY_PUBLIC_URL": pub})
+            RUNTIME.apply_update(public_url=pub)
+
+    try:
+        await asyncio.to_thread(_apply)
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": redact(str(exc))}, status_code=400, headers=_LOCAL_NO_STORE)
+
+    mcp_url = _compute_live_mcp_url()
+    audit_event("127.0.0.1", "POST", "/_local/api/runtime-url", 200, {"persist": persist, "has_url": bool(pub)})
+    return JSONResponse(
+        {"ok": True, "public_url": pub, "mcp_url": mcp_url, "persisted": persist},
+        status_code=200,
+        headers=_LOCAL_NO_STORE,
+    )
+
+
+async def handle_local_pairing_code(request: Request) -> Response:
+    blocked = _guard_local_control(request, allow_bearer=True, allow_csrf=True)
+    if blocked is not None:
+        return blocked
+    ttl_sec = 120
+    raw_body = await request.body()
+    if raw_body and raw_body.strip():
+        try:
+            body = json.loads(raw_body.decode("utf-8"))
+            if isinstance(body, dict) and "ttl_sec" in body and body["ttl_sec"] is not None:
+                ttl_sec = max(30, min(300, int(body["ttl_sec"])))
+        except Exception:
+            return JSONResponse({"ok": False, "error": "Invalid JSON body"}, status_code=400, headers=_LOCAL_NO_STORE)
+    try:
+        res = await asyncio.to_thread(OAUTH_STORE.create_pairing_code, ttl_sec=ttl_sec)
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": redact(str(exc))}, status_code=500, headers=_LOCAL_NO_STORE)
+    mcp_url = _compute_live_mcp_url()
+    audit_event("127.0.0.1", "POST", "/_local/api/oauth/pairing-code", 200, {"ttl_sec": int(res.get("ttl_sec", ttl_sec))})
+    return JSONResponse(
+        {
+            "ok": True,
+            "code": res["code"],
+            "expires_at": res["expires_at"],
+            "ttl_sec": res["ttl_sec"],
+            "mcp_url": mcp_url,
+        },
+        status_code=200,
+        headers=_LOCAL_NO_STORE,
+    )
+
+
+async def handle_local_hub_presets(request: Request) -> Response:
+    if not local_ui.is_strict_local_request(request, BIND_PORT):
+        return Response(status_code=404)
+    try:
+        presets = await asyncio.to_thread(MCP_HUB.list_presets)
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": redact(str(exc))}, status_code=500, headers=_LOCAL_NO_STORE)
+    return JSONResponse({"ok": True, "presets": presets}, status_code=200, headers=_LOCAL_NO_STORE)
+
+
+async def handle_local_hub_preset(request: Request) -> Response:
+    blocked = _guard_local_control(request, allow_bearer=True, allow_csrf=True)
+    if blocked is not None:
+        return blocked
+    try:
+        body = await _read_json_body(request, max_bytes=64 * 1024)
+    except Exception:
+        return JSONResponse({"ok": False, "error": "Invalid JSON body"}, status_code=400, headers=_LOCAL_NO_STORE)
+    preset_id = str(body.get("preset_id") or body.get("id") or "").strip()
+    if not preset_id:
+        return JSONResponse({"ok": False, "error": "'preset_id' is required"}, status_code=400, headers=_LOCAL_NO_STORE)
+    overrides = body.get("overrides")
+    if overrides is not None and not isinstance(overrides, dict):
+        return JSONResponse({"ok": False, "error": "'overrides' must be an object"}, status_code=400, headers=_LOCAL_NO_STORE)
+    try:
+        cfg_obj = await asyncio.to_thread(MCP_HUB.build_preset_config, preset_id, overrides=overrides)
+        res = await _ui_hub_upsert(cfg_obj)
+    except ValueError as exc:
+        return JSONResponse({"ok": False, "error": redact(str(exc))}, status_code=400, headers=_LOCAL_NO_STORE)
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": redact(str(exc))}, status_code=500, headers=_LOCAL_NO_STORE)
+    if bool(body.get("probe", False)):
+        srv_name = str((res.get("server") or {}).get("name") or cfg_obj.get("name") or "").strip()
+        if srv_name:
+            asyncio.create_task(MCP_HUB.probe_server(srv_name))
+    audit_event("127.0.0.1", "POST", "/_local/api/hub/preset", 200, {"preset_id": preset_id[:64]})
+    return JSONResponse({"ok": True, "preset_id": preset_id, **res}, status_code=200, headers=_LOCAL_NO_STORE)
+
+
 @asynccontextmanager
 async def _lifespan(_app: Starlette):
     SHUTDOWN_EVENT.clear()
+    bind_loop = getattr(MCP_HUB, "bind_loop", None)
+    if callable(bind_loop):
+        bind_loop(asyncio.get_running_loop())
     try:
         yield
     finally:
@@ -5501,6 +7218,7 @@ routes = [
     Route("/v1/files/list", handle_files_list, methods=["GET"]),
     Route("/v1/files/glob", handle_files_glob, methods=["POST"]),
     Route("/v1/files/search", handle_files_search, methods=["POST"]),
+    Route("/v1/files/search_batch", handle_files_search_batch, methods=["POST"]),
     Route("/v1/files/outline", handle_files_outline, methods=["POST"]),
     Route("/v1/files/read", handle_files_read, methods=["POST"]),
     Route("/v1/files/read_batch", handle_files_read_batch, methods=["POST"]),
@@ -5511,11 +7229,14 @@ routes = [
     Route("/v1/files/move", handle_files_move, methods=["POST"]),
     Route("/v1/files/delete", handle_files_delete, methods=["POST"]),
     Route("/v1/net/local_http", handle_local_http, methods=["POST"]),
+    Route("/v1/desktop/handoff", handle_desktop_handoff, methods=["POST"]),
     Route("/v1/shell", handle_shell, methods=["POST"]),
     Route("/v1/exec", handle_exec, methods=["POST"]),
     Route("/v1/procs/start", handle_procs_start, methods=["POST"]),
     Route("/v1/procs/read", handle_procs_read, methods=["POST"]),
+    Route("/v1/procs/{proc_id}/read", handle_procs_read, methods=["POST"]),
     Route("/v1/procs/write", handle_procs_write, methods=["POST"]),
+    Route("/v1/procs/{proc_id}/write", handle_procs_write, methods=["POST"]),
     Route("/v1/procs/list", handle_procs_list, methods=["GET"]),
     Route("/v1/procs/stop", handle_procs_stop, methods=["POST"]),
     Route("/v1/checkpoints", handle_checkpoints_list, methods=["GET"]),
@@ -5525,6 +7246,10 @@ routes = [
     Route("/jobs", handle_jobs_list, methods=["GET"]),
     Route("/jobs/{job_id}", handle_jobs_get, methods=["GET"]),
     Route("/jobs/{job_id}/cancel", handle_jobs_cancel, methods=["POST"]),
+    Route("/_local/api/runtime-url", handle_local_runtime_url, methods=["POST"]),
+    Route("/_local/api/oauth/pairing-code", handle_local_pairing_code, methods=["POST"]),
+    Route("/_local/api/hub/presets", handle_local_hub_presets, methods=["GET"]),
+    Route("/_local/api/hub/preset", handle_local_hub_preset, methods=["POST"]),
 ]
 
 routes.extend(
@@ -5552,6 +7277,7 @@ routes.extend(
             "files_list": handle_files_list,
             "files_glob": handle_files_glob,
             "files_search": handle_files_search,
+            "files_search_batch": handle_files_search_batch,
             "files_outline": handle_files_outline,
             "files_read": handle_files_read,
             "files_read_batch": handle_files_read_batch,
@@ -5562,6 +7288,7 @@ routes.extend(
             "files_move": handle_files_move,
             "files_delete": handle_files_delete,
             "local_http": handle_local_http,
+            "desktop_handoff": handle_desktop_handoff,
             "shell": handle_shell,
             "exec": handle_exec,
             "procs_manage": handle_procs_manage,
@@ -5570,6 +7297,9 @@ routes.extend(
             "procs_write": handle_procs_write,
             "procs_list": handle_procs_list,
             "procs_stop": handle_procs_stop,
+            "checkpoints_list": handle_checkpoints_list,
+            "checkpoints_diff": handle_checkpoints_diff,
+            "checkpoints_restore": handle_checkpoints_restore,
             "jobs_create": handle_jobs_create,
             "jobs_list": handle_jobs_list,
             "jobs_get": handle_jobs_get,
@@ -5578,31 +7308,57 @@ routes.extend(
     )
 )
 
-routes.extend(
-    local_ui.build_local_ui_routes(
-        bind_port=BIND_PORT,
-        api_token=RUNTIME.get_api_token,
-        get_overview=_build_local_ui_overview,
-        set_writes_paused=_set_writes_paused,
-        cancel_job=lambda jid: _cancel_job_by_id(jid, "127.0.0.1"),
-        get_job_output=_ui_get_job_output,
-        revoke_all_oauth=OAUTH_STORE.revoke_all_tokens,
-        audit_event=audit_event,
-        update_config=_ui_update_config,
-        browse_fs=_ui_browse_fs,
-        write_proc=_ui_write_proc,
-        stop_proc=_ui_stop_proc,
-        diff_checkpoint=_ui_diff_checkpoint,
-        restore_checkpoint=_ui_restore_checkpoint,
-        hub_discover=_ui_hub_discover,
-        hub_upsert=_ui_hub_upsert,
-        hub_import=_ui_hub_import,
-        hub_toggle=_ui_hub_toggle,
-        hub_refresh=_ui_hub_refresh,
-        hub_delete=_ui_hub_delete,
-        hub_batch=_ui_hub_batch,
-    )
+_LOCAL_UI_ROUTES = local_ui.build_local_ui_routes(
+    bind_port=BIND_PORT,
+    api_token=RUNTIME.get_api_token,
+    get_overview=_build_local_ui_overview,
+    set_writes_paused=_set_writes_paused,
+    cancel_job=lambda jid: _cancel_job_by_id(jid, "127.0.0.1"),
+    get_job_output=_ui_get_job_output,
+    revoke_all_oauth=OAUTH_STORE.revoke_all_tokens,
+    audit_event=audit_event,
+    update_config=_ui_update_config,
+    browse_fs=_ui_browse_fs,
+    write_proc=_ui_write_proc,
+    stop_proc=_ui_stop_proc,
+    diff_checkpoint=_ui_diff_checkpoint,
+    restore_checkpoint=_ui_restore_checkpoint,
+    hub_discover=_ui_hub_discover,
+    hub_upsert=_ui_hub_upsert,
+    hub_import=_ui_hub_import,
+    hub_toggle=_ui_hub_toggle,
+    hub_refresh=_ui_hub_refresh,
+    hub_delete=_ui_hub_delete,
+    hub_batch=_ui_hub_batch,
 )
+routes.extend(_LOCAL_UI_ROUTES)
+
+
+def _extract_local_ui_csrf(ui_routes: list[Route]) -> str:
+    getter = getattr(local_ui, "get_active_ui_csrf", None) or getattr(local_ui, "get_last_ui_csrf", None)
+    if callable(getter):
+        tok = str(getter() or "").strip()
+        if tok:
+            return tok
+    for r in ui_routes:
+        ep = getattr(r, "endpoint", None)
+        if ep is None:
+            continue
+        try:
+            cv = inspect.getclosurevars(ep).nonlocals
+            if isinstance(cv.get("ui_csrf"), str) and cv["ui_csrf"]:
+                return cv["ui_csrf"]
+            guard = cv.get("_guard_local")
+            if callable(guard):
+                gcv = inspect.getclosurevars(guard).nonlocals
+                if isinstance(gcv.get("ui_csrf"), str) and gcv["ui_csrf"]:
+                    return gcv["ui_csrf"]
+        except Exception:
+            continue
+    return ""
+
+
+_LOCAL_UI_CSRF = _extract_local_ui_csrf(_LOCAL_UI_ROUTES)
 
 app = Starlette(
     debug=False,
