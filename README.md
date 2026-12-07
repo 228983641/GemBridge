@@ -1,125 +1,126 @@
 # GemBridge
 
-![GemBridge Hero Banner](assets/gembridge-hero.png)
-
 [![CI](https://github.com/mingzi206-gh/GemBridge/actions/workflows/ci.yml/badge.svg)](https://github.com/mingzi206-gh/GemBridge/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/mingzi206-gh/GemBridge)](https://github.com/mingzi206-gh/GemBridge/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Python 3.11+](https://img.shields.io/badge/python-3.11+-3776ab.svg)](requirements.txt)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11+-3776ab.svg)](pyproject.toml)
 
 **English** | [简体中文](README_zh.md)
 
-> **Unlock your idle Gemini Web subscription quota on local code repositories.** GemBridge is a lean, hardened **native Remote MCP Server (`/mcp`, OAuth 2.1 PKCE + Bearer)** and **Async REST Gateway (`/v1/*`, `/jobs`)** connecting cloud AI agents (Gemini Web, Claude Web, Gemini Task / Scheduled Tasks) and local coding agents (Antigravity, Claude Code, Codex, Cursor) over **HTTPS** (**Tailscale Funnel** or zero-account **Cloudflare Quick Tunnel**).
+GemBridge is a local MCP server (`/mcp`, OAuth 2.1 + Bearer) and async task gateway (`/v1/*`, `/jobs`) that lets cloud AI clients like Gemini Web and Claude Web work directly on your local repositories over HTTPS.
 
-No domain purchase required. No third-party MCP server needed. Two Python runtime dependencies (`starlette`, `uvicorn`). Live-verified on Gemini Web.
+It requires no custom domain, runs with two Python dependencies (`starlette`, `uvicorn`), and includes a loopback-only desktop console for managing workspaces, permissions, checkpoints, and local `stdio` MCP servers.
 
----
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/console-overview-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="assets/console-overview-light.png">
+  <img alt="GemBridge Local Control Center" src="assets/console-overview-light.png">
+</picture>
 
-## Architecture
+## What it does
 
-![GemBridge Architecture](assets/architecture.svg)
+- **Native Remote MCP (`/mcp`)**: Streamable HTTP (`2025-11-25`) with built-in OAuth 2.1 (PKCE S256, Dynamic Client Registration, metadata discovery) and Bearer auth.
+- **Local Control Center (`/ui`)**: Loopback-only web console (`http://127.0.0.1:8787/ui`, returns `404` on any proxied request) to change folders, switch permission profiles live, manage mounted directories, inspect background processes, and roll back file edits.
+- **Local MCP Hub**: Imports existing local `stdio` MCP servers from Claude Desktop, Claude Code, Cursor, Antigravity, Gemini CLI, and VS Code, with `direct` and 2-tool `catalog` routing so large tool packs stay within cloud model limits.
+- **Automatic Snapshots & Guardrails**: Saves pre-mutation file snapshots with diff/rollback, keeps `.env`, `.ssh`, private keys, OS core directories, and `~/.local-agent-gateway` isolated, and redacts secrets from tool output.
 
----
+## Quickstart
 
-## Core Components
+Requires Python 3.11+ and an HTTPS tunnel when connecting cloud clients ([Tailscale Funnel](https://tailscale.com/) for a permanent `*.ts.net` URL, or [cloudflared](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/) for an instant no-account `*.trycloudflare.com` URL). `git` and `ripgrep` (`rg`) are optional; text search falls back to Python when `rg` is not installed.
 
-- **`gateway/task_gateway.py`, `gateway/code_tools.py` & `gateway/runtime_extras.py`**: Loopback-only ASGI gateway (`127.0.0.1:8787`) with thread-safe live `RuntimeConfig` hot-reload, strong 64-hex constant-time case-insensitive Bearer auth, rightmost trusted-proxy IP rate limiting (`10 fails / 5m -> 429` with throttled valid-token recovery), primary workspace + multi-root `@alias` mounts with per-mount `:rw` / `:ro` enforcement (`TASK_GATEWAY_EXTRA_ROOTS`), 3 live-switchable security profiles (**Power** default / **Standard** / **Read-Only**), narrowed sensitive-file guardrails (source files like `secret_manager.py` work normally while `.env*`/`*.key`/`*.pem`/`secrets.json` stay blocked), native EOL/BOM/encoding-preserving single- & atomic multi-file `files_patch`, safe `recursive` `files_delete`, silent pre-mutation **Checkpoints + 1-click rollback**, **Persistent Processes (`proc_manage`)** for dev servers/REPLs with stdin & Ctrl+C, 7-method SSRF-proof `local_http_check`, expanded daily `git`/`ruff`/`mypy`/`cargo build`/dynamic `package.json` scripts, PowerShell `pwsh` preference + CLIXML/ANSI cleanup + partial timeout tails, and live-streaming SQLite WAL `/jobs`.
-- **`gateway/mcp_server.py` & `gateway/mcp_hub.py`**: Built-in **MCP Streamable HTTP (`/mcp`, protocol `2025-11-25`)** + **SSE `notifications/tools/list_changed`** + **OAuth 2.1 (PKCE S256 + RFC 7591 DCR + RFC 9728/8414 metadata + 10s multi-tab refresh grace + zero-429 unauth discovery)** + **Local Stdio MCP Hub** (discover/import local MCP servers from Claude Desktop/Code, Cursor, Antigravity, Gemini CLI, VS Code; expose in `direct` `<server>__<tool>` or 2-tool `catalog` mode with lazy spawn, idle reaper, circuit breaker, Windows `.cmd` shim resolution, and secret redaction). Exposes **20 native MCP tools in Power mode (v0.6.0 default)** (`workspace_spec`, `files_list`, `files_glob`, `files_search`, `files_outline`, `files_read`, `files_read_batch`, `files_read_image`, `files_patch`, `files_write`, `files_move`, `files_delete`, `local_http_check`, `exec_tool`, `job_submit`, `job_status`, `job_list`, `job_cancel`, `shell_exec`, `proc_manage`), **18 in Standard mode**, or **12 in Read-Only mode**.
-- **`gateway/local_ui.py`**: Zero-dep **Loopback-Only Local Control Center (`http://127.0.0.1:8787/ui`)** strictly blocked (`404`) from any public tunnel/proxy request, with 3 clean desktop themes (Light / Paper / Dark) and Chinese/English switching. Features 2-step First-Run Onboarding (`gembridge up` with no flags), live security profile switching (Power / Standard / Read-Only), visual folder picker + `@mount` `:rw`/`:ro` manager + opt-in **Whole-Drive & Root Access (`TASK_GATEWAY_ALLOW_BROAD_ROOTS`)** with 1-click drive mounting (while silently isolating the control dir, secrets, and OS core folders), Local MCP Hub discovery & smart auto-catalog optimization, live persistent process terminal (stdin + Ctrl+C + Stop), pre-mutation snapshot diff & rollback, streaming async job logs, OAuth revocation, and **Emergency Pause Writes (423)**.
-- **`gateway/cli.py` & `pyproject.toml`**: One-command **`gembridge up`** launcher (`pip install -e .` / `pipx` / `uvx`), auto-opening the loopback-only `/ui` Setup Wizard on first run (never exposing public tunnels before setup finishes), preferring stable **Tailscale Funnel** over ephemeral `cloudflared` in `--tunnel auto`, with `--standard` / `--read-only` / `--setup` flags and clean `Ctrl+C` process-tree teardown.
-- **`gateway/task_gateway_ctl.py`**: Cross-platform supervisor with crash stderr logging (`logs/task_gateway_stderr.log`, surfaced automatically by `status`), loopback proxy bypass (`ProxyHandler({})`), Win32 `CREATE_SUSPENDED` + Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) + Named Mutex on Windows, and `fcntl` lock + clean `SIGTERM`/`SIGINT` process-group teardown on Linux/macOS.
-- **`gateway/session_sync.py` & `gateway/wt.py`**: Atomic SQLite WAL session store rendering read-only `ACTIVE_SESSIONS.md` plus collision-safe Git worktrees (`wt/<task>` — placed in `<repo>-worktrees/<task>` for multi-repo workspaces or `.worktrees/<task>` with auto `info/exclude` when `repo == workspace_root`).
-- **`native/rg_shim.c`**: Native Windows Unicode C `rg.exe` guard with O(1)-RAM head+tail streaming and file-ID self-skip, solving upstream `ripgrep --json` ignoring `--max-columns` (prevents Python `asyncio.StreamReader.readline()` 64 KiB crashes on minified `.json`/`.min.js`/`.jsonl` files across `match`/`context`/`bytes` records).
-- **`templates/lsm-config.example.yaml` & `cloudflared.example.yml`**: Optional Track-2 templates if you also pair with `local-shell-mcp` + Cloudflare Tunnel (default-404 `/mcp(/|$)` allowlist ingress, **`protocol: http2`** avoiding QUIC/UDP drops behind proxies/firewalls, and **`mcp_session_idle_timeout_s: 28800`** fixing 3-minute idle disconnects).
+### Run directly
 
----
-
-## 5-Minute Quickstart
-
-### Option A: Let Your AI Agent Install It (Recommended)
-Paste this repository URL into **Antigravity / Claude Code / Codex / Cursor** and say:
-> *"Install and verify `GemBridge` for me."*
-
-The repo ships an [`AGENTS.md`](AGENTS.md) setup contract and a hard guardrail in `init.py` that automatically makes your agent **ask which code folder (`--workspace`) you want to expose** before configuring anything (never guessing or exposing `GemBridge` itself, `~`, or your desktop).
-
-### Option B: Manual Setup
-
-#### Prerequisites
-- **Python 3.11+** (only 2 pip packages: `starlette`, `uvicorn`)
-- **HTTPS Tunnel (pick one when connecting cloud agents)**:
-  - **Zero-account Quick Trial**: [`cloudflared`](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/) — run `cloudflared tunnel --url http://127.0.0.1:8787 --protocol http2` for an instant temporary `https://*.trycloudflare.com` URL with **no signup or login**
-  - **Permanent HTTPS (recommended for daily use & scheduled tasks)**: [Tailscale](https://tailscale.com/) — free account, permanent `https://*.ts.net` URL (running `tailscale funnel --bg 8787` prints a one-click web URL to enable Funnel if not enabled yet)
-- *(Optional)* `git` (for `git` / `wt` tools), `ripgrep` (`rg` — faster search & `tool="rg"`; `/v1/files/search` automatically falls back to built-in pure-Python search when `rg` is absent), and MinGW-w64 `gcc` on Windows (for optional `native/rg_shim.c`)
-
-#### 1. Fastest Start: One-Command `gembridge up` (Zero-Clone via `uvx` / `pipx`, or Local Checkout)
 ```bash
-# Run directly without cloning (or after `pip install -e .`):
+# Run without cloning
 uvx --from git+https://github.com/mingzi206-gh/GemBridge.git gembridge up --workspace /path/to/your/code
 
-# Or clone & install locally:
+# Or clone and install locally
 git clone https://github.com/mingzi206-gh/GemBridge.git
 cd GemBridge
 pip install -e .
-gembridge up                                                # first run without gateway.env opens loopback /ui Setup Wizard
-gembridge up --workspace /path/to/your/code                 # Power mode default (20 tools); auto prefers Tailscale Funnel > cloudflared
-gembridge up --workspace /path/to/your/code --standard      # Standard mode (18 allowlisted tools, no arbitrary shell)
-gembridge up --workspace /path/to/your/code --read-only     # Strict Read-Only audit mode (12 read-only tools)
+gembridge up                                            # opens loopback /ui setup on first run
+gembridge up --workspace /path/to/your/code             # Power mode (default, 20 tools)
+gembridge up --workspace /path/to/your/code --standard  # Standard mode (18 allowlisted tools, no shell)
+gembridge up --workspace /path/to/your/code --read-only # Read-only mode (12 read-only tools)
 ```
 
-`gembridge up` initializes `~/.local-agent-gateway` automatically on first launch (generating a 64-hex `TASK_GATEWAY_TOKEN` with tight ACL), starts the gateway + HTTPS tunnel in one terminal, and prints your copyable **`/mcp` URL** plus your loopback-only Local Control Center at **`http://127.0.0.1:8787/ui`**.
+`gembridge up` initializes `~/.local-agent-gateway` on first launch, generates a 64-hex `TASK_GATEWAY_TOKEN` with owner-only ACLs, starts the local gateway plus HTTPS tunnel (`--tunnel auto` prefers Tailscale Funnel over `cloudflared`), and prints both your `/mcp` URL and `http://127.0.0.1:8787/ui`.
 
-*(Prefer full manual setup with generated systemd/launchd/Windows Task files and Gemini Skill template? Run `python init.py --workspace /path/to/your/code` as before — your existing token is always preserved.)*
+If you prefer background OS services (Windows Scheduled Task, Linux `systemd`, macOS `launchd`) and generated Gemini Skill templates, run `python init.py --workspace /path/to/your/code` instead. Re-running `init.py` preserves your existing token.
 
-#### 2. Run the Security & E2E Self-Test
+### Or ask your coding agent
+
+Paste this repository URL into Antigravity, Claude Code, Codex, or Cursor and ask it to install and verify `GemBridge`. The included [`AGENTS.md`](AGENTS.md) and `init.py` guardrails require the agent to ask which workspace folder you want to expose before configuring anything.
+
+## Connecting clients
+
+1. Copy the HTTPS `/mcp` URL from the terminal output or from `http://127.0.0.1:8787/ui`.
+2. Add it as a Custom MCP server in Gemini Web, Claude Web, Cursor, Claude Code, Antigravity, or VS Code.
+3. For OAuth 2.1 web clients, paste `TASK_GATEWAY_TOKEN` once on the local authorization page. For Bearer clients, pass `Authorization: Bearer <TASK_GATEWAY_TOKEN>`.
+
+For Gemini Task / Scheduled Tasks over plain HTTP REST, import `~/.local-agent-gateway/generated/local-architect-skill.md` as a skill named `local-architect` and provide your token privately in chat (never inside the skill body).
+
+## Permission profiles & scope
+
+Switch profiles live in `/ui` or via `TASK_GATEWAY_SECURITY_PROFILE` in `gateway.env` without restarting:
+
+| Profile | Native MCP tools | Capabilities |
+| :--- | :--- | :--- |
+| `power` *(default)* | 20 | Full workspace edits, `shell_exec`, persistent dev servers (`proc_manage`), `git`, automatic file checkpoints |
+| `standard` | 18 | Workspace edits and allowlisted runners (`git`, `rg`, `pytest`, `ruff`, `mypy`, `npm`, `bun`, `go`, `cargo`), no arbitrary shell |
+| `readonly` | 12 | Listing, globbing, search, outlines, file/image reads, and read-only `git` commands only |
+
+- **Extra folders (`@mount`)**: Add additional directories visually in `/ui` or via `TASK_GATEWAY_EXTRA_ROOTS=docs:ro=/path/to/docs;libs:rw=/path/to/libs`, accessible as `@docs/...` and `@libs/...` with per-mount read-only or read-write controls.
+- **Whole-drive access (opt-in)**: Disabled by default to prevent accidental full-disk scans. Toggle `TASK_GATEWAY_ALLOW_BROAD_ROOTS` on in `/ui` if you want to mount local drives or select a drive root; the control directory, credential files, and OS system folders (`C:\Windows`, `Program Files`, `/proc`, `/sys`, `/dev`, `/System`) remain isolated.
+- **Emergency pause**: Flip **Pause writes** in `/ui` to reject all remote mutations with `423 Locked` immediately.
+
+## Local MCP Hub
+
+GemBridge can aggregate your existing local `stdio` MCP servers behind the same `/mcp` endpoint. Click **Scan local MCPs** in `/ui` to discover servers from installed editors, keep small frequent servers in `Direct` mode, and route large toolkits (Playwright, Sentry, IDA/REA, etc.) into `Catalog` mode (exposing only `mcp_hub_search` and `mcp_hub_call` to the model).
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/console-hub-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="assets/console-hub-light.png">
+  <img alt="GemBridge Local MCP Hub" src="assets/console-hub-light.png">
+</picture>
+
+## Architecture
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/architecture-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="assets/architecture.svg">
+  <img alt="GemBridge Architecture" src="assets/architecture.svg">
+</picture>
+
+| Path | Role |
+| :--- | :--- |
+| `gateway/task_gateway.py` | Loopback ASGI server (`127.0.0.1:8787`), REST `/v1/*`, `/jobs`, live `RuntimeConfig` |
+| `gateway/mcp_server.py` | Native MCP Streamable HTTP (`/mcp`), SSE tool-change notifications, OAuth 2.1 PKCE/DCR |
+| `gateway/mcp_hub.py` | Stdlib `stdio` MCP bridge, client config discovery, `direct`/`catalog` routing, idle reaper |
+| `gateway/local_ui.py` | Zero-dep loopback Local Control Center (`/ui`) with strict proxy `404` and CSRF checks |
+| `gateway/code_tools.py` & `runtime_extras.py` | File patching (EOL/BOM-preserving), outlines, automatic checkpoints, persistent process pool |
+| `gateway/cli.py` & `task_gateway_ctl.py` | `gembridge up` launcher and cross-platform process-tree supervisor |
+| `gateway/session_sync.py` & `wt.py` | SQLite WAL cross-agent session handoff (`ACTIVE_SESSIONS.md`) and Git worktree manager |
+| `native/rg_shim.c` | Optional Windows C shim capping `rg --json` lines to prevent 64 KiB pipe stalls on minified files |
+
+## Security model
+
+- **Trust boundary**: Treat `TASK_GATEWAY_TOKEN` as local developer shell access. Never commit `gateway.env` or paste the token into reusable prompt/skill files. Rotate immediately with `python gateway/task_gateway_ctl.py rotate-token` if exposed.
+- **Guardrails, not a multi-tenant VM**: Path boundaries, sensitive-file exclusions, output redaction, and automatic checkpoints protect against accidental agent drift for your own trusted sessions. For untrusted repositories or untrusted token holders, run inside a container, VM, or dedicated low-privilege OS user.
+- **No desktop GUI control**: GemBridge operates only on configured workspace paths, mounted folders, and explicitly added local MCP servers.
+
+## Verification
+
 ```bash
 python verify.py --spawn-temp
 ```
 
-#### 3. Run Service & Expose HTTPS (Quick Trial OR Permanent Funnel)
+Runs 37 end-to-end checks against an isolated temporary instance (auth, rate limiting, path jail, OAuth 2.1 PKCE/DCR, all 3 permission profiles, checkpoints/rollback, persistent processes, loopback `/ui`, and MCP Hub). To check a live public HTTPS endpoint:
+
 ```bash
-# Terminal 1: start gateway in foreground (or pass --install-service to init.py on Windows / use generated systemd/launchd files on Linux/macOS)
-python gateway/task_gateway_ctl.py run
-
-# Terminal 2 — Option 1: Zero-account Quick Trial (no login, instant temporary https://*.trycloudflare.com URL)
-cloudflared tunnel --url http://127.0.0.1:8787 --protocol http2
-
-# Terminal 2 — Option 2: Permanent HTTPS (recommended once you are happy with the trial)
-tailscale funnel --bg 8787
-
-# Verify live public HTTPS endpoint (works with either URL)
 python verify.py --public-url https://YOUR-PUBLIC-URL
 ```
-*(Tip: When switching from a temporary `trycloudflare.com` URL to permanent Tailscale Funnel, just re-run `python init.py --workspace /path/to/your/code --public-url https://YOUR-HOST.YOUR-TAILNET.ts.net` to refresh the generated Skill while keeping your existing token.)*
-
-#### 4. Connect Your Cloud AI (Custom MCP Recommended)
-- **Option 1 — Custom MCP (Recommended, works right inside normal cloud chat like desktop Antigravity)**:
-  1. Add `https://YOUR-PUBLIC-URL/mcp` in your AI client's **Custom MCP** settings (Gemini Web, Claude Web, Cursor, Claude Code, Antigravity, VS Code).
-  2. For **OAuth 2.1 clients** (Gemini Web / Claude Web): when the local authorization page opens, paste `TASK_GATEWAY_TOKEN` from `~/.local-agent-gateway/gateway.env` once and click **Approve Access**.
-  3. For **Bearer-header MCP clients** (Cursor / Claude Code / Antigravity): pass `Authorization: Bearer <TASK_GATEWAY_TOKEN>`.
-  4. Your cloud chat immediately gets **20 native workspace tools in Power mode** (`files_list`, `files_glob`, `files_search`, `files_outline`, `files_read`, `files_read_batch`, `files_read_image`, `files_patch` [single & atomic multi-file], `files_write`, `files_move`, `files_delete`, `local_http_check`, `exec_tool`, `job_submit`, `job_status`, `job_list`, `job_cancel`, `workspace_spec`, `shell_exec`, `proc_manage`) plus any local stdio MCP servers you bridge via **Local MCP Hub**.
-  5. *(Live Security Profiles & Mounts)* Switch anytime without restarting at `http://127.0.0.1:8787/ui` (or set `TASK_GATEWAY_SECURITY_PROFILE=power|standard|readonly` in `gateway.env`): **Power** (20 tools, shell + persistent processes), **Standard** (18 allowlisted tools, no arbitrary shell, root `AGENTS.md` protected), or **Read-Only** (12 read-only tools). Add `TASK_GATEWAY_EXTRA_ROOTS=docs:ro=/path/to/docs;libs:rw=/path/to/libs` (or pick folders visually in `/ui`) for `@alias/...` mounts with per-mount `:ro`/`:rw` permissions, inspect silent pre-mutation snapshots with 1-click rollback, or toggle **Pause All Writes (423)**.
-- **Option 2 — Gemini Task / Scheduled Tasks (HTTP REST Skill)**:
-  1. Open Gemini `/customize/skills` and create a pure-English Skill named **`local-architect`** using `~/.local-agent-gateway/generated/local-architect-skill.md`.
-  2. Copy `TASK_GATEWAY_TOKEN` privately from `~/.local-agent-gateway/gateway.env` (or via `python init.py --workspace ... --copy-token`), paste it once in your first Gemini Task chat (never store it in Skill text), and call `GET /health` + `POST /jobs`.
-
-*(Scope note: this gateway only operates on your chosen workspace/mounted folders and explicitly configured local MCP servers — zero desktop GUI, screen, mouse, or keyboard control.)*
-
----
-
-## Security Model
-
-1. **Trust boundary = `TASK_GATEWAY_TOKEN`**: Treat the 64-hex Bearer token as equivalent to local developer shell privilege. Because authenticated callers can edit workspace files and invoke project test runners (`pytest`, `npm_test`, `bun_test`, `go_test`, `cargo_check`, `python_check unittest`), a valid token grants code execution as your local OS user. Never commit `gateway.env`, never embed the token in Gemini Skill text, and run `task_gateway_ctl.py rotate-token` immediately if leaked.
-2. **Workspace guardrails != multi-tenant sandbox**: The path jail, `.git`/secret exclusions, flag filters, and secret redaction are defense-in-depth guardrails against accidental agent drift and casual exfiltration for *your own trusted agents*. If you need hard isolation against untrusted token holders or untrusted repositories, run the gateway inside a container, VM, or dedicated low-privilege OS user.
-3. **Zero-code-execution isolation**: True read-only or no-code-execution isolation requires disabling mutating/test-runner endpoints or executing runners inside an OS-level sandbox/container.
-
----
-
-## 5 Battle-Tested Pitfalls Already Fixed Here
-1. **Control-Plane Isolation**: Never store `.env` or MCP state inside `workspace_root` (or vice versa); `init.py` blocks both directions and enforces locale-safe SID/POSIX ACLs.
-2. **Windows Orphan Process Trees & Hidden Crash Logs**: Pure Python + `pythonw.exe` + Win32 Job Object (`CREATE_SUSPENDED`) avoids hidden `.ps1` Defender false positives and leaked port `8787` holders, while `logs/task_gateway_stderr.log` surfaces startup failures immediately via `status`.
-3. **`rg --json` 64 KiB Pipe Crash**: `native/rg_shim.c` safely truncates >32 KiB `match`/`context`/`bytes` lines into valid ripgrep JSON in O(1) RAM.
-4. **MCP Idle Disconnects & QUIC Drops**: `templates/lsm-config.example.yaml` raises `mcp_session_idle_timeout_s` from `180` to `28800` (8 hours), and `templates/cloudflared.example.yml` pins **`protocol: http2`** over TCP to prevent QUIC/UDP tunnel stalls.
-5. **Cloud DLP Prompts & Skill Scanner Quirks**: Keep interactive `@Local Shell Mcp` sessions strictly on read-only MCP tools (recommended split: 21 read-only Always Allow / 26 mutating Always Ask) and reserve `Task-Gateway` for pure-cloud & Scheduled Tasks, using pure-English Skill naming (`local-architect`).
 
 ## License
+
 [MIT](LICENSE)
