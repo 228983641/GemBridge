@@ -228,7 +228,9 @@ jobs:
                   encoding="utf-8",
               )
               assert up_res.returncode == 0, f"cli up failed:\n{up_res.stdout}\n{up_res.stderr}"
-              assert "GemBridge v0.6.0 is LIVE" in up_res.stdout and "http://127.0.0.1:18793/ui" in up_res.stdout
+              pkg_ver_m = re.search(r'^version\s*=\s*"([^"]+)"', (repo / "pyproject.toml").read_text(encoding="utf-8"), re.M)
+              assert pkg_ver_m, "Missing version in pyproject.toml"
+              assert f"GemBridge v{pkg_ver_m.group(1)} is LIVE" in up_res.stdout and "http://127.0.0.1:18793/ui" in up_res.stdout
 
               # Verify automatic fallback (SEARCH_ENGINE_PREF='auto') when _find_rg_exec() returns None
               auto_env = os.environ.copy()
