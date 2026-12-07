@@ -18,11 +18,13 @@ import re
 import secrets
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import threading
 import time
 import urllib.request
+import webbrowser
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -70,6 +72,127 @@ def _kill_tree(proc: subprocess.Popen | None) -> None:
                     proc.kill()
                 except OSError:
                     pass
+
+
+def _probe_port_state(port: int) -> str:
+    """Return 'free', 'gembridge', or 'other' for 127.0.0.1:<port>."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(f"http://127.0.0.1:{port}/health", timeout=1.0) as resp:
+            if resp.status == 200:
+                body = resp.read(512).decode("utf-8", errors="replace")
+                if "task-gateway" in body or "gembridge" in body.lower():
+                    return "gembridge"
+                return "other"
+    except Exception:
+        pass
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.settimeout(0.5)
+        if sock.connect_ex(("127.0.0.1", port)) == 0:
+            return "other"
+    return "free"
+
+
+def _fetch_local_overview(port: int) -> dict | None:
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(f"http://127.0.0.1:{port}/_local/api/overview", timeout=1.5) as resp:
+            if resp.status == 200:
+                return json.loads(resp.read().decode("utf-8", errors="replace"))
+    except Exception:
+        pass
+    return None
+
+
+def _resolve_tunnel_mode(requested: str) -> str:
+    if requested != "auto":
+        return requested
+    if _is_tailscale_funnel_available():
+        return "funnel"
+    if shutil.which("cloudflared"):
+        return "quick"
+    if shutil.which("tailscale"):
+        return "funnel"
+    return "none"
+
+
+def _start_tunnel(tunnel_mode: str, port: int) -> tuple[str, subprocess.Popen | None]:
+    """Start requested HTTPS tunnel and return (public_url, child_proc_or_None)."""
+    if tunnel_mode == "quick":
+        cf_bin = shutil.which("cloudflared")
+        if not cf_bin:
+            print("[WARN] 'cloudflared' not found on PATH; running in local-only mode (--tunnel none).")
+            return "", None
+        cf_kwargs: dict[str, object] = {
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.STDOUT,
+        }
+        if not IS_WIN:
+            cf_kwargs["start_new_session"] = True
+        else:
+            cf_kwargs["creationflags"] = CREATE_NO_WINDOW
+        cf_proc = subprocess.Popen(
+            [cf_bin, "tunnel", "--url", f"http://127.0.0.1:{port}", "--protocol", "http2"],
+            **cf_kwargs,
+        )
+        url_found = threading.Event()
+        found_holder = {"url": ""}
+
+        def _watch_cf() -> None:
+            assert cf_proc is not None and cf_proc.stdout is not None
+            for raw_ln in cf_proc.stdout:
+                line = raw_ln.decode("utf-8", errors="replace")
+                m = _TRYCF_RE.search(line)
+                if m and not found_holder["url"]:
+                    found_holder["url"] = m.group(0).rstrip("/")
+                    url_found.set()
+
+        threading.Thread(target=_watch_cf, daemon=True).start()
+        if url_found.wait(timeout=20.0):
+            return found_holder["url"], cf_proc
+        print("[WARN] Timed out waiting for trycloudflare.com URL (tunnel may still be connecting).")
+        return "", cf_proc
+
+    if tunnel_mode == "funnel":
+        ts_bin = shutil.which("tailscale")
+        if not ts_bin:
+            print("[WARN] 'tailscale' not found on PATH; running in local-only mode.")
+            return "", None
+        res = subprocess.run(
+            [ts_bin, "funnel", "--bg", str(port)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        combined = f"{res.stdout or ''}\n{res.stderr or ''}".strip()
+        auth_url_m = re.search(r"https://login\.tailscale\.com/\S+", combined)
+        if auth_url_m:
+            print("[ACTION REQUIRED] Enable Tailscale Funnel once in your browser:")
+            print(f"  {auth_url_m.group(0)}")
+            print("Then re-run 'gembridge up' (or run with '--tunnel quick' using cloudflared).")
+            return "", None
+        if res.returncode != 0:
+            first_err = next((ln.strip() for ln in combined.splitlines() if ln.strip()), f"exit {res.returncode}")
+            print(f"[WARN] tailscale funnel failed ({first_err}); running in local-only mode.")
+            return "", None
+        return _detect_tailscale_url(), None
+
+    return "", None
+
+
+def _print_no_tunnel_hint() -> None:
+    print("[TIP] No HTTPS tunnel detected (cloud AI clients like Gemini/Claude Web require HTTPS).")
+    if IS_WIN:
+        print("      Quick trial (no account): winget install Cloudflare.cloudflared")
+    elif sys.platform == "darwin":
+        print("      Quick trial (no account): brew install cloudflared")
+    else:
+        print("      Quick trial (no account): https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/")
+    print("      Permanent HTTPS URL     : https://tailscale.com/download (then run: tailscale funnel --bg 8787)")
 
 
 def _wait_health(port: int, timeout_s: float = 15.0) -> bool:
@@ -202,6 +325,17 @@ def _run_up(args: argparse.Namespace) -> int:
         env_map = cfg.parse_env_file(env_file) if env_file.is_file() else {}
         port = int(args.port or env_map.get("TASK_GATEWAY_PORT", "8787"))
 
+        port_state = _probe_port_state(port)
+        if port_state == "gembridge":
+            print(f"[INFO] GemBridge is already running on http://127.0.0.1:{port}/ui")
+            print("       Run 'gembridge ui' to open it, 'gembridge status' to inspect, 'gembridge stop' to stop, or pass '--port <other>'.")
+            if getattr(args, "open_browser", False):
+                webbrowser.open(f"http://127.0.0.1:{port}/ui")
+            return 2
+        if port_state == "other":
+            sys.stderr.write(f"[ERROR] Port {port} on 127.0.0.1 is already in use by another process. Try --port {port + 1}.\n")
+            return 2
+
         sub_env = os.environ.copy()
         if not env_file.is_file():
             for stale_k in (
@@ -233,6 +367,7 @@ def _run_up(args: argparse.Namespace) -> int:
             gw_kwargs["creationflags"] = CREATE_NO_WINDOW
 
         gw_proc: subprocess.Popen | None = None
+        cf_proc: subprocess.Popen | None = None
         stop_evt = threading.Event()
 
         def _on_setup_signal(_signum: int, _frame: object) -> None:
@@ -251,19 +386,49 @@ def _run_up(args: argparse.Namespace) -> int:
             print(f"  GemBridge v{mcp_server.MCP_SERVER_VERSION} - First-Run Setup Wizard")
             print("-" * 64)
             print(f"  Local Console  : http://127.0.0.1:{port}/ui")
-            print("  Mode           : SETUP REQUIRED (loopback-only; public tunnel disabled)")
+            print("  Mode           : SETUP REQUIRED (loopback-only; tunnel starts after setup)")
             print("  Next Step      : Open /ui to choose your workspace & security profile.")
             print("=" * 64)
             if args.exit_after_ready:
                 return 0
-            print("Press Ctrl+C to stop GemBridge cleanly.")
+            if getattr(args, "open_browser", False):
+                webbrowser.open(f"http://127.0.0.1:{port}/ui")
+            print("Waiting for setup completion in /ui... (Press Ctrl+C to stop)")
+
+            tunnel_started = False
+            last_poll = 0.0
             while not stop_evt.is_set():
                 if gw_proc.poll() is not None:
                     sys.stderr.write(f"[ERROR] task_gateway.py exited unexpectedly (rc={gw_proc.returncode}).\n")
                     return 1
+                now_m = time.monotonic()
+                if not tunnel_started and (now_m - last_poll) >= 1.0:
+                    last_poll = now_m
+                    ov = _fetch_local_overview(port)
+                    if ov and ov.get("ok") and not ov.get("setup_required"):
+                        tunnel_started = True
+                        t_mode = _resolve_tunnel_mode(args.tunnel)
+                        pub_url, cf_proc = _start_tunnel(t_mode, port)
+                        if pub_url and env_file.is_file():
+                            _upsert_env(env_file, {"TASK_GATEWAY_PUBLIC_URL": pub_url})
+                        mcp_ep = f"{pub_url}/mcp" if pub_url else str(ov.get("mcp_url") or f"http://127.0.0.1:{port}/mcp")
+                        print("")
+                        print("=" * 64)
+                        print(f"  GemBridge v{mcp_server.MCP_SERVER_VERSION} is LIVE")
+                        print("-" * 64)
+                        print(f"  MCP Endpoint   : {mcp_ep}")
+                        print(f"  Local Console  : http://127.0.0.1:{port}/ui")
+                        print(f"  Workspace      : {ov.get('workspace_root', '-')}")
+                        print(f"  Mode           : {str(ov.get('security_profile', 'power')).upper()} ({ov.get('mcp_tools_count', 20)} MCP tools)")
+                        print(f"  Token          : hidden in {env_file} (copy via /ui or 'gembridge token')")
+                        print("=" * 64)
+                        if args.tunnel == "auto" and t_mode == "none" and not pub_url:
+                            _print_no_tunnel_hint()
+                        print("Press Ctrl+C to stop GemBridge cleanly.")
                 time.sleep(0.3)
             return 0
         finally:
+            _kill_tree(cf_proc)
             _kill_tree(gw_proc)
 
     if not env_file.is_file():
@@ -343,17 +508,19 @@ def _run_up(args: argparse.Namespace) -> int:
         copied = _copy_clipboard(token)
         print("[CLIPBOARD] TASK_GATEWAY_TOKEN copied to clipboard." if copied else "[WARN] Clipboard utility not available.")
 
+    port_state = _probe_port_state(port)
+    if port_state == "gembridge":
+        print(f"[INFO] GemBridge is already running on http://127.0.0.1:{port}/ui")
+        print("       Run 'gembridge ui' to open it, 'gembridge status' to inspect, 'gembridge stop' to stop, or pass '--port <other>'.")
+        if getattr(args, "open_browser", False):
+            webbrowser.open(f"http://127.0.0.1:{port}/ui")
+        return 2
+    if port_state == "other":
+        sys.stderr.write(f"[ERROR] Port {port} on 127.0.0.1 is already in use by another process. Try --port {port + 1}.\n")
+        return 2
+
     # Resolve tunnel mode: prefer stable Tailscale Funnel over ephemeral cloudflared when Funnel is available
-    tunnel_mode = args.tunnel
-    if tunnel_mode == "auto":
-        if _is_tailscale_funnel_available():
-            tunnel_mode = "funnel"
-        elif shutil.which("cloudflared"):
-            tunnel_mode = "quick"
-        elif shutil.which("tailscale"):
-            tunnel_mode = "funnel"
-        else:
-            tunnel_mode = "none"
+    tunnel_mode = _resolve_tunnel_mode(args.tunnel)
 
     sub_env = os.environ.copy()
     sub_env["LAGK_HOME"] = str(home_dir)
@@ -393,57 +560,9 @@ def _run_up(args: argparse.Namespace) -> int:
             sys.stderr.write(f"[ERROR] GemBridge failed to become healthy on http://127.0.0.1:{port}/health\n")
             return 1
 
-        public_url = ""
-        if tunnel_mode == "quick":
-            cf_bin = shutil.which("cloudflared")
-            if not cf_bin:
-                print("[WARN] 'cloudflared' not found on PATH; running in local-only mode (--tunnel none).")
-            else:
-                cf_kwargs: dict[str, object] = {
-                    "stdin": subprocess.DEVNULL,
-                    "stdout": subprocess.PIPE,
-                    "stderr": subprocess.STDOUT,
-                }
-                if not IS_WIN:
-                    cf_kwargs["start_new_session"] = True
-                else:
-                    cf_kwargs["creationflags"] = CREATE_NO_WINDOW
-                cf_proc = subprocess.Popen(
-                    [cf_bin, "tunnel", "--url", f"http://127.0.0.1:{port}", "--protocol", "http2"],
-                    **cf_kwargs,
-                )
-                url_found = threading.Event()
-                found_holder = {"url": ""}
-
-                def _watch_cf() -> None:
-                    assert cf_proc is not None and cf_proc.stdout is not None
-                    for raw_ln in cf_proc.stdout:
-                        line = raw_ln.decode("utf-8", errors="replace")
-                        m = _TRYCF_RE.search(line)
-                        if m and not found_holder["url"]:
-                            found_holder["url"] = m.group(0).rstrip("/")
-                            url_found.set()
-
-                threading.Thread(target=_watch_cf, daemon=True).start()
-                if url_found.wait(timeout=20.0):
-                    public_url = found_holder["url"]
-                else:
-                    print("[WARN] Timed out waiting for trycloudflare.com URL (tunnel may still be connecting).")
-        elif tunnel_mode == "funnel":
-            ts_bin = shutil.which("tailscale")
-            if not ts_bin:
-                print("[WARN] 'tailscale' not found on PATH; running in local-only mode.")
-            else:
-                subprocess.run(
-                    [ts_bin, "funnel", "--bg", str(port)],
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=15,
-                    creationflags=CREATE_NO_WINDOW,
-                )
-                public_url = _detect_tailscale_url()
+        public_url, cf_proc = _start_tunnel(tunnel_mode, port)
+        if public_url:
+            _upsert_env(env_file, {"TASK_GATEWAY_PUBLIC_URL": public_url})
 
         prev_env_file = os.environ.get("LAGK_ENV_FILE")
         prev_home = os.environ.get("LAGK_HOME")
@@ -483,10 +602,14 @@ def _run_up(args: argparse.Namespace) -> int:
         if env_map.get("TASK_GATEWAY_EXTRA_ROOTS"):
             print(f"  Extra Mounts   : {env_map['TASK_GATEWAY_EXTRA_ROOTS']}")
         print(f"  Mode           : {mode_label}")
-        print(f"  Token          : hidden in {env_file} (copy via /ui or --copy-token)")
+        print(f"  Token          : hidden in {env_file} (copy via /ui, --copy-token, or 'gembridge token')")
         print("=" * 64)
+        if args.tunnel == "auto" and tunnel_mode == "none" and not public_url:
+            _print_no_tunnel_hint()
         if args.exit_after_ready:
             return 0
+        if getattr(args, "open_browser", False):
+            webbrowser.open(f"http://127.0.0.1:{port}/ui")
         print("Press Ctrl+C to stop GemBridge cleanly.")
 
         while not stop_evt.is_set():
@@ -515,8 +638,16 @@ def main(argv: list[str] | None = None) -> None:
     p_up.add_argument("--read-only", action="store_true", help="Run in strict Read-Only audit mode (12 tools, zero writes, zero shell)")
     p_up.add_argument("--extra-roots", default="", help="Extra named mounts, e.g. 'docs:ro=/path/to/docs;libs=/path/to/libs'")
     p_up.add_argument("--copy-token", action="store_true", help="Copy TASK_GATEWAY_TOKEN to clipboard")
+    p_up.add_argument("--open", dest="open_browser", action="store_true", help="Open Local Control Center (/ui) in default browser once ready")
     p_up.add_argument("--allow-self-workspace", "--allow-broad-workspace", dest="allow_self_workspace", action="store_true", help=argparse.SUPPRESS)
     p_up.add_argument("--exit-after-ready", action="store_true", help=argparse.SUPPRESS)
+
+    p_ui = sub.add_parser("ui", help="Open the Local Control Center (/ui) in your default browser")
+    p_ui.add_argument("--home", default="", help="Control-plane home dir (default: ~/.local-agent-gateway)")
+    p_ui.add_argument("--port", type=int, default=0, help="Override local port (default: from gateway.env or 8787)")
+
+    p_tok = sub.add_parser("token", help="Copy TASK_GATEWAY_TOKEN to clipboard without printing it")
+    p_tok.add_argument("--home", default="", help="Control-plane home dir (default: ~/.local-agent-gateway)")
 
     for passthrough in ("init", "verify", "status", "stop", "restart", "rotate-token"):
         p_pt = sub.add_parser(passthrough, help=f"Delegate to GemBridge {passthrough}", add_help=False)
@@ -525,6 +656,29 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
     if args.cmd == "up":
         sys.exit(_run_up(args))
+    if args.cmd == "ui":
+        home_dir = Path(args.home).expanduser().resolve() if args.home else cfg.resolve_home()
+        env_map = cfg.parse_env_file(home_dir / "gateway.env") if (home_dir / "gateway.env").is_file() else {}
+        port = int(args.port or env_map.get("TASK_GATEWAY_PORT", "8787"))
+        url = f"http://127.0.0.1:{port}/ui"
+        if _probe_port_state(port) != "gembridge":
+            print(f"[WARN] GemBridge does not appear to be running on port {port}. Start it with: gembridge up")
+        print(f"Opening {url}")
+        webbrowser.open(url)
+        sys.exit(0)
+    if args.cmd == "token":
+        home_dir = Path(args.home).expanduser().resolve() if args.home else cfg.resolve_home()
+        env_file = home_dir / "gateway.env"
+        if not env_file.is_file():
+            sys.exit(f"[ERROR] Missing {env_file}. Run 'gembridge up' first.")
+        tok = cfg.parse_env_file(env_file).get("TASK_GATEWAY_TOKEN", "").strip()
+        ok_tok, tok_err = cfg.validate_gateway_token(tok)
+        if not ok_tok:
+            sys.exit(f"[ERROR] {tok_err}")
+        if _copy_clipboard(tok):
+            print("[CLIPBOARD] TASK_GATEWAY_TOKEN copied to clipboard (secret hidden).")
+            sys.exit(0)
+        sys.exit(f"[ERROR] Clipboard utility not available. Open http://127.0.0.1:8787/ui or read {env_file} privately.")
     if args.cmd == "init":
         script = REPO_ROOT / "init.py"
         if not script.is_file():

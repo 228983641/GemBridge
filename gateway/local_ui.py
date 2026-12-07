@@ -848,6 +848,53 @@ _DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
     flex-direction: column;
     gap: 5px;
   }
+  .connect-box {
+    margin-top: 10px;
+    border-top: 1px solid var(--border);
+    padding-top: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .connect-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .connect-pre {
+    margin: 0;
+    padding: 10px 12px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border);
+    background: var(--code-bg);
+    color: var(--code-text);
+    font-family: var(--font-mono);
+    font-size: 0.76rem;
+    line-height: 1.5;
+    overflow-x: auto;
+    white-space: pre;
+    user-select: text;
+  }
+  .job-log-meta {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    margin-bottom: 10px;
+  }
+  .job-log-cmd {
+    font-family: var(--font-mono);
+    font-size: 0.78rem;
+    color: var(--text-2);
+    background: var(--subtle-bg);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 7px 10px;
+    margin-bottom: 10px;
+    word-break: break-all;
+  }
 
   /* 3-Column Hairline-Joined Permission Selector */
   .mode-grid {
@@ -1760,6 +1807,17 @@ _DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
             <details class="guide" id="connect-guide">
               <summary id="guide-summary">连接方式</summary>
               <ol class="guide-steps" id="guide-steps"></ol>
+              <div class="connect-box">
+                <div class="connect-head">
+                  <div class="seg" role="group" aria-label="Client snippet">
+                    <button type="button" data-conn-tab="web" aria-pressed="true" id="conn-tab-web">Gemini / Claude Web</button>
+                    <button type="button" data-conn-tab="ide" aria-pressed="false" id="conn-tab-ide">Cursor / VS Code</button>
+                    <button type="button" data-conn-tab="cli" aria-pressed="false" id="conn-tab-cli">Claude Code CLI</button>
+                  </div>
+                  <button type="button" class="btn btn-xs" id="btn-copy-snippet" data-action="copy-snippet">复制配置</button>
+                </div>
+                <pre class="connect-pre" id="connect-snippet"></pre>
+              </div>
             </details>
           </div>
         </article>
@@ -2114,6 +2172,21 @@ _DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
   </div>
 </dialog>
 
+<!-- Dialog 8: Live Async Job Output Viewer -->
+<dialog id="job-log-dialog" class="dlg-wide" closedby="any" aria-labelledby="job-log-title">
+  <h2 id="job-log-title">异步任务实时日志</h2>
+  <p class="dlg-sub" id="job-log-sub"></p>
+  <div class="job-log-meta" id="job-log-meta"></div>
+  <div class="job-log-cmd" id="job-log-cmd" hidden></div>
+  <div class="dlg-err" id="job-log-err"></div>
+  <pre class="terminal-pre" id="job-log-pre" style="max-height:50vh;min-height:180px"></pre>
+  <div class="dlg-actions">
+    <button type="button" class="btn" id="job-log-copy" data-action="job-log-copy">复制日志</button>
+    <button type="button" class="btn btn-danger" id="job-log-cancel" data-action="job-log-cancel" hidden>终止任务</button>
+    <button type="button" class="btn btn-primary" id="job-log-close" data-action="close-dialog" data-dialog="job-log-dialog" autofocus>关闭</button>
+  </div>
+</dialog>
+
 <!-- Manual Popover Toast & Screen Reader Live Region -->
 <div role="region" aria-label="系统通知" class="toast-region" id="toast-region">
   <div id="toast-pop" class="toast-item" popover="manual">
@@ -2345,6 +2418,13 @@ const I18N = {
     jobsDesc: "点击展开日志",
     jobsUnit: "条",
     jobsEmpty: "暂无异步任务记录。",
+    jobLogBtn: "实时日志",
+    jobLogTitle: "异步任务日志",
+    jobLogLoading: "正在读取日志...",
+    jobLogEmpty: "暂无输出。",
+    jobLogCopy: "复制日志",
+    jobLogCancel: "终止任务",
+    connectCopyBtn: "复制配置",
     cancelJob: "终止",
     stLabels: {
       running: "运行中",
@@ -2383,6 +2463,8 @@ const I18N = {
     // Toasts
     toastCopiedUrl: (u) => "已复制 MCP 地址: " + u,
     toastCopiedTok: "已复制访问令牌",
+    toastCopiedSnippet: "已复制客户端配置",
+    toastCopiedLog: "已复制任务日志",
     toastCopyErr: (m) => "复制失败: " + m,
     toastPaused: "已暂停远端写入 (423)",
     toastResumed: "已恢复写入",
@@ -2585,6 +2667,13 @@ const I18N = {
     jobsDesc: "Expand to inspect logs",
     jobsUnit: "jobs",
     jobsEmpty: "No async jobs recorded.",
+    jobLogBtn: "Logs",
+    jobLogTitle: "Async job output",
+    jobLogLoading: "Loading output...",
+    jobLogEmpty: "No output yet.",
+    jobLogCopy: "Copy output",
+    jobLogCancel: "Cancel job",
+    connectCopyBtn: "Copy snippet",
     cancelJob: "Cancel",
     stLabels: {
       running: "Running",
@@ -2621,6 +2710,8 @@ const I18N = {
     emptyAudit: "No matching events.",
     toastCopiedUrl: (u) => "Copied MCP URL: " + u,
     toastCopiedTok: "Copied access token",
+    toastCopiedSnippet: "Copied client snippet",
+    toastCopiedLog: "Copied job output",
     toastCopyErr: (m) => "Copy failed: " + m,
     toastPaused: "Remote writes paused (423)",
     toastResumed: "Writes resumed",
@@ -2770,6 +2861,12 @@ function applyStaticLabels() {
   setText("btn-copy-tok-hero", L.copyToken);
   setText("guide-summary", L.guideSummary);
   document.getElementById("guide-steps").innerHTML = L.guideSteps.map(s => "<li>" + esc(s) + "</li>").join("");
+  setText("btn-copy-snippet", L.connectCopyBtn);
+  setText("job-log-title", L.jobLogTitle);
+  setText("job-log-copy", L.jobLogCopy);
+  setText("job-log-cancel", L.jobLogCancel);
+  setText("job-log-close", L.close);
+  renderConnectSnippet();
   setText("mode-heading", L.modeHeading);
   setText("mode-sub", L.modeSub);
   setText("mode-live-pill", L.modeLive);
@@ -3144,6 +3241,7 @@ function renderOverview(d) {
   setText("hero-heading", ro ? L.heroRO : (paused ? L.heroPaused : L.heroReady));
   setText("hero-tools-pill", String(d.mcp_tools_count ?? 0) + " " + L.toolsUnit);
   setText("ov-mcp-url", d.mcp_url || ("http://127.0.0.1:" + d.port + "/mcp"));
+  renderConnectSnippet();
 
   const pauseBox = document.getElementById("pause-box");
   const pauseSw = document.getElementById("pause-switch");
@@ -3424,6 +3522,7 @@ function renderRuntime(d) {
             '</div>' +
             '<div class="job-sum-right">' +
               '<span class="mono" style="font-size:0.77rem;color:var(--muted)">' + esc(fmtTime(j.started_at || j.created_at)) + '</span>' +
+              '<button type="button" class="btn btn-xs" data-action="job-log" data-id="' + esc(jid) + '">' + esc(L.jobLogBtn) + '</button>' +
               (active ? '<button type="button" class="btn btn-danger btn-xs" data-action="cancel-job" data-id="' + esc(jid) + '">' + esc(L.cancelJob) + '</button>' : '') +
             '</div>' +
           '</summary>' +
@@ -3543,7 +3642,7 @@ function renderAuditOnly() {
 
 function render(d) {
   latestData = d;
-  const fullVer = "v" + (d.version || "0.6.1");
+  const fullVer = "v" + (d.version || "0.6.2");
   const shortVer = fullVer.split("-")[0];
   const verEl = document.getElementById("rail-ver");
   if (verEl) {
@@ -3852,6 +3951,112 @@ async function triggerCheckpointRestore(cpId) {
   });
 }
 
+let connectTab = "web";
+function buildConnectSnippet(tab) {
+  const url = (latestData && (latestData.mcp_url || ("http://127.0.0.1:" + latestData.port + "/mcp"))) || "http://127.0.0.1:8787/mcp";
+  if (tab === "web") {
+    return (currentLang === "zh"
+      ? "# 在 Gemini 网页端 / Claude 网页端添加自定义 MCP：\n"
+      : "# Add Custom MCP in Gemini Web / Claude Web:\n") +
+      "URL: " + url + "\n" +
+      (currentLang === "zh"
+        ? "# 首次弹出 OAuth 授权页时，点上方「复制令牌」粘贴一次即可。"
+        : "# On the OAuth consent prompt, paste your copied token once.");
+  }
+  if (tab === "cli") {
+    return 'claude mcp add --transport http gembridge "' + url + '" \\\n  --header "Authorization: Bearer <YOUR_TASK_GATEWAY_TOKEN>"';
+  }
+  return JSON.stringify({
+    mcpServers: {
+      gembridge: {
+        url: url,
+        headers: {
+          Authorization: "Bearer <YOUR_TASK_GATEWAY_TOKEN>"
+        }
+      }
+    }
+  }, null, 2);
+}
+
+function renderConnectSnippet() {
+  const pre = document.getElementById("connect-snippet");
+  if (!pre) return;
+  document.querySelectorAll("[data-conn-tab]").forEach(b => {
+    b.setAttribute("aria-pressed", String(b.dataset.connTab === connectTab));
+  });
+  pre.textContent = buildConnectSnippet(connectTab);
+}
+
+let activeJobLogId = "";
+let jobLogTimer = null;
+
+function stopJobLogPoll() {
+  if (jobLogTimer) { clearInterval(jobLogTimer); jobLogTimer = null; }
+}
+
+async function fetchJobLogOnce(jid, initial) {
+  const L = tr();
+  const pre = document.getElementById("job-log-pre");
+  const meta = document.getElementById("job-log-meta");
+  const cmdEl = document.getElementById("job-log-cmd");
+  const cancelBtn = document.getElementById("job-log-cancel");
+  try {
+    const r = await fetch("/_local/api/jobs/" + encodeURIComponent(jid) + "/output", { cache: "no-store" });
+    const d = await r.json();
+    if (!r.ok || d.ok === false || !d.job) {
+      throw new Error(d.error || ("HTTP " + r.status));
+    }
+    const j = d.job;
+    setDlgErr("job-log-err", "");
+    setText("job-log-sub", jid + (j.cwd ? (" · " + j.cwd) : ""));
+    const active = j.status === "running" || j.status === "queued";
+    cancelBtn.hidden = !active;
+    meta.innerHTML = statusPillHtml(j.status, j.exit_code) +
+      '<span class="pill mono">' + esc(j.tool || "-") + '</span>' +
+      (j.elapsed_sec !== undefined && j.elapsed_sec !== null ? '<span class="pill mono">' + esc(j.elapsed_sec + "s") + '</span>' : '');
+    const argStr = Array.isArray(j.args) && j.args.length ? (j.tool + " " + j.args.join(" ")) : "";
+    cmdEl.hidden = !argStr;
+    cmdEl.textContent = argStr;
+    const combined = [j.stdout, j.stderr ? ("--- stderr ---\n" + j.stderr) : "", j.error ? ("--- error ---\n" + j.error) : ""].filter(Boolean).join("\n");
+    const nextText = combined || L.jobLogEmpty;
+    const atBottom = initial || (pre.scrollHeight - pre.scrollTop - pre.clientHeight) < 36;
+    if (pre.textContent !== nextText) {
+      pre.textContent = nextText;
+      if (atBottom) pre.scrollTop = pre.scrollHeight;
+    }
+    if (!active) stopJobLogPoll();
+  } catch (e) {
+    setDlgErr("job-log-err", e.message);
+    stopJobLogPoll();
+  }
+}
+
+async function openJobLog(jid) {
+  const L = tr();
+  activeJobLogId = jid;
+  stopJobLogPoll();
+  setText("job-log-title", L.jobLogTitle);
+  setText("job-log-sub", jid);
+  document.getElementById("job-log-meta").innerHTML = "";
+  document.getElementById("job-log-cmd").hidden = true;
+  document.getElementById("job-log-cancel").hidden = true;
+  setDlgErr("job-log-err", "");
+  document.getElementById("job-log-pre").textContent = L.jobLogLoading;
+  openModal("job-log-dialog");
+  await fetchJobLogOnce(jid, true);
+  const dlg = document.getElementById("job-log-dialog");
+  if (dlg && dlg.open && !document.getElementById("job-log-cancel").hidden) {
+    jobLogTimer = setInterval(() => {
+      if (!dlg.open || activeJobLogId !== jid) { stopJobLogPoll(); return; }
+      fetchJobLogOnce(jid, false);
+    }, 1500);
+  }
+}
+document.getElementById("job-log-dialog").addEventListener("close", () => {
+  stopJobLogPoll();
+  activeJobLogId = "";
+});
+
 // Central Event Delegation
 document.addEventListener("click", async (ev) => {
   const themeBtn = ev.target.closest("[data-theme-btn]");
@@ -3889,12 +4094,19 @@ document.addEventListener("click", async (ev) => {
     return;
   }
 
+  const connTabBtn = ev.target.closest("[data-conn-tab]");
+  if (connTabBtn) {
+    connectTab = connTabBtn.dataset.connTab;
+    renderConnectSnippet();
+    return;
+  }
+
   const actEl = ev.target.closest("[data-action]");
   if (!actEl) return;
   const act = actEl.dataset.action;
   const L = tr();
 
-  if (act === "cancel-job") { ev.preventDefault(); ev.stopPropagation(); }
+  if (act === "cancel-job" || act === "job-log") { ev.preventDefault(); ev.stopPropagation(); }
 
   try {
     if (act === "hide-toast") { hideToast(); return; }
@@ -4122,6 +4334,32 @@ document.addEventListener("click", async (ev) => {
       refresh(false);
       return;
     }
+    if (act === "copy-snippet") {
+      await navigator.clipboard.writeText(buildConnectSnippet(connectTab));
+      showToast(L.toastCopiedSnippet);
+      return;
+    }
+
+    if (act === "job-log") {
+      await openJobLog(actEl.dataset.id);
+      return;
+    }
+
+    if (act === "job-log-copy") {
+      const txt = document.getElementById("job-log-pre").textContent || "";
+      await navigator.clipboard.writeText(txt);
+      showToast(L.toastCopiedLog);
+      return;
+    }
+
+    if (act === "job-log-cancel" && activeJobLogId) {
+      await apiPost("/_local/api/jobs/" + encodeURIComponent(activeJobLogId) + "/cancel", {});
+      showToast(L.toastCancelled(activeJobLogId));
+      await fetchJobLogOnce(activeJobLogId, false);
+      refresh(false);
+      return;
+    }
+
     if (act === "cancel-job") {
       const id = actEl.dataset.id;
       await apiPost("/_local/api/jobs/" + encodeURIComponent(id) + "/cancel", {});
@@ -4261,6 +4499,7 @@ def build_local_ui_routes(
     get_overview: Callable[[], dict[str, Any]],
     set_writes_paused: Callable[[bool], bool],
     cancel_job: Callable[[str], Awaitable[dict[str, Any]]],
+    get_job_output: Callable[[str], Awaitable[dict[str, Any]] | dict[str, Any]] | None = None,
     revoke_all_oauth: Callable[[], int],
     audit_event: Callable[[str, str, str, int, dict[str, Any] | None], None],
     update_config: Callable[[dict[str, Any]], Awaitable[dict[str, Any]] | dict[str, Any]] | None = None,
@@ -4340,6 +4579,18 @@ def build_local_ui_routes(
         tok = api_token() if callable(api_token) else api_token
         audit_event("127.0.0.1", "POST", "/_local/api/token", 200, {"action": "copied_local"})
         return JSONResponse({"ok": True, "token": tok}, headers=_NO_STORE)
+
+    async def handle_job_output(request: Request) -> Response:
+        blocked = _guard_local(request, require_csrf=False)
+        if blocked is not None:
+            return blocked
+        if get_job_output is None:
+            return _not_configured("get_job_output")
+        jid = (request.path_params.get("job_id") or "").strip()
+        if not jid:
+            return JSONResponse({"ok": False, "error": "Missing job_id"}, status_code=400, headers=_NO_STORE)
+        res = await _invoke_cb(get_job_output, jid)
+        return _result_response(res, default_error_status=404)
 
     async def handle_cancel_job(request: Request) -> Response:
         blocked = _guard_local(request, require_csrf=True)
@@ -4583,6 +4834,7 @@ def build_local_ui_routes(
         Route("/_local/api/overview", handle_overview, methods=["GET"]),
         Route("/_local/api/pause", handle_pause, methods=["POST"]),
         Route("/_local/api/token", handle_token, methods=["POST"]),
+        Route("/_local/api/jobs/{job_id}/output", handle_job_output, methods=["GET"]),
         Route("/_local/api/jobs/{job_id}/cancel", handle_cancel_job, methods=["POST"]),
         Route("/_local/api/oauth/revoke", handle_revoke_oauth, methods=["POST"]),
         Route("/_local/api/config", handle_update_config, methods=["POST"]),

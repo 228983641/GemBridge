@@ -4566,6 +4566,14 @@ async def handle_jobs_create(request: Request) -> JSONResponse:
             if w_err is not None:
                 return w_err
         timeout_sec = max(5, min(MAX_JOB_TIMEOUT, int(body.get("timeout_sec", 300))))
+        raw_wait = body.get("wait_sec", 0)
+        try:
+            wait_sec = float(raw_wait) if raw_wait is not None else 0.0
+        except (TypeError, ValueError):
+            return _error_json(400, "Invalid 'wait_sec' (must be a number 0..20)")
+        if wait_sec != wait_sec or wait_sec < 0.0:
+            return _error_json(400, "Invalid 'wait_sec' (must be a number 0..20)")
+        wait_sec = min(20.0, wait_sec)
         cwd_resolved, _, base_root, root_prefix = resolve_workspace_path_with_root(
             str(body.get("cwd", ".")), must_exist=True
         )
@@ -4615,7 +4623,48 @@ async def handle_jobs_create(request: Request) -> JSONResponse:
             202,
             {"job_id": job_id, "tool": tool, "cwd": rel_eff, "args": _sanitize_args_for_audit(args)},
         )
-        return JSONResponse({"ok": True, "job_id": job_id, "status": "queued", "poll_url": f"/jobs/{job_id}"}, status_code=202)
+        next_hint = f"Use job_status(job_id='{job_id}', wait_sec=15) to wait for completion (returns early when done); do not sleep in shell_exec."
+        if wait_sec > 0.0:
+            deadline = time.monotonic() + wait_sec
+            disc_req = request.scope.get("_orig_request") or request
+            row: dict[str, Any] | None = None
+            while not SHUTDOWN_EVENT.is_set():
+                row = await asyncio.to_thread(_db_exec, "SELECT * FROM jobs WHERE job_id=?", (job_id,), fetchone=True)
+                if row and row["status"] not in ("queued", "running"):
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    break
+                try:
+                    if await disc_req.is_disconnected():
+                        break
+                except Exception:
+                    pass
+                await asyncio.sleep(min(0.25, remaining))
+            if row:
+                raw_jargs = json.loads(row.pop("args_json", "[]"))
+                row["args"] = [redact(str(a)) for a in raw_jargs] if isinstance(raw_jargs, list) else []
+                if row.get("error"):
+                    row["error"] = redact(str(row["error"]))
+                row["truncated"] = bool(row["truncated"])
+                row["running_live"] = row["status"] == "running"
+                if row.get("started_at"):
+                    row["elapsed_sec"] = round((row["finished_at"] or time.time()) - row["started_at"], 2)
+                done = row["status"] not in ("queued", "running")
+                resp_payload: dict[str, Any] = {
+                    "ok": True,
+                    "job_id": job_id,
+                    "status": row["status"],
+                    "poll_url": f"/jobs/{job_id}",
+                    "job": row,
+                }
+                if not done:
+                    resp_payload["hint"] = next_hint
+                return JSONResponse(resp_payload, status_code=200 if done else 202)
+        return JSONResponse(
+            {"ok": True, "job_id": job_id, "status": "queued", "poll_url": f"/jobs/{job_id}", "hint": next_hint},
+            status_code=202,
+        )
     except BodyTooLargeError as e:
         return _error_json(413, str(e), hint=f"Keep request JSON body under {MAX_REQUEST_BODY_BYTES // (1024 * 1024)} MiB.")
     except PermissionError as e:
@@ -4702,6 +4751,25 @@ async def handle_jobs_get(request: Request) -> JSONResponse:
     if row["started_at"]:
         row["elapsed_sec"] = round((row["finished_at"] or time.time()) - row["started_at"], 2)
     return JSONResponse({"ok": True, "job": row})
+
+
+async def _ui_get_job_output(job_id: str) -> dict[str, Any]:
+    row = await asyncio.to_thread(_db_exec, "SELECT * FROM jobs WHERE job_id=?", (job_id,), fetchone=True)
+    if not row:
+        return {"ok": False, "error": f"Unknown job_id: {job_id}"}
+    raw_args = json.loads(row.pop("args_json", "[]"))
+    row["args"] = [redact(str(a)) for a in raw_args] if isinstance(raw_args, list) else []
+    if row.get("stdout"):
+        row["stdout"] = redact(str(row["stdout"]))[-16000:]
+    if row.get("stderr"):
+        row["stderr"] = redact(str(row["stderr"]))[-8000:]
+    if row.get("error"):
+        row["error"] = redact(str(row["error"]))
+    row["truncated"] = bool(row.get("truncated"))
+    row["running_live"] = row["status"] in ("queued", "running")
+    if row.get("started_at"):
+        row["elapsed_sec"] = round((row["finished_at"] or time.time()) - row["started_at"], 2)
+    return {"ok": True, "job": row}
 
 
 async def _cancel_job_by_id(job_id: str, ip: str) -> dict[str, Any]:
@@ -5517,6 +5585,7 @@ routes.extend(
         get_overview=_build_local_ui_overview,
         set_writes_paused=_set_writes_paused,
         cancel_job=lambda jid: _cancel_job_by_id(jid, "127.0.0.1"),
+        get_job_output=_ui_get_job_output,
         revoke_all_oauth=OAUTH_STORE.revoke_all_tokens,
         audit_event=audit_event,
         update_config=_ui_update_config,

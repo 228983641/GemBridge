@@ -45,7 +45,7 @@ SUPPORTED_MCP_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"
 DEFAULT_MCP_VERSION = SUPPORTED_MCP_VERSIONS[0]
 MCP_SERVER_NAME = "gembridge"
 log = logging.getLogger("gembridge.mcp")
-MCP_SERVER_VERSION = "0.6.1"
+MCP_SERVER_VERSION = "0.6.2"
 
 OAUTH_ACCESS_TTL_S = 86400  # 24 hours
 OAUTH_REFRESH_TTL_S = 30 * 86400  # 30 days
@@ -941,7 +941,7 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "job_submit",
-        "description": "Submit a long-running allowlisted build/test command asynchronously (<=600s) so MCP calls never time out. Wait and poll progress via job_status(job_id, wait_sec=15).",
+        "description": "Submit a long-running allowlisted build/test command asynchronously (<=600s) so MCP calls never time out. Pass wait_sec=15 to get the result in one call if it finishes quickly, then poll with job_status(job_id, wait_sec=15) instead of sleeping in shell_exec.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -952,6 +952,7 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "args": {"type": "array", "items": {"type": "string"}, "default": []},
                 "cwd": {"type": "string", "default": "."},
                 "timeout_sec": {"type": "integer", "minimum": 1, "maximum": 600, "default": 300},
+                "wait_sec": {"type": "number", "minimum": 0, "maximum": 20, "default": 0, "description": "Optional initial long-poll wait in seconds (0..20). Returns full output immediately if the job completes in time."},
             },
             "required": ["tool"],
             "additionalProperties": False,
@@ -1076,27 +1077,35 @@ def _render_consent_html(
     error_msg: str = "",
     allow_shell: bool = False,
     read_only: bool = False,
+    bind_port: int = 8787,
 ) -> str:
     hidden_html = "\n".join(
         f'<input type="hidden" name="{html.escape(k, quote=True)}" value="{html.escape(v, quote=True)}">'
         for k, v in hidden_fields.items()
     )
     err_html = f'<div class="err">{html.escape(error_msg)}</div>' if error_msg else ""
+    ui_url = f"http://127.0.0.1:{int(bind_port)}/ui"
     if read_only:
+        profile_badge = '<span class="badge warn">Read-only · 12 tools</span>'
         scope_bullets = (
-            "<li><strong>Read-Only Audit Mode enabled (TASK_GATEWAY_READ_ONLY=1):</strong> browse, glob, search, outline, read code &amp; inspect images strictly inside the workspace</li>"
+            "<li><strong>Read-Only Audit Mode (TASK_GATEWAY_READ_ONLY=1):</strong> browse, glob, search, outline, read code &amp; inspect images strictly inside the workspace</li>"
             "<li>Run read-only dev inspections (git status/diff/log, rg, local loopback GET probes)</li>"
-            "<li>Zero file writes, zero shell execution, zero desktop GUI control, and automatic .env/.git blocking</li>"
+            "<li>Zero file writes, zero shell execution, zero desktop GUI control, and automatic .env/.git isolation</li>"
         )
     else:
-        shell_bullet = (
-            '<li style="color:#f0b72f;"><strong>Opt-in Power Mode enabled (TASK_GATEWAY_ALLOW_SHELL=1):</strong> '
-            "can run workspace-jailed shell commands (sync &lt;=30s &amp; async jobs &lt;=600s) with sanitized env &amp; secret redaction</li>"
+        profile_badge = (
+            '<span class="badge">Power · 20 tools</span>'
             if allow_shell
-            else "<li>No arbitrary shell, no desktop GUI control, and automatic .env/.git blocking</li>"
+            else '<span class="badge">Standard · 18 tools</span>'
+        )
+        shell_bullet = (
+            '<li class="warn-li"><strong>Power Mode enabled (TASK_GATEWAY_ALLOW_SHELL=1):</strong> '
+            "workspace-jailed shell commands (sync &lt;=30s, async jobs &lt;=600s) and persistent processes with clean env, secret redaction &amp; automatic file snapshots</li>"
+            if allow_shell
+            else "<li>No arbitrary shell, no desktop GUI control, and automatic .env/.git isolation</li>"
         )
         scope_bullets = (
-            "<li>Read, glob, search, outline, inspect images, patch, write, move, and delete files strictly inside the workspace above</li>"
+            "<li>Read, glob, search, outline, inspect images, patch, write, move, and delete files strictly inside the configured workspace</li>"
             "<li>Run allowlisted dev tools (git, tests, build checks, worktrees), live async jobs &amp; loopback HTTP probes</li>"
             + shell_bullet
         )
@@ -1106,34 +1115,238 @@ def _render_consent_html(
 <meta charset="utf-8">
 <meta name="google" content="notranslate">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Authorize Remote MCP Access</title>
+<meta name="color-scheme" content="light dark">
+<title>Authorize GemBridge MCP Access</title>
 <style>
-  body {{ font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background: #0d1117; color: #e6edf3; margin: 0; padding: 24px; display: flex; align-items: center; justify-content: center; min-height: 100vh; box-sizing: border-box; }}
-  .card {{ max-width: 480px; width: 100%; background: #161b22; border: 1px solid #30363d; border-radius: 12px; padding: 24px; box-shadow: 0 12px 32px rgba(0,0,0,.45); }}
-  h1 {{ font-size: 1.2rem; margin: 0 0 8px; }}
-  .sub {{ color: #8b949e; font-size: 0.9rem; margin: 0 0 16px; line-height: 1.45; }}
-  .box {{ background: #0d1117; border: 1px solid #30363d; border-radius: 8px; padding: 12px; font-size: 0.85rem; margin-bottom: 16px; }}
-  .box div {{ margin: 4px 0; word-break: break-all; }}
-  .k {{ color: #8b949e; }}
-  .v {{ color: #58a6ff; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }}
-  ul {{ margin: 8px 0 16px 18px; padding: 0; color: #c9d1d9; font-size: 0.86rem; line-height: 1.5; }}
-  label {{ display: block; font-size: 0.85rem; color: #c9d1d9; margin-bottom: 6px; }}
-  input[type=password] {{ width: 100%; box-sizing: border-box; padding: 10px 12px; border-radius: 8px; border: 1px solid #30363d; background: #0d1117; color: #e6edf3; font-family: ui-monospace, monospace; font-size: 0.9rem; margin-bottom: 14px; }}
-  .err {{ background: #3d1418; border: 1px solid #f85149; color: #ffa198; border-radius: 8px; padding: 10px 12px; font-size: 0.85rem; margin-bottom: 14px; }}
-  .row {{ display: flex; gap: 10px; }}
-  button {{ flex: 1; padding: 10px 14px; border-radius: 8px; border: 0; font-weight: 600; cursor: pointer; font-size: 0.92rem; }}
-  .approve {{ background: #238636; color: #fff; }}
-  .deny {{ background: #21262d; color: #c9d1d9; border: 1px solid #30363d; }}
+  :root {{
+    --bg: #fafafa;
+    --card: #ffffff;
+    --subtle: #f4f4f5;
+    --border: rgba(9, 9, 11, 0.11);
+    --border-strong: rgba(9, 9, 11, 0.20);
+    --text: #09090b;
+    --text-2: #3f3f46;
+    --muted: #71717a;
+    --accent: #18181b;
+    --accent-fg: #fafafa;
+    --accent-hover: #27272a;
+    --link: #2563eb;
+    --warn-text: #a16207;
+    --warn-bg: #fefce8;
+    --warn-border: #fde68a;
+    --err-bg: #fff1f2;
+    --err-border: #fecdd3;
+    --err-text: #be123c;
+    --mono: "Cascadia Code", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    --sans: "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
+  }}
+  @media (prefers-color-scheme: dark) {{
+    :root {{
+      --bg: #0c0d10;
+      --card: #13151a;
+      --subtle: #191c22;
+      --border: rgba(255, 255, 255, 0.09);
+      --border-strong: rgba(255, 255, 255, 0.18);
+      --text: #f4f4f5;
+      --text-2: #d4d4d8;
+      --muted: #8b919e;
+      --accent: #f4f4f5;
+      --accent-fg: #09090b;
+      --accent-hover: #ffffff;
+      --link: #60a5fa;
+      --warn-text: #fbbf24;
+      --warn-bg: rgba(245, 158, 11, 0.12);
+      --warn-border: rgba(251, 191, 36, 0.28);
+      --err-bg: rgba(244, 63, 94, 0.12);
+      --err-border: rgba(251, 113, 133, 0.30);
+      --err-text: #fb7185;
+    }}
+  }}
+  * {{ box-sizing: border-box; }}
+  body {{
+    margin: 0;
+    min-height: 100vh;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px 16px;
+    -webkit-font-smoothing: antialiased;
+  }}
+  .card {{
+    width: 100%;
+    max-width: 468px;
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 24px;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.08);
+  }}
+  .head {{
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 6px;
+  }}
+  .brand {{
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 0.88rem;
+    font-weight: 600;
+    color: var(--text);
+  }}
+  .mark {{
+    width: 20px;
+    height: 20px;
+    border-radius: 5px;
+    background: var(--accent);
+    color: var(--accent-fg);
+    display: inline-grid;
+    place-items: center;
+    font-family: var(--mono);
+    font-size: 0.72rem;
+    font-weight: 700;
+  }}
+  .badge {{
+    font-family: var(--mono);
+    font-size: 0.72rem;
+    padding: 2px 7px;
+    border-radius: 5px;
+    border: 1px solid var(--border);
+    background: var(--subtle);
+    color: var(--text-2);
+  }}
+  .badge.warn {{
+    background: var(--warn-bg);
+    border-color: var(--warn-border);
+    color: var(--warn-text);
+  }}
+  h1 {{
+    font-size: 1.15rem;
+    font-weight: 650;
+    letter-spacing: -0.02em;
+    margin: 8px 0 4px;
+  }}
+  .sub {{
+    color: var(--muted);
+    font-size: 0.86rem;
+    margin: 0 0 14px;
+    line-height: 1.45;
+  }}
+  .meta {{
+    background: var(--subtle);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 10px 12px;
+    font-size: 0.82rem;
+    margin-bottom: 14px;
+  }}
+  .meta-row {{
+    display: flex;
+    gap: 8px;
+    margin: 3px 0;
+    word-break: break-all;
+  }}
+  .k {{ color: var(--muted); min-width: 72px; flex-shrink: 0; }}
+  .v {{ color: var(--text); font-family: var(--mono); }}
+  ul {{
+    margin: 0 0 16px;
+    padding-left: 18px;
+    color: var(--text-2);
+    font-size: 0.83rem;
+    line-height: 1.5;
+  }}
+  li {{ margin: 4px 0; }}
+  .warn-li {{ color: var(--warn-text); }}
+  .err {{
+    background: var(--err-bg);
+    border: 1px solid var(--err-border);
+    color: var(--err-text);
+    border-radius: 7px;
+    padding: 9px 11px;
+    font-size: 0.83rem;
+    margin-bottom: 14px;
+  }}
+  label {{
+    display: block;
+    font-size: 0.83rem;
+    font-weight: 550;
+    color: var(--text);
+    margin-bottom: 6px;
+  }}
+  .hint {{
+    font-size: 0.78rem;
+    color: var(--muted);
+    margin: 0 0 8px;
+    line-height: 1.45;
+  }}
+  .hint a {{
+    color: var(--link);
+    text-decoration: none;
+  }}
+  .hint a:hover {{ text-decoration: underline; }}
+  code {{
+    font-family: var(--mono);
+    font-size: 0.8rem;
+    background: var(--subtle);
+    padding: 1px 4px;
+    border-radius: 4px;
+  }}
+  input[type=password] {{
+    width: 100%;
+    padding: 9px 11px;
+    border-radius: 7px;
+    border: 1px solid var(--border-strong);
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--mono);
+    font-size: 0.88rem;
+    margin-bottom: 14px;
+  }}
+  input[type=password]:focus {{
+    outline: 2px solid var(--link);
+    outline-offset: 1px;
+  }}
+  .row {{ display: flex; gap: 8px; }}
+  button {{
+    flex: 1;
+    padding: 9px 14px;
+    border-radius: 7px;
+    font-family: var(--sans);
+    font-weight: 600;
+    cursor: pointer;
+    font-size: 0.88rem;
+    border: 1px solid transparent;
+  }}
+  .approve {{
+    background: var(--accent);
+    color: var(--accent-fg);
+  }}
+  .approve:hover {{ background: var(--accent-hover); }}
+  .deny {{
+    background: transparent;
+    color: var(--text-2);
+    border-color: var(--border-strong);
+  }}
+  .deny:hover {{ background: var(--subtle); }}
 </style>
 </head>
 <body>
   <div class="card">
+    <div class="head">
+      <div class="brand"><span class="mark">G</span> GemBridge</div>
+      {profile_badge}
+    </div>
     <h1>Authorize Remote MCP Access</h1>
-    <p class="sub">An external AI client is requesting MCP access to your local workspace gateway.</p>
-    <div class="box">
-      <div><span class="k">Client:</span> <span class="v">{html.escape(client_name)}</span></div>
-      <div><span class="k">Callback:</span> <span class="v">{html.escape(redirect_host)}</span></div>
-      <div><span class="k">Workspace:</span> <span class="v">{html.escape(workspace_root)}</span></div>
+    <p class="sub">Approve this client to connect to your local GemBridge gateway.</p>
+    <div class="meta">
+      <div class="meta-row"><span class="k">Client</span><span class="v">{html.escape(client_name)}</span></div>
+      <div class="meta-row"><span class="k">Callback</span><span class="v">{html.escape(redirect_host)}</span></div>
+      <div class="meta-row"><span class="k">Workspace</span><span class="v">{html.escape(workspace_root)}</span></div>
     </div>
     <ul>
       {scope_bullets}
@@ -1141,8 +1354,9 @@ def _render_consent_html(
     {err_html}
     <form method="post" action="/oauth/authorize">
       {hidden_html}
-      <label for="gateway_token">Paste <code>TASK_GATEWAY_TOKEN</code> from your local <code>gateway.env</code>:</label>
-      <input id="gateway_token" name="gateway_token" type="password" autocomplete="off" required placeholder="64-hex TASK_GATEWAY_TOKEN">
+      <label for="gateway_token">Local Access Token (<code>TASK_GATEWAY_TOKEN</code>)</label>
+      <p class="hint">Need your token? Open <a href="{html.escape(ui_url, quote=True)}" target="_blank" rel="noopener">{html.escape(ui_url)}</a> and click <strong>Copy token</strong>, or run <code>gembridge token</code>.</p>
+      <input id="gateway_token" name="gateway_token" type="password" autocomplete="off" required autofocus placeholder="Paste 64-hex TASK_GATEWAY_TOKEN">
       <div class="row">
         <button type="submit" name="approve" value="1" class="approve">Approve Access</button>
         <button type="submit" name="deny" value="1" class="deny" formnovalidate>Deny</button>
@@ -1504,6 +1718,7 @@ def build_mcp_and_oauth_routes(
             hidden_fields=hidden,
             allow_shell=bool(st["allow_shell"]),
             read_only=bool(st["read_only"]),
+            bind_port=bind_port,
         )
         audit_event(ip, "GET", "/oauth/authorize", 200, {"client_id": client["client_id"], "redirect_host": rhost})
         return HTMLResponse(page, status_code=200, headers=_consent_headers())
@@ -1562,6 +1777,7 @@ def build_mcp_and_oauth_routes(
                 error_msg="Authorization session was expired or refreshed. Please paste TASK_GATEWAY_TOKEN and click Approve Access again.",
                 allow_shell=bool(st["allow_shell"]),
                 read_only=bool(st["read_only"]),
+                bind_port=bind_port,
             )
             return HTMLResponse(page, status_code=400, headers=_consent_headers())
 
@@ -1605,9 +1821,10 @@ def build_mcp_and_oauth_routes(
                 redirect_host=rhost,
                 workspace_root=_workspace_display_label(st),
                 hidden_fields=hidden,
-                error_msg="Invalid TASK_GATEWAY_TOKEN. Copy the 64-hex token from ~/.local-agent-gateway/gateway.env.",
+                error_msg="Invalid TASK_GATEWAY_TOKEN. Copy the 64-hex token from your local /ui console or ~/.local-agent-gateway/gateway.env.",
                 allow_shell=bool(st["allow_shell"]),
                 read_only=bool(st["read_only"]),
+                bind_port=bind_port,
             )
             return HTMLResponse(page, status_code=401, headers=_consent_headers())
 

@@ -981,7 +981,7 @@ def _check_mcp_and_oauth(base: str, api_token: str, workspace_root: Path) -> tup
     if st_st != 200 or b_st.get("result", {}).get("isError") is True:
         return False, f"mcp_static_bearer={st_st} {b_st}"
 
-    # Async job roundtrip through MCP (job_submit -> job_status with wait_sec long-poll)
+    # Async job roundtrip through MCP (job_submit -> hint -> job_status wait_sec + job_submit(wait_sec=10) 1-shot + /_local/api/jobs/{id}/output)
     st_j, _, b_j = _mcp(
         {
             "jsonrpc": "2.0",
@@ -991,8 +991,9 @@ def _check_mcp_and_oauth(base: str, api_token: str, workspace_root: Path) -> tup
         },
         sid=sid,
     )
-    jid = (b_j.get("result", {}).get("structuredContent") or {}).get("job_id", "")
-    if st_j != 200 or not jid:
+    sc_j = b_j.get("result", {}).get("structuredContent") or {}
+    jid = sc_j.get("job_id", "")
+    if st_j != 200 or not jid or "wait_sec" not in str(sc_j.get("hint", "")):
         return False, f"mcp_job_submit={st_j} {b_j}"
     st_wbad, _, _ = _req(base, api_token, "GET", f"/jobs/{jid}?wait_sec=-1")
     if st_wbad != 400:
@@ -1004,6 +1005,27 @@ def _check_mcp_and_oauth(base: str, api_token: str, workspace_root: Path) -> tup
     jstate = ((b_js.get("result", {}).get("structuredContent") or {}).get("job") or {}).get("status", "")
     if st_js != 200 or jstate != "succeeded":
         return False, f"mcp_job_status_wait={st_js} state={jstate}"
+
+    # Verify job_submit(wait_sec=10) completes in one call and /_local/api/jobs/{id}/output is loopback-only
+    st_j2, _, b_j2 = _mcp(
+        {
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {"name": "job_submit", "arguments": {"tool": "session_sync", "args": ["list", "--json"], "wait_sec": 10}},
+        },
+        sid=sid,
+    )
+    sc_j2 = b_j2.get("result", {}).get("structuredContent") or {}
+    jid2 = sc_j2.get("job_id", "")
+    if st_j2 != 200 or sc_j2.get("status") != "succeeded" or not (sc_j2.get("job") or {}).get("stdout"):
+        return False, f"mcp_job_submit_wait={st_j2} {b_j2}"
+    st_out_ok, _, raw_out = _http_raw(base, "GET", f"/_local/api/jobs/{jid2}/output")
+    if st_out_ok != 200 or '"ok":true' not in raw_out.replace(" ", ""):
+        return False, f"local_job_output_200={st_out_ok}"
+    st_out_px, _, _ = _http_raw(base, "GET", f"/_local/api/jobs/{jid2}/output", headers={"X-Forwarded-For": "203.0.113.9"})
+    if st_out_px != 404:
+        return False, f"local_job_output_proxy_404={st_out_px}"
 
     return True, f"401_15x_no429+meta+dcr+pkce+grace10s+20tools+power_shell+glob+outline+batch+fuzzy409+local_http_put_del+image+move_del+jail+job({jid})"
 
@@ -1850,7 +1872,7 @@ def _check_opt_in_shell_mode(workspace_root: Path) -> tuple[bool, str]:
                 }
             )
             st_cg, _, html_cg = _http_raw(base, "GET", f"/oauth/authorize?{q}")
-            if st_cg != 200 or "TASK_GATEWAY_ALLOW_SHELL=1" not in html_cg:
+            if st_cg != 200 or "TASK_GATEWAY_ALLOW_SHELL=1" not in html_cg or "gembridge token" not in html_cg:
                 return False, f"consent_missing_shell_disclosure={st_cg}"
 
             def _mcp(payload: dict) -> tuple[int, dict]:

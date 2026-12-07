@@ -8,7 +8,7 @@ Cross-Platform Supervisor for Task-Gateway (task_gateway_ctl.py)
 - Linux / macOS: fcntl exclusive lockfile + SIGTERM/SIGINT handler + child process group cleanup.
 
 Usage:
-  python gateway/task_gateway_ctl.py [run|status|stop|rotate-token] [--home DIR]
+  python gateway/task_gateway_ctl.py [run|status|stop|restart|rotate-token] [--home DIR]
 """
 
 from __future__ import annotations
@@ -651,6 +651,31 @@ def stop(ctx: CtlContext) -> None:
     print("[STOP] Task-Gateway stopped.")
 
 
+def restart(ctx: CtlContext) -> None:
+    """Stop any running supervisor/gateway and launch a fresh detached supervisor."""
+    stop(ctx)
+    cmd = [sys.executable, str(Path(__file__).resolve()), "run", "--home", str(ctx.home_dir)]
+    kwargs: dict[str, object] = {
+        "cwd": str(ctx.home_dir),
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+    }
+    if IS_WIN:
+        kwargs["creationflags"] = CREATE_NO_WINDOW | getattr(subprocess, "DETACHED_PROCESS", 0)
+    else:
+        kwargs["start_new_session"] = True
+    subprocess.Popen(cmd, **kwargs)
+    deadline = time.monotonic() + 12.0
+    while time.monotonic() < deadline:
+        if _http_code(ctx.local_health) == 200:
+            print(f"[RESTART] Task-Gateway is healthy ({ctx.local_health}).")
+            return
+        time.sleep(0.3)
+    print(f"[WARN] Task-Gateway restarted but {ctx.local_health} did not return 200 within 12s; check {ctx.stderr_log}.", file=sys.stderr)
+    sys.exit(1)
+
+
 def status(ctx: CtlContext) -> None:
     pid_info = {}
     if ctx.pid_file.exists():
@@ -734,7 +759,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "cmd",
         nargs="?",
         default="status",
-        choices=("run", "status", "stop", "rotate-token"),
+        choices=("run", "status", "stop", "restart", "rotate-token"),
         help="Supervisor action (default: status)",
     )
     parser.add_argument(
@@ -752,6 +777,8 @@ def main(argv: list[str] | None = None) -> None:
         run_forever(ctx)
     elif args.cmd == "stop":
         stop(ctx)
+    elif args.cmd == "restart":
+        restart(ctx)
     elif args.cmd == "status":
         status(ctx)
     elif args.cmd == "rotate-token":

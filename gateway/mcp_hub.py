@@ -55,7 +55,7 @@ log = logging.getLogger("gembridge.mcp_hub")
 
 HUB_CONFIG_FILENAME = "mcp_hub.json"
 HUB_CLIENT_NAME = "gembridge-hub"
-HUB_CLIENT_VERSION = "0.6.1"
+HUB_CLIENT_VERSION = "0.6.2"
 HUB_MCP_PROTOCOL_VERSION = "2025-03-26"
 
 SERVER_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$")
