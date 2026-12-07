@@ -3543,7 +3543,7 @@ function renderAuditOnly() {
 
 function render(d) {
   latestData = d;
-  const fullVer = "v" + (d.version || "0.6.0");
+  const fullVer = "v" + (d.version || "0.6.1");
   const shortVer = fullVer.split("-")[0];
   const verEl = document.getElementById("rail-ver");
   if (verEl) {
