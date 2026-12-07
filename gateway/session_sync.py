@@ -580,7 +580,8 @@ def _format_brief(row: dict[str, Any], git_info: dict[str, str]) -> str:
     segments = [f"[{' | '.join(parts)}]"]
     for key, label in (("objective", "Goal"), ("summary", "Progress"), ("next_step", "Next"), ("blockers", "Blockers"), ("findings", "Findings")):
         if row.get(key):
-            segments.append(f"{label}: {re.sub(r'\\s+', ' ', row[key]).strip()}")
+            cleaned_val = re.sub(r"\s+", " ", row[key]).strip()
+            segments.append(f"{label}: {cleaned_val}")
     if git_info.get("repo_dir"):
         st_lines = [ln for ln in (git_info.get("status") or "").splitlines() if ln.strip()]
         st_compact = "; ".join(st_lines[:10]) + (" ..." if len(st_lines) > 10 else "")

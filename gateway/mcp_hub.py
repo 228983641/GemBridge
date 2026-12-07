@@ -562,6 +562,8 @@ def _expand_batch_vars(text: str, dp0: Path, vars_map: dict[str, str]) -> str:
         out = _WIN_VAR_REF_RE.sub(_repl, out)
         if not changed:
             break
+    if os.name != "nt" and "\\" in out:
+        out = out.replace("\\", "/")
     return out
 
 
