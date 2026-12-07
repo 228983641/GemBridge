@@ -981,7 +981,7 @@ def _check_mcp_and_oauth(base: str, api_token: str, workspace_root: Path) -> tup
     if st_st != 200 or b_st.get("result", {}).get("isError") is True:
         return False, f"mcp_static_bearer={st_st} {b_st}"
 
-    # Async job roundtrip through MCP (job_submit -> job_status)
+    # Async job roundtrip through MCP (job_submit -> job_status with wait_sec long-poll)
     st_j, _, b_j = _mcp(
         {
             "jsonrpc": "2.0",
@@ -994,18 +994,16 @@ def _check_mcp_and_oauth(base: str, api_token: str, workspace_root: Path) -> tup
     jid = (b_j.get("result", {}).get("structuredContent") or {}).get("job_id", "")
     if st_j != 200 or not jid:
         return False, f"mcp_job_submit={st_j} {b_j}"
-    jstate = ""
-    for _ in range(30):
-        st_js, _, b_js = _mcp(
-            {"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "job_status", "arguments": {"job_id": jid}}},
-            sid=sid,
-        )
-        jstate = ((b_js.get("result", {}).get("structuredContent") or {}).get("job") or {}).get("status", "")
-        if jstate in ("succeeded", "failed", "timed_out", "cancelled"):
-            break
-        time.sleep(0.2)
-    if jstate != "succeeded":
-        return False, f"mcp_job_status={jstate}"
+    st_wbad, _, _ = _req(base, api_token, "GET", f"/jobs/{jid}?wait_sec=-1")
+    if st_wbad != 400:
+        return False, f"job_wait_sec_invalid={st_wbad}"
+    st_js, _, b_js = _mcp(
+        {"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "job_status", "arguments": {"job_id": jid, "wait_sec": 10}}},
+        sid=sid,
+    )
+    jstate = ((b_js.get("result", {}).get("structuredContent") or {}).get("job") or {}).get("status", "")
+    if st_js != 200 or jstate != "succeeded":
+        return False, f"mcp_job_status_wait={st_js} state={jstate}"
 
     return True, f"401_15x_no429+meta+dcr+pkce+grace10s+20tools+power_shell+glob+outline+batch+fuzzy409+local_http_put_del+image+move_del+jail+job({jid})"
 

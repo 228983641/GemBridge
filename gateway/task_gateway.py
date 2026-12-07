@@ -4652,9 +4652,35 @@ async def handle_jobs_get(request: Request) -> JSONResponse:
         assert err is not None
         return err
     job_id = request.path_params["job_id"]
+    wait_raw = request.query_params.get("wait_sec", "").strip()
+    wait_sec = 0.0
+    if wait_raw:
+        try:
+            wait_sec = float(wait_raw)
+        except ValueError:
+            return _error_json(400, "Invalid 'wait_sec' query parameter (must be a number 0..20)")
+        if wait_sec != wait_sec or wait_sec < 0.0:
+            return _error_json(400, "Invalid 'wait_sec' query parameter (must be a number 0..20)")
+        wait_sec = min(20.0, wait_sec)
     row = await asyncio.to_thread(_db_exec, "SELECT * FROM jobs WHERE job_id=?", (job_id,), fetchone=True)
     if not row:
         return _error_json(404, f"Unknown job_id: {job_id}")
+    if wait_sec > 0.0 and row["status"] in ("queued", "running"):
+        deadline = time.monotonic() + wait_sec
+        disc_req = request.scope.get("_orig_request") or request
+        while row and row["status"] in ("queued", "running") and not SHUTDOWN_EVENT.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                break
+            try:
+                if await disc_req.is_disconnected():
+                    break
+            except Exception:
+                pass
+            await asyncio.sleep(min(0.5, remaining))
+            row = await asyncio.to_thread(_db_exec, "SELECT * FROM jobs WHERE job_id=?", (job_id,), fetchone=True)
+        if not row:
+            return _error_json(404, f"Unknown job_id: {job_id}")
     raw_args = json.loads(row.pop("args_json", "[]"))
     row["args"] = [redact(str(a)) for a in raw_args] if isinstance(raw_args, list) else []
     if row.get("error"):
@@ -5535,7 +5561,8 @@ def main() -> None:
         log_level="warning",
         access_log=False,
         limit_concurrency=64,
-        timeout_keep_alive=15,
+        timeout_keep_alive=120,
+        timeout_graceful_shutdown=5,
     )
 
 

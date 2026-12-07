@@ -26,6 +26,7 @@ import hmac
 import html
 import inspect
 import json
+import logging
 import os
 import re
 import secrets
@@ -43,6 +44,7 @@ from starlette.routing import Route
 SUPPORTED_MCP_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 DEFAULT_MCP_VERSION = SUPPORTED_MCP_VERSIONS[0]
 MCP_SERVER_NAME = "gembridge"
+log = logging.getLogger("gembridge.mcp")
 MCP_SERVER_VERSION = "0.6.0"
 
 OAUTH_ACCESS_TTL_S = 86400  # 24 hours
@@ -939,7 +941,7 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "job_submit",
-        "description": "Submit a long-running allowlisted build/test command asynchronously (<=600s) so MCP calls never time out. Poll progress via job_status.",
+        "description": "Submit a long-running allowlisted build/test command asynchronously (<=600s) so MCP calls never time out. Wait and poll progress via job_status(job_id, wait_sec=15).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -958,12 +960,13 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "job_status",
-        "description": "Poll live streaming status and redacted stdout/stderr of an asynchronous background job (streams live output while running).",
+        "description": "Poll live streaming status and redacted stdout/stderr of an asynchronous background job. Set wait_sec (up to 20) to long-poll and return immediately when the job finishes instead of sleeping in shell_exec.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "job_id": {"type": "string", "description": "Job ID returned by job_submit."},
                 "tail_chars": {"type": "integer", "minimum": 100, "maximum": 32000, "description": "Optional trailing character window for live logs."},
+                "wait_sec": {"type": "number", "minimum": 0, "maximum": 20, "default": 0, "description": "Optional long-poll wait in seconds (0..20). Returns immediately as soon as the job reaches a terminal state."},
             },
             "required": ["job_id"],
             "additionalProperties": False,
@@ -1735,6 +1738,7 @@ def build_mcp_and_oauth_routes(
             "server": orig_request.scope.get("server") or ("127.0.0.1", bind_port),
             "scheme": orig_request.scope.get("scheme", "http"),
             "path_params": path_params or {},
+            "_orig_request": orig_request,
         }
         resp = await handlers[handler_key](Request(scope, _recv))
         raw = bytes(resp.body)
@@ -1865,7 +1869,11 @@ def build_mcp_and_oauth_routes(
             if not jid:
                 st, data = 400, {"ok": False, "error": "job_id is required"}
             else:
-                qp = {"tail_chars": arguments["tail_chars"]} if "tail_chars" in arguments else {}
+                qp: dict[str, Any] = {}
+                if "tail_chars" in arguments:
+                    qp["tail_chars"] = arguments["tail_chars"]
+                if "wait_sec" in arguments:
+                    qp["wait_sec"] = arguments["wait_sec"]
                 st, data = await _dispatch_internal(orig_request, "jobs_get", "GET", f"/jobs/{jid}", path_params={"job_id": jid}, query_params=qp)
         elif name == "job_list":
             qp = {"limit": arguments["limit"]} if "limit" in arguments else {}
@@ -1945,7 +1953,7 @@ def build_mcp_and_oauth_routes(
                         if eff_ro
                         else (
                             "files_patch (single or multi-file) / files_write / files_move / files_delete to edit files, "
-                            "exec_tool for short allowlisted commands (<=30s), and job_submit + live job_status for long builds/tests (<=600s)."
+                            "exec_tool for short allowlisted commands (<=30s), and job_submit + job_status(wait_sec=15) for long builds/tests (<=600s)."
                             + (
                                 " Power mode is enabled: use shell_exec (<=30s), job_submit(tool='shell', args=['<cmd>']) (<=600s), "
                                 "and proc_manage for persistent dev servers or interactive processes."
@@ -1990,7 +1998,27 @@ def build_mcp_and_oauth_routes(
             )
         return err_resp
 
+    _unauth_audit_lock = threading.Lock()
+    _unauth_audit_last: dict[str, float] = {}
+
+    def _audit_unauth_discovery(request: Request) -> None:
+        ip = client_ip(request)
+        now = time.monotonic()
+        with _unauth_audit_lock:
+            last = _unauth_audit_last.get(ip, 0.0)
+            if now - last < 60.0:
+                return
+            if len(_unauth_audit_last) >= 256:
+                cutoff = now - 60.0
+                for k in [k for k, v in _unauth_audit_last.items() if v < cutoff]:
+                    _unauth_audit_last.pop(k, None)
+                if len(_unauth_audit_last) >= 256:
+                    _unauth_audit_last.clear()
+            _unauth_audit_last[ip] = now
+        audit_event(ip, request.method, "/mcp", 401, {"reason": "unauth_discovery"})
+
     def _unauth_discovery_401(request: Request, *, head_only: bool = False) -> Response:
+        _audit_unauth_discovery(request)
         base = _public_base_url(request)
         hdrs = _cors_headers(request, allow_methods="POST, GET, HEAD, DELETE, OPTIONS")
         hdrs["WWW-Authenticate"] = (
@@ -2027,6 +2055,7 @@ def build_mcp_and_oauth_routes(
             assert err is not None
             return _mcp_auth_challenge(request, err)
         if _runtime_state().get("setup_required"):
+            audit_event(client_ip(request), "POST", "/mcp", 503, {"reason": "setup_required"})
             return _no_store_json(
                 {
                     "jsonrpc": "2.0",
@@ -2041,6 +2070,7 @@ def build_mcp_and_oauth_routes(
                 allow_methods="POST, GET, HEAD, DELETE, OPTIONS",
             )
         ip = client_ip(request)
+        t0 = time.monotonic()
         try:
             raw_body = await _read_bounded_bytes(request, max_body_bytes)
             if not raw_body.strip():
@@ -2048,6 +2078,7 @@ def build_mcp_and_oauth_routes(
             payload = json.loads(raw_body.decode("utf-8"))
         except Exception as exc:
             status = 413 if "exceeds" in str(exc).lower() else 400
+            audit_event(ip, "POST", "/mcp", status, {"reason": "invalid_json_body"})
             return _no_store_json(
                 {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(exc)}},
                 status_code=status,
@@ -2062,6 +2093,7 @@ def build_mcp_and_oauth_routes(
 
         if isinstance(payload, list):
             if not payload or len(payload) > 20:
+                audit_event(ip, "POST", "/mcp", 400, {"reason": "invalid_batch_size"})
                 return _no_store_json(
                     {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Batch must contain 1..20 requests"}},
                     status_code=400,
@@ -2070,30 +2102,54 @@ def build_mcp_and_oauth_routes(
                 )
             responses: list[dict[str, Any]] = []
             neg_ver_batch: str | None = None
-            for item in payload:
-                resp_obj, new_sid, neg_ver = await _handle_jsonrpc_message(request, item)
-                if new_sid:
-                    out_headers["Mcp-Session-Id"] = new_sid
-                if neg_ver:
-                    neg_ver_batch = neg_ver
-                if resp_obj is not None:
-                    responses.append(resp_obj)
+            try:
+                for item in payload:
+                    resp_obj, new_sid, neg_ver = await _handle_jsonrpc_message(request, item)
+                    if new_sid:
+                        out_headers["Mcp-Session-Id"] = new_sid
+                    if neg_ver:
+                        neg_ver_batch = neg_ver
+                    if resp_obj is not None:
+                        responses.append(resp_obj)
+            except Exception as exc:
+                log.exception("Unhandled error in MCP batch request")
+                audit_event(ip, "POST", "/mcp", 500, {"batch": len(payload), "error": type(exc).__name__})
+                return _no_store_json(
+                    {"jsonrpc": "2.0", "id": None, "error": {"code": -32603, "message": f"Internal MCP error: {type(exc).__name__}"}},
+                    status_code=500,
+                    request=request,
+                    allow_methods="POST, GET, HEAD, DELETE, OPTIONS",
+                )
             if existing_sid and "Mcp-Session-Id" not in out_headers:
                 out_headers["Mcp-Session-Id"] = existing_sid
             out_headers["MCP-Protocol-Version"] = _resolve_protocol_version_header(request, neg_ver_batch)
+            elapsed_ms = int((time.monotonic() - t0) * 1000)
+            audit_event(ip, "POST", "/mcp", 202 if not responses else 200, {"batch": len(payload), "elapsed_ms": elapsed_ms})
             if not responses:
                 return Response(status_code=202, headers=out_headers)
             return JSONResponse(responses, status_code=200, headers=out_headers)
 
-        resp_obj, new_sid, neg_ver = await _handle_jsonrpc_message(request, payload)
+        method_name = payload.get("method", "unknown") if isinstance(payload, dict) else "invalid"
+        try:
+            resp_obj, new_sid, neg_ver = await _handle_jsonrpc_message(request, payload)
+        except Exception as exc:
+            log.exception("Unhandled error in MCP request method=%s", method_name)
+            audit_event(ip, "POST", "/mcp", 500, {"method": str(method_name)[:64], "error": type(exc).__name__})
+            req_id = payload.get("id") if isinstance(payload, dict) else None
+            return _no_store_json(
+                {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32603, "message": f"Internal MCP error: {type(exc).__name__}"}},
+                status_code=500,
+                request=request,
+                allow_methods="POST, GET, HEAD, DELETE, OPTIONS",
+            )
         if new_sid:
             out_headers["Mcp-Session-Id"] = new_sid
         elif existing_sid:
             out_headers["Mcp-Session-Id"] = existing_sid
         out_headers["MCP-Protocol-Version"] = _resolve_protocol_version_header(request, neg_ver)
 
-        method_name = payload.get("method", "unknown") if isinstance(payload, dict) else "invalid"
-        audit_event(ip, "POST", "/mcp", 202 if resp_obj is None else 200, {"method": str(method_name)[:64]})
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        audit_event(ip, "POST", "/mcp", 202 if resp_obj is None else 200, {"method": str(method_name)[:64], "elapsed_ms": elapsed_ms})
         if resp_obj is None:
             return Response(status_code=202, headers=out_headers)
         return JSONResponse(resp_obj, status_code=200, headers=out_headers)
@@ -2115,6 +2171,7 @@ def build_mcp_and_oauth_routes(
 
         accept = (request.headers.get("accept") or "").lower()
         if accept and "text/event-stream" not in accept and "*/*" not in accept:
+            audit_event(client_ip(request), "GET", "/mcp", 405, {"reason": "accept_not_sse"})
             hdrs = dict(cors)
             hdrs["Allow"] = "POST, GET, HEAD, DELETE, OPTIONS"
             hdrs["Cache-Control"] = "no-store"
@@ -2203,6 +2260,7 @@ def build_mcp_and_oauth_routes(
         if not ok:
             assert err is not None
             return _mcp_auth_challenge(request, err)
+        audit_event(client_ip(request), "DELETE", "/mcp", 200, {})
         return _no_store_json({"ok": True}, request=request, allow_methods="POST, GET, HEAD, DELETE, OPTIONS")
 
     return [
