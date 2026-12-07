@@ -23,8 +23,10 @@
 
 ## 核心组件
 
-- **`gateway/task_gateway.py`**：仅监听 `127.0.0.1:8787` 的本地 ASGI 网关。内置强熵 64-hex 常量时间 Bearer 鉴权、基于可信代理最右侧 IP 的防爆破限流（`10 次失败 / 5 分钟 -> 429`，支持限速合法 Token 自愈与 `/health` 鉴权审计）；工作区路径护栏拦截 `..`、越界符号链接/联接点、硬链接、Windows 尾点/ADS、`.git` 内部文件、`.env*`/`*.key`/`*secret*` 与根目录治理文件（`AGENTS.md`/`ACTIVE_SESSIONS.md`/`CLAUDE.md`）；内置无 `ripgrep` (`rg`) 自动降级纯 Python 搜索、魔数校验的本地图片读取（`/v1/files/read_image`）、安全工作区移动/删除（`/v1/files/move`、`/v1/files/delete`）；默认放行 10 个结构化白名单工具（支持安全 `git -C`/`--no-pager`、`rg`、`pytest`、`python_check`、`npm_test`、`bun_test`、`go_test`、`cargo_check`、`session_sync`、`wt`），并支持可选开启的 Power Mode（`TASK_GATEWAY_ALLOW_SHELL=1`，**默认关闭**）；内置跨行状态密钥脱敏、流式 1 MiB 请求体上限、同步/异步双并发信号量及 SQLite WAL `/jobs` 队列。
-- **`gateway/mcp_server.py`**：零额外依赖内置 **MCP Streamable HTTP（`/mcp`）** 与 **OAuth 2.1（PKCE S256 + RFC 7591 动态注册 + RFC 9728/8414 自动发现）**。默认暴露 **14 个工作区原生 MCP 工具**（`workspace_spec`、`files_list`、`files_search`、`files_read`、返回原生多模态图片块的 **`files_read_image`**、`files_patch`、`files_write`、**`files_move`**、**`files_delete`**、`exec_tool`、`job_submit`、`job_status`、`job_list`、`job_cancel`）；仅当显式开启 `TASK_GATEWAY_ALLOW_SHELL=1` 时额外解锁第 15 个 **`shell_exec`** 工具与 `job_submit(tool="shell")`；采用无状态容错会话（重启后不报 `session not found` 断线）与 SQLite 持久化哈希 Token（轮换 `TASK_GATEWAY_TOKEN` 时所有已签发 OAuth Token 立即自动失效）。
+- **`gateway/task_gateway.py`、`gateway/code_tools.py` 与 `gateway/runtime_extras.py`**：仅监听 `127.0.0.1:8787` 的本地 ASGI 网关。支持线程安全 `RuntimeConfig` 配置热更新、强熵 64-hex 大小写兼容 Bearer 鉴权与防爆破限流、主工作区 + 多目录命名挂载与单挂载 `:rw`/`:ro` 权限隔离（`TASK_GATEWAY_EXTRA_ROOTS`）、三档可实时切换安全档位（**Power 强力模式默认** / **Standard 标准模式** / **Read-Only 纯只读模式**）、精细化敏感文件拦截（正常源码如 `secret_manager.py` 放行，`.env*`/`*.key`/`*.pem`/`secrets.json` 严格拦截）、保留原文件换行符/BOM/编码的单文件与原子多文件 `files_patch`、安全 `recursive` 目录删除、**静默变更前快照与一键回滚（Checkpoints）**、**持久后台进程池（`proc_manage`，支持 dev server/REPL 读写 stdin 与 Ctrl+C）**、7 种 HTTP 方法防 SSRF 本机探活（`local_http_check`）、扩展日常 `git`/`ruff`/`mypy`/`cargo build`/动态 `package.json` 脚本、优先 `pwsh` 与 CLIXML/ANSI 清洗及超时局部尾输出，以及实时流式 SQLite WAL `/jobs`。
+- **`gateway/mcp_server.py` 与 `gateway/mcp_hub.py`**：零额外依赖内置 **MCP Streamable HTTP（`/mcp`，协议 `2025-11-25`）**、**SSE `notifications/tools/list_changed` 推送**、**OAuth 2.1（PKCE S256 + RFC 7591 DCR + RFC 9728/8414 自动发现 + 10 秒多标签页刷新宽限期 + 未鉴权探测零 429）** 与 **本地 Stdio MCP 聚合中心（MCP Hub）**（自动发现并导入 Claude Desktop/Code、Cursor、Antigravity、Gemini CLI、VS Code 的本地 MCP；支持 `direct` 直连与 2 工具 `catalog` 按需检索模式、懒启动、空闲回收、熔断保护、Windows `.cmd` 直调与敏感信息脱敏）。Power 强力模式默认暴露 **20 个原生 MCP 工具**（含 `shell_exec` 与 `proc_manage`），Standard 模式收敛为 **18 个**，Read-Only 模式收敛为 **12 个**。
+- **`gateway/local_ui.py`**：零前端构建依赖的**纯本机回环控制中心（`http://127.0.0.1:8787/ui`）**，任何经过公网代理头的请求一律返回 `404`，内置浅色 / 暖纸 / 深色三套桌面风格主题与中英切换。支持首次运行两步引导向导、实时热切换安全档位、可视化目录选择器与 `@mount` `:rw`/`:ro` 管理、按需开启**整盘与根目录权限（`TASK_GATEWAY_ALLOW_BROAD_ROOTS`）与全部磁盘挂载**（同时无条件隔离控制目录、密钥与系统核心目录）、本地 MCP Hub 发现与智能目录分流、持久进程终端交互（输入/Ctrl+C/停止）、文件变更快照 Diff 预览与回滚、实时异步任务日志、OAuth 吊销以及**紧急暂停写入（423 熔断）**。
+- **`gateway/cli.py` 与 `pyproject.toml`**：单命令 **`gembridge up`** 启动器（支持 `uvx` / `pipx` 免克隆运行或 `pip install -e .`）。首次无配置启动自动进入纯本机 `/ui` 引导向导（绝不提前暴露公网隧道），`--tunnel auto` 优先选择稳定的 **Tailscale Funnel**（回退至 `cloudflared`），支持 `--standard` / `--read-only` / `--setup`，`Ctrl+C` 一键干净回收进程树。
 - **`gateway/task_gateway_ctl.py`**：跨平台守护进程。内置启动崩溃日志留痕（`logs/task_gateway_stderr.log`，`status` 异常时自动回显）、回环健康检查直连绕过系统代理（`ProxyHandler({})`）；Windows 侧采用 `CREATE_SUSPENDED` + Win32 Job Object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）+ 命名互斥锁，Linux/macOS 侧采用 `fcntl` 锁与 `SIGTERM`/`SIGINT` 进程组干净回收。
 - **`gateway/session_sync.py` 与 `gateway/wt.py`**：基于 SQLite WAL 的跨端会话唯一真相源，自动原子渲染只读 `ACTIVE_SESSIONS.md`；配合防冲突 Git Worktree（`wt/<task>`：多仓工作区置于 `<repo>-worktrees/<task>`，单仓根工作区自动置于 `.worktrees/<task>` 并写入 `info/exclude`）。
 - **`native/rg_shim.c`**：原生 Windows Unicode C 编写的 `rg.exe` 防护层（O(1) 内存首尾滚动缓冲 + 文件 ID 防自递归），解决上游 `ripgrep --json` 忽略 `--max-columns` 导致 Python `asyncio.StreamReader.readline()` 报 64 KiB 管道崩溃的问题，完整兼容 `match`/`context`/`bytes` JSON 记录。
@@ -49,19 +51,24 @@
   - **永久固定 HTTPS（日常与定时任务推荐）**：[Tailscale](https://tailscale.com/)（免费账号免买域名；首次执行 `tailscale funnel --bg 8787` 时 CLI 会给出网页链接，点一下即可一键开启 Funnel）
 - *（均为可选）* `git`（仅使用 `git` / `wt` 时需要）、`ripgrep` (`rg`，用于高速搜索与 `tool="rg"`；未安装时 `/v1/files/search` 会自动降级为内置纯 Python 文本搜索，零额外依赖开箱即用）、Windows 下 MinGW-w64 `gcc`（自动编译可选 `native/rg_shim.c`）
 
-#### 1. 克隆、安装并指定作用的代码目录
+#### 1. 最快上手：单命令 `gembridge up`（支持 `uvx` 免克隆直接跑，或本地克隆）
 ```bash
+# 免克隆一键启动（首次自动初始化并拉起网关 + HTTPS 隧道）：
+uvx --from git+https://github.com/mingzi206-gh/GemBridge.git gembridge up --workspace /path/to/your/code
+
+# 或本地克隆后安装：
 git clone https://github.com/mingzi206-gh/GemBridge.git
 cd GemBridge
-pip install -r requirements.txt
-
-# 指向单个项目目录（如 D:\Projects\my-app，隔离最严）或多项目总目录（如 D:\Projects）
-python init.py --workspace /path/to/your/code
+pip install -e .
+gembridge up                                           # 首次无配置直接打开纯本机 /ui 引导向导
+gembridge up --workspace /path/to/your/code            # 默认 Power 模式（20 工具）；auto 优先 Tailscale Funnel > cloudflared
+gembridge up --workspace /path/to/your/code --standard # Standard 标准模式（18 个白名单工具，无任意 Shell）
+gembridge up --workspace /path/to/your/code --read-only # Read-Only 纯只读审计模式（12 个只读工具）
 ```
 
-`init.py` 会在工作区外自动创建隔离控制面（默认 `~/.local-agent-gateway`），生成 64 位十六进制随机 `TASK_GATEWAY_TOKEN` 并收紧文件权限（Windows `icacls` / Linux `chmod 600`），检测到 `gcc` 时自动编译 `bin/rg.exe`，并输出一份可直接粘贴且不含裸 Token 的纯英文 Gemini Skill 模板（`~/.local-agent-gateway/generated/local-architect-skill.md`）。
+`gembridge up` 首次运行会自动初始化 `~/.local-agent-gateway`、生成收紧权限的 64-hex `TASK_GATEWAY_TOKEN`，并在同一终端内打印可直接粘贴的 **`/mcp` 地址**与纯本机控制中心 **`http://127.0.0.1:8787/ui`**。
 
-*（提示：以后想切换作用的文件夹，直接重跑 `python init.py --workspace <新目录>` 即可，原有 Token 会自动保留；加 `--copy-token` 可直接把 Token 复制到剪贴板，或自行打开 `~/.local-agent-gateway/gateway.env` 查看。）*
+*（如需生成 Windows 计划任务、Linux systemd、macOS launchd 常驻服务和 Gemini Skill 模板，依然可运行 `python init.py --workspace /path/to/your/code`，已有 Token 自动保留。）*
 
 #### 2. 运行安全与端到端自检
 ```bash
@@ -89,13 +96,13 @@ python verify.py --public-url https://YOUR-PUBLIC-URL
   1. 在云端或 IDE 客户端的「自定义 MCP」设置里填入：`https://YOUR-PUBLIC-URL/mcp`（支持 Gemini 网页端、Claude 网页端、Cursor、Claude Code、Antigravity、VS Code）。
   2. **OAuth 2.1 客户端（Gemini / Claude 网页端）**：弹出本地授权页时，粘贴 `~/.local-agent-gateway/gateway.env` 里的 `TASK_GATEWAY_TOKEN` 点一次 **Approve Access** 即可完成授权。
   3. **静态 Bearer 客户端（Cursor / Claude Code / Antigravity）**：直接配置请求头 `Authorization: Bearer <TASK_GATEWAY_TOKEN>`。
-  4. 连接成功后，对话里会直接出现 **14 个原生工作区工具**（`files_list`、`files_search`、`files_read`、`files_read_image`、`files_patch`、`files_write`、`files_move`、`files_delete`、`exec_tool`、`job_submit`、`job_status`、`job_list`、`job_cancel`、`workspace_spec`），支持多模态识图（Gemini 网页端可直接查看工作区内的 UI 截图与渲染图）。
-  5. *（可选 Power Mode，仅建议个人私有机开启）*：任意 Shell 执行**默认关闭**（`TASK_GATEWAY_ALLOW_SHELL=0`）。如果你需要在本机工作区内获得完整终端自由度（例如 `pip`/`npm install`、`ffmpeg`、Docker、自定义构建脚本），只需在 `~/.local-agent-gateway/gateway.env` 追加一行 `TASK_GATEWAY_ALLOW_SHELL=1` 并重启网关，即可额外解锁同步 `shell_exec`（`<=30s`）与异步 `job_submit(tool="shell")`（`<=600s`），同时继续保留工作区 `cwd` 沙箱、子进程环境变量净化（零网关 Token 暴露）、进程树超时强杀与输出密钥脱敏。
+  4. 连接成功后，Power 模式默认直接提供 **20 个原生工作区工具**（`files_list`、`files_glob`、`files_search`、`files_outline`、`files_read`、`files_read_batch`、`files_read_image`、`files_patch`（单/多文件原子补丁）、`files_write`、`files_move`、`files_delete`、`local_http_check`、`exec_tool`、`job_submit`、`job_status`、`job_list`、`job_cancel`、`workspace_spec`、`shell_exec`、`proc_manage`）以及在 **MCP Hub** 中接入的本地 stdio MCP 工具。
+  5. *（实时安全档位与挂载管理）*：随时在本机浏览器打开 `http://127.0.0.1:8787/ui` 无需重启即可在 **Power（20 工具）** / **Standard（18 工具，无任意 Shell，保护根 `AGENTS.md`）** / **Read-Only（12 只读工具）** 间热切换；支持可视化选目录与配置 `@alias:ro` / `@alias:rw` 多目录挂载、查看每次文件改动的静默快照并一键回滚、控制持久后台进程，或一键按下**紧急暂停写入（423）**。
 - **方式二：Gemini Task / 定时任务（HTTP REST Skill）**
   1. 打开 Gemini `/customize/skills`，用生成的 `~/.local-agent-gateway/generated/local-architect-skill.md` 新建纯英文名称 Skill **`local-architect`**。
   2. 从 `~/.local-agent-gateway/gateway.env` 复制 `TASK_GATEWAY_TOKEN`（或用 `python init.py --workspace ... --copy-token`），首次在云端会话中发送一次（切勿写进 Skill 正文），随后即可直接调用 `GET /health` 与 `POST /jobs`。
 
-*（作用范围说明：默认模式下本网关只操作你选定的 `--workspace` 目录内的代码文件/图片与 10 个白名单开发工具，无任意 Shell 且不含任何桌面 GUI、截屏或键鼠控制能力。）*
+*（作用范围说明：本网关仅操作你选定的工作区/挂载目录与你主动接入的本地 MCP 服务，不含任何桌面 GUI、截屏或键鼠控制能力。）*
 
 ---
 

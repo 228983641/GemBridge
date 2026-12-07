@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gembridge"
+version = "0.6.0"
+description = "Hardened native Remote MCP Server (/mcp, OAuth 2.1 PKCE) + Local MCP Hub + Live Async REST Gateway bridging Gemini Web / Claude Web and local code repositories."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+dependencies = [
+    "starlette>=0.38.0,<1.0",
+    "uvicorn>=0.30.0,<1.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/mingzi206-gh/GemBridge"
+Repository = "https://github.com/mingzi206-gh/GemBridge"
+
+[project.scripts]
+gembridge = "gateway.cli:main"
+
+[tool.setuptools]
+packages = ["gateway"]
+py-modules = ["init", "verify"]

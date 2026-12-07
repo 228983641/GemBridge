@@ -199,17 +199,19 @@ def _validate_workspace_path(
 
 
 def _resolve_git_exe() -> str:
-    """Resolve git executable strictly from PATH while excluding CWD and WORKSPACE_ROOT."""
+    """Resolve git executable strictly from PATH while excluding CWD and non-broad WORKSPACE_ROOT."""
     ws_root = WORKSPACE_ROOT.resolve()
+    ws_is_broad = (ws_root == ws_root.parent) or _is_within(Path.home(), ws_root)
     explicit = os.environ.get("LAGK_GIT_EXE", "").strip()
     if explicit:
         ep = Path(explicit)
-        if ep.is_file() and not _is_within(ep, ws_root):
+        if ep.is_file() and (ws_is_broad or not _is_within(ep, ws_root)):
             return str(ep.resolve())
 
     ws_norm = os.path.normcase(str(ws_root))
+    ws_prefix = ws_norm if ws_norm.endswith(os.sep) else (ws_norm + os.sep)
     cwd_resolved = Path.cwd().resolve()
-    cwd_in_ws = _is_within(cwd_resolved, ws_root)
+    cwd_in_ws = (not ws_is_broad) and _is_within(cwd_resolved, ws_root)
     cwd_norm = os.path.normcase(str(cwd_resolved))
     names = ("git.exe", "git") if os.name == "nt" else ("git",)
 
@@ -222,7 +224,7 @@ def _resolve_git_exe() -> str:
         except OSError:
             continue
         ed_norm = os.path.normcase(str(ed))
-        if ed_norm == ws_norm or ed_norm.startswith(ws_norm + os.sep):
+        if (not ws_is_broad) and (ed_norm == ws_norm or ed_norm.startswith(ws_prefix)):
             continue
         if cwd_in_ws and ed_norm == cwd_norm:
             continue

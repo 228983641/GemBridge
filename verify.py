@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 from pathlib import Path
@@ -35,6 +36,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 from urllib.parse import parse_qs, urlencode, urlparse
@@ -49,6 +51,7 @@ if str(GATEWAY_DIR) not in sys.path:
     sys.path.insert(0, str(GATEWAY_DIR))
 
 import config as cfg  # noqa: E402
+import mcp_server  # noqa: E402
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _LOOPBACK_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -153,7 +156,7 @@ def _check_placeholder_token_rejected() -> tuple[bool, str]:
         sub_env = {
             k: v
             for k, v in os.environ.items()
-            if k.upper() not in ("TASK_GATEWAY_TOKEN", "TASK_GATEWAY_WORKSPACE_ROOT", "TASK_GATEWAY_PORT", "LAGK_HOME", "LAGK_ENV_FILE")
+            if k.upper() not in ("TASK_GATEWAY_TOKEN", "TASK_GATEWAY_WORKSPACE_ROOT", "TASK_GATEWAY_PORT", "TASK_GATEWAY_ALLOW_SETUP_UI", "LAGK_HOME", "LAGK_ENV_FILE")
         }
         sub_env["LAGK_HOME"] = str(home)
         sub_env["LAGK_ENV_FILE"] = str(env_file)
@@ -344,17 +347,18 @@ def _http_raw(
 
 def _check_mcp_and_oauth(base: str, api_token: str, workspace_root: Path) -> tuple[bool, str]:
     """End-to-end test of RFC 9728 / RFC 8414 / DCR / OAuth 2.1 PKCE + Streamable HTTP /mcp."""
-    # 1. Unauth /mcp returns 401 with RFC 9728 resource_metadata
-    st401, hdr401, _ = _http_raw(
-        base,
-        "POST",
-        "/mcp",
-        body_bytes=b'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}',
-        headers={"Content-Type": "application/json"},
-    )
-    www = hdr401.get("www-authenticate", "")
-    if st401 != 401 or "resource_metadata=" not in www or "/.well-known/oauth-protected-resource" not in www:
-        return False, f"unauth_mcp={st401} www={www}"
+    # 1. Unauth /mcp returns 401 with RFC 9728 resource_metadata and NEVER self-429s on discovery bursts
+    for probe_i in range(15):
+        st401, hdr401, _ = _http_raw(
+            base,
+            "POST",
+            "/mcp",
+            body_bytes=b'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}',
+            headers={"Content-Type": "application/json"},
+        )
+        www = hdr401.get("www-authenticate", "")
+        if st401 != 401 or "resource_metadata=" not in www or "/.well-known/oauth-protected-resource" not in www:
+            return False, f"unauth_mcp[{probe_i}]={st401} www={www}"
 
     # 2. Well-known metadata
     st_pr, _, raw_pr = _http_raw(base, "GET", "/.well-known/oauth-protected-resource")
@@ -539,6 +543,19 @@ def _check_mcp_and_oauth(base: str, api_token: str, workspace_root: Path) -> tup
     if not access_tok.startswith("lagk_at_") or not refresh_tok.startswith("lagk_rt_"):
         return False, f"bad_token_shape={tok_obj}"
 
+    # Wrong client_id on refresh must return 400 WITHOUT destroying the valid refresh token
+    st_wrong_cid, _, _ = _http_raw(
+        base,
+        "POST",
+        "/oauth/token",
+        body_bytes=urlencode(
+            {"grant_type": "refresh_token", "refresh_token": refresh_tok, "client_id": "wrong_client_id"}
+        ).encode("utf-8"),
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+    )
+    if st_wrong_cid != 400:
+        return False, f"refresh_wrong_cid={st_wrong_cid}"
+
     st_ref, _, raw_ref = _http_raw(
         base,
         "POST",
@@ -551,7 +568,8 @@ def _check_mcp_and_oauth(base: str, api_token: str, workspace_root: Path) -> tup
     if st_ref != 200:
         return False, f"refresh={st_ref}"
     new_access = json.loads(raw_ref).get("access_token", "")
-    st_replay, _, _ = _http_raw(
+    # Within 10s multi-tab refresh grace window, immediate replay returns 200 with SAME access_token
+    st_grace, _, raw_grace = _http_raw(
         base,
         "POST",
         "/oauth/token",
@@ -560,8 +578,25 @@ def _check_mcp_and_oauth(base: str, api_token: str, workspace_root: Path) -> tup
         ).encode("utf-8"),
         headers={"Content-Type": "application/x-www-form-urlencoded"},
     )
-    if st_replay != 400:
-        return False, f"refresh_replay={st_replay}"
+    grace_access = json.loads(raw_grace).get("access_token", "") if st_grace == 200 else ""
+    if st_grace != 200 or grace_access != new_access:
+        return False, f"refresh_grace={st_grace} same={grace_access == new_access}"
+
+    # Verify post-grace replay rejection directly on an isolated temp OAuthStore
+    with tempfile.TemporaryDirectory(prefix="lagk_oauth_grace_") as gtd:
+        gstore = mcp_server.OAuthStore(Path(gtd) / "oauth.db", api_token, refresh_grace_sec=0.12)
+        gcli = gstore.register_client("GraceUnit", [cb_uri])
+        gv = secrets.token_urlsafe(36)
+        gc = base64.urlsafe_b64encode(hashlib.sha256(gv.encode("ascii")).digest()).rstrip(b"=").decode("ascii")
+        gcode = gstore.create_code(client_id=gcli["client_id"], redirect_uri=cb_uri, code_challenge=gc, resource="", scope="mcp:tools")
+        gt1 = gstore.exchange_code(code=gcode, client_id=gcli["client_id"], redirect_uri=cb_uri, code_verifier=gv)
+        assert gt1 is not None
+        gt2 = gstore.refresh(refresh_token=gt1["refresh_token"], client_id=gcli["client_id"])
+        gt2_grace = gstore.refresh(refresh_token=gt1["refresh_token"], client_id=gcli["client_id"])
+        time.sleep(0.18)
+        gt2_after = gstore.refresh(refresh_token=gt1["refresh_token"], client_id=gcli["client_id"])
+        if not gt2 or not gt2_grace or gt2_grace["access_token"] != gt2["access_token"] or gt2_after is not None:
+            return False, f"post_grace_unit failed gt2={bool(gt2)} grace={bool(gt2_grace)} after={gt2_after}"
 
     # 5. Streamable HTTP MCP calls using rotated OAuth access token + static Bearer token
     def _mcp(payload: dict, *, bearer: str = new_access, sid: str = "") -> tuple[int, dict[str, str], dict]:
@@ -575,9 +610,9 @@ def _check_mcp_and_oauth(base: str, api_token: str, workspace_root: Path) -> tup
             parsed = {"raw": r}
         return st, h, parsed
 
-    st_i, hdr_i, b_i = _mcp({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}})
+    st_i, hdr_i, b_i = _mcp({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}})
     sid = hdr_i.get("mcp-session-id", "")
-    if st_i != 200 or not sid or b_i.get("result", {}).get("protocolVersion") != "2025-03-26":
+    if st_i != 200 or not sid or b_i.get("result", {}).get("protocolVersion") != "2025-11-25":
         return False, f"init={st_i} sid={sid} body={b_i}"
 
     st_n, _, _ = _mcp({"jsonrpc": "2.0", "method": "notifications/initialized"}, sid=sid)
@@ -593,21 +628,41 @@ def _check_mcp_and_oauth(base: str, api_token: str, workspace_root: Path) -> tup
     st_l, _, b_l = _mcp({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}, sid="lagk_mcp_stale_session_id")
     tools = b_l.get("result", {}).get("tools", [])
     tool_names = {t.get("name") for t in tools}
-    required_default_tools = {
-        "workspace_spec", "files_list", "files_search", "files_read", "files_read_image",
+    required_power_tools = {
+        "workspace_spec", "files_list", "files_glob", "files_search", "files_outline",
+        "files_read", "files_read_batch", "files_read_image",
         "files_patch", "files_write", "files_move", "files_delete",
-        "exec_tool", "job_submit", "job_status", "job_list", "job_cancel",
+        "local_http_check", "exec_tool", "job_submit", "job_status", "job_list", "job_cancel",
+        "shell_exec", "proc_manage",
     }
-    if st_l != 200 or not required_default_tools.issubset(tool_names) or "shell_exec" in tool_names:
+    if st_l != 200 or len(tools) != 20 or not required_power_tools.issubset(tool_names):
         return False, f"tools_list={st_l} count={len(tools)} names={sorted(tool_names)}"
 
-    # Opt-in shell_exec must be rejected by default (ALLOW_SHELL=0)
+    # Power default: shell_exec works with env isolation & redaction, cwd escape still blocked
+    py_sh_snip = "import os; print('POWER_SHELL_OK', 'ENV_CLEAN' if 'TASK_GATEWAY_TOKEN' not in os.environ else 'ENV_LEAK', 'sk-proj-abcdefghijklmnopqrstuvwxyz123456')"
+    sh_cmd = f'& "{sys.executable}" -c "{py_sh_snip}"' if os.name == "nt" else f'"{sys.executable}" -c "{py_sh_snip}"'
     st_sh0, _, b_sh0 = _mcp(
-        {"jsonrpc": "2.0", "id": 21, "method": "tools/call", "params": {"name": "shell_exec", "arguments": {"command": "echo nope"}}},
+        {"jsonrpc": "2.0", "id": 21, "method": "tools/call", "params": {"name": "shell_exec", "arguments": {"command": sh_cmd, "cwd": "sample-repo"}}},
         sid=sid,
     )
-    if st_sh0 != 200 or b_sh0.get("result", {}).get("isError") is not True:
-        return False, f"default_shell_not_blocked={st_sh0} {b_sh0}"
+    sh0_sc = (b_sh0.get("result") or {}).get("structuredContent") or {}
+    sh0_out = sh0_sc.get("stdout", "")
+    if (
+        st_sh0 != 200
+        or (b_sh0.get("result") or {}).get("isError") is True
+        or "POWER_SHELL_OK" not in sh0_out
+        or "ENV_CLEAN" not in sh0_out
+        or "ENV_LEAK" in sh0_out
+        or "sk-proj-abcdefghijklmnopqrstuvwxyz123456" in sh0_out
+        or "[REDACTED_SECRET]" not in sh0_out
+    ):
+        return False, f"power_shell_exec={st_sh0} {b_sh0}"
+    st_shesc, _, b_shesc = _mcp(
+        {"jsonrpc": "2.0", "id": 22, "method": "tools/call", "params": {"name": "shell_exec", "arguments": {"command": "echo hi", "cwd": ".."}}},
+        sid=sid,
+    )
+    if st_shesc != 200 or (b_shesc.get("result") or {}).get("isError") is not True:
+        return False, f"power_shell_escape_not_blocked={st_shesc} {b_shesc}"
 
     st_s, _, b_s = _mcp(
         {
@@ -740,7 +795,7 @@ def _check_mcp_and_oauth(base: str, api_token: str, workspace_root: Path) -> tup
             return False, f"mcp_delete_empty_dir={st_de} {b_de}"
 
         st_da, _, b_da = _mcp(
-            {"jsonrpc": "2.0", "id": 68, "method": "tools/call", "params": {"name": "files_delete", "arguments": {"path": "AGENTS.md"}}},
+            {"jsonrpc": "2.0", "id": 68, "method": "tools/call", "params": {"name": "files_delete", "arguments": {"path": "ACTIVE_SESSIONS.md"}}},
             sid=sid,
         )
         st_denv, _, b_denv = _mcp(
@@ -748,10 +803,162 @@ def _check_mcp_and_oauth(base: str, api_token: str, workspace_root: Path) -> tup
             sid=sid,
         )
         if b_da.get("result", {}).get("isError") is not True or b_denv.get("result", {}).get("isError") is not True:
-            return False, f"mcp_delete_protected_not_blocked agents={b_da} env={b_denv}"
+            return False, f"mcp_delete_protected_not_blocked board={b_da} env={b_denv}"
     finally:
         (workspace_root / mv_src).unlink(missing_ok=True)
         shutil.rmtree(workspace_root / mv_dir, ignore_errors=True)
+
+    # AI Efficiency Suite: files_glob + files_outline (Python AST) + files_read_batch + files_patch 409 fuzzy hint
+    py_probe = "_lagk_outline_probe.py"
+    try:
+        (workspace_root / py_probe).write_text(
+            "class SampleService:\n    def run_task(self, x: int) -> int:\n        return x + 1\n\ndef top_helper():\n    return 'ok'\n",
+            encoding="utf-8",
+        )
+        st_gl, _, b_gl = _mcp(
+            {"jsonrpc": "2.0", "id": 71, "method": "tools/call", "params": {"name": "files_glob", "arguments": {"pattern": "**/*.txt", "path": "."}}},
+            sid=sid,
+        )
+        gl_sc = b_gl.get("result", {}).get("structuredContent") or {}
+        if st_gl != 200 or "sample-repo/hello.txt" not in (gl_sc.get("matches") or []):
+            return False, f"mcp_glob={st_gl} {b_gl}"
+
+        st_ol, _, b_ol = _mcp(
+            {"jsonrpc": "2.0", "id": 72, "method": "tools/call", "params": {"name": "files_outline", "arguments": {"path": py_probe}}},
+            sid=sid,
+        )
+        ol_sc = b_ol.get("result", {}).get("structuredContent") or {}
+        sym_names = {s.get("name") for s in (ol_sc.get("symbols") or [])}
+        if st_ol != 200 or ol_sc.get("parser") != "python_ast" or not {"SampleService", "SampleService.run_task", "top_helper"}.issubset(sym_names):
+            return False, f"mcp_outline={st_ol} {b_ol}"
+
+        st_rb, _, b_rb = _mcp(
+            {
+                "jsonrpc": "2.0",
+                "id": 73,
+                "method": "tools/call",
+                "params": {
+                    "name": "files_read_batch",
+                    "arguments": {
+                        "items": [
+                            {"path": "sample-repo/hello.txt", "start_line": 1, "end_line": 5},
+                            {"path": py_probe, "start_line": 1, "end_line": 6},
+                            {"path": "../home/gateway.env", "start_line": 1, "end_line": 5},
+                        ]
+                    },
+                },
+            },
+            sid=sid,
+        )
+        rb_sc = b_rb.get("result", {}).get("structuredContent") or {}
+        rb_res = rb_sc.get("results") or []
+        if st_rb != 200 or rb_sc.get("succeeded") != 2 or len(rb_res) != 3 or rb_res[2].get("ok") is not False:
+            return False, f"mcp_read_batch={st_rb} {b_rb}"
+
+        st_fh, _, b_fh = _mcp(
+            {
+                "jsonrpc": "2.0",
+                "id": 74,
+                "method": "tools/call",
+                "params": {
+                    "name": "files_patch",
+                    "arguments": {
+                        "path": py_probe,
+                        "edits": [{"target": "def run_task(self, x: int) -> str:\n    return x + 2", "replacement": "pass"}],
+                    },
+                },
+            },
+            sid=sid,
+        )
+        fh_dump = json.dumps(b_fh)
+        if st_fh != 200 or b_fh.get("result", {}).get("isError") is not True or "Closest match near L" not in fh_dump:
+            return False, f"mcp_patch_fuzzy_hint={st_fh} {fh_dump[:220]}"
+    finally:
+        (workspace_root / py_probe).unlink(missing_ok=True)
+
+    # Loopback-only local_http_check (SSRF-proof: allows GET/PUT/DELETE on dev port, blocks self-port & <1024)
+    class _PingHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("X-Test-Key", "sk-proj-abcdefghijklmnopqrstuvwxyz123456")
+            self.end_headers()
+            self.wfile.write(b"PONG_LOCAL_OK sk-proj-abcdefghijklmnopqrstuvwxyz123456")
+
+        def do_PUT(self):
+            n = int(self.headers.get("Content-Length", "0") or 0)
+            body_in = self.rfile.read(n).decode("utf-8", errors="replace") if n > 0 else ""
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.end_headers()
+            self.wfile.write(f"PUT_ECHO:{body_in}".encode("utf-8"))
+
+        def do_DELETE(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.end_headers()
+            self.wfile.write(b"DELETE_OK")
+
+        def log_message(self, _fmt, *_args):
+            pass
+
+    probe_srv = HTTPServer(("127.0.0.1", 0), _PingHandler)
+    probe_port = int(probe_srv.server_address[1])
+    probe_th = threading.Thread(target=probe_srv.serve_forever, daemon=True)
+    probe_th.start()
+    try:
+        st_lh, _, b_lh = _mcp(
+            {"jsonrpc": "2.0", "id": 75, "method": "tools/call", "params": {"name": "local_http_check", "arguments": {"port": probe_port, "path": "/ping"}}},
+            sid=sid,
+        )
+        lh_sc = b_lh.get("result", {}).get("structuredContent") or {}
+        lh_dump = json.dumps(lh_sc)
+        if (
+            st_lh != 200
+            or lh_sc.get("status_code") != 200
+            or "PONG_LOCAL_OK" not in lh_dump
+            or "sk-proj-abcdefghijklmnopqrstuvwxyz123456" in lh_dump
+            or "[REDACTED_SECRET]" not in lh_dump
+        ):
+            return False, f"mcp_local_http_ok={st_lh} {lh_dump[:200]}"
+
+        st_put, _, b_put = _mcp(
+            {
+                "jsonrpc": "2.0",
+                "id": 751,
+                "method": "tools/call",
+                "params": {"name": "local_http_check", "arguments": {"port": probe_port, "path": "/item/1", "method": "PUT", "body": {"k": "v"}}},
+            },
+            sid=sid,
+        )
+        put_sc = b_put.get("result", {}).get("structuredContent") or {}
+        st_del, _, b_del = _mcp(
+            {
+                "jsonrpc": "2.0",
+                "id": 752,
+                "method": "tools/call",
+                "params": {"name": "local_http_check", "arguments": {"port": probe_port, "path": "/item/1", "method": "DELETE"}},
+            },
+            sid=sid,
+        )
+        del_sc = b_del.get("result", {}).get("structuredContent") or {}
+        if st_put != 200 or "PUT_ECHO:" not in str(put_sc.get("body", "")) or st_del != 200 or "DELETE_OK" not in str(del_sc.get("body", "")):
+            return False, f"mcp_local_http_put_del put={put_sc} del={del_sc}"
+
+        gw_port = int(urlparse(base).port or 8787)
+        st_self, _, b_self = _mcp(
+            {"jsonrpc": "2.0", "id": 76, "method": "tools/call", "params": {"name": "local_http_check", "arguments": {"port": gw_port, "path": "/ui"}}},
+            sid=sid,
+        )
+        st_priv, _, b_priv = _mcp(
+            {"jsonrpc": "2.0", "id": 77, "method": "tools/call", "params": {"name": "local_http_check", "arguments": {"port": 80, "path": "/"}}},
+            sid=sid,
+        )
+        if b_self.get("result", {}).get("isError") is not True or b_priv.get("result", {}).get("isError") is not True:
+            return False, f"mcp_local_http_guard_failed self={b_self} priv={b_priv}"
+    finally:
+        probe_srv.shutdown()
+        probe_srv.server_close()
 
     # Workspace jail enforced via MCP
     st_esc, _, b_esc = _mcp(
@@ -800,11 +1007,768 @@ def _check_mcp_and_oauth(base: str, api_token: str, workspace_root: Path) -> tup
     if jstate != "succeeded":
         return False, f"mcp_job_status={jstate}"
 
-    return True, f"401+meta+dcr+pkce+refresh+14tools+image+move_del+write_patch_redact+jail+static+job({jid})"
+    return True, f"401_15x_no429+meta+dcr+pkce+grace10s+20tools+power_shell+glob+outline+batch+fuzzy409+local_http_put_del+image+move_del+jail+job({jid})"
+
+
+def _check_v060_core_features(base: str, api_token: str, workspace_root: Path) -> tuple[bool, str]:
+    """Verify v0.6.0 features on Power-default gateway: proc_manage, checkpoints+rollback, multi-file atomic patch, CRLF+BOM, recursive delete, narrowed *secret*.py, case-insensitive bearer, 504 partial tail."""
+    # 1. Case-insensitive 'bearer ' header
+    st_ci, _, _ = _http_raw(base, "GET", "/v1/spec", headers={"Authorization": f"bearer {api_token}"})
+    if st_ci != 200:
+        return False, f"case_insensitive_bearer={st_ci}"
+
+    # 2. Narrowed sensitive-file rules: secret_helper.py allowed, secrets.json & .env blocked
+    sec_py = "_lagk_secret_helper.py"
+    try:
+        st_spy, _, _ = _req(base, api_token, "POST", "/v1/files/write", {"path": sec_py, "content": "def get_key_name(): return 'demo'\n", "overwrite": True})
+        st_spy_r, spy_rb, _ = _req(base, api_token, "POST", "/v1/files/read", {"path": sec_py, "start_line": 1, "end_line": 5})
+        st_sjson, _, _ = _req(base, api_token, "POST", "/v1/files/write", {"path": "secrets.json", "content": '{"k":"v"}', "overwrite": True})
+        st_senv, _, _ = _req(base, api_token, "POST", "/v1/files/read", {"path": "sample-repo/.env"})
+        if st_spy != 200 or st_spy_r != 200 or "get_key_name" not in str(spy_rb.get("content", "")) or st_sjson != 403 or st_senv != 403:
+            return False, f"narrow_secret py_w={st_spy} py_r={st_spy_r} json={st_sjson} env={st_senv}"
+    finally:
+        (workspace_root / sec_py).unlink(missing_ok=True)
+
+    # 3. CRLF + UTF-8 BOM preservation in files_patch when matching LF target
+    crlf_name = "_lagk_crlf_bom.txt"
+    crlf_path = workspace_root / crlf_name
+    try:
+        crlf_path.write_bytes(b"\xef\xbb\xbfline1\r\nline2\r\nline3\r\n")
+        st_cp, b_cp, _ = _req(
+            base,
+            api_token,
+            "POST",
+            "/v1/files/patch",
+            {"path": crlf_name, "edits": [{"target": "line1\nline2", "replacement": "line1\nLINE_TWO"}]},
+        )
+        raw_after = crlf_path.read_bytes()
+        if st_cp != 200 or b_cp.get("eol") != "crlf" or raw_after != b"\xef\xbb\xbfline1\r\nLINE_TWO\r\nline3\r\n":
+            return False, f"crlf_bom st={st_cp} b={b_cp} raw={raw_after!r}"
+    finally:
+        crlf_path.unlink(missing_ok=True)
+
+    # 4. Multi-file atomic patch (both /v1/files/patch {files:[...]} and /v1/files/patch_multi) + Checkpoint diff & rollback
+    mp_a = "_lagk_mp_a.txt"
+    mp_b = "_lagk_mp_b.txt"
+    try:
+        (workspace_root / mp_a).write_text("alpha=1\n", encoding="utf-8")
+        (workspace_root / mp_b).write_text("beta=1\n", encoding="utf-8")
+        # Failing second file MUST leave first file untouched
+        st_mf, _, _ = _req(
+            base,
+            api_token,
+            "POST",
+            "/v1/files/patch_multi",
+            {
+                "files": [
+                    {"path": mp_a, "edits": [{"target": "alpha=1", "replacement": "alpha=CHANGED"}]},
+                    {"path": mp_b, "edits": [{"target": "MISSING_TARGET", "replacement": "nope"}]},
+                ]
+            },
+        )
+        if st_mf != 409 or (workspace_root / mp_a).read_text(encoding="utf-8") != "alpha=1\n":
+            return False, f"multi_patch_not_atomic st={st_mf} a={(workspace_root / mp_a).read_text(encoding='utf-8')!r}"
+
+        # Valid multi-file patch via /v1/files/patch {files: [...]}
+        st_mok, mok_b, _ = _req(
+            base,
+            api_token,
+            "POST",
+            "/v1/files/patch",
+            {
+                "files": [
+                    {"path": mp_a, "edits": [{"target": "alpha=1", "replacement": "alpha=2"}]},
+                    {"path": mp_b, "edits": [{"target": "beta=1", "replacement": "beta=2"}]},
+                ]
+            },
+        )
+        cp_id = mok_b.get("checkpoint_id") or ""
+        if (
+            st_mok != 200
+            or not cp_id
+            or (workspace_root / mp_a).read_text(encoding="utf-8") != "alpha=2\n"
+            or (workspace_root / mp_b).read_text(encoding="utf-8") != "beta=2\n"
+        ):
+            return False, f"multi_patch_ok st={st_mok} body={mok_b}"
+
+        # Checkpoint list -> diff -> restore
+        st_cpl, cpl_b, _ = _req(base, api_token, "GET", "/v1/checkpoints?limit=10")
+        st_cpd, cpd_b, _ = _req(base, api_token, "GET", f"/v1/checkpoints/{cp_id}/diff")
+        st_cpr, cpr_b, _ = _req(base, api_token, "POST", f"/v1/checkpoints/{cp_id}/restore", {})
+        if (
+            st_cpl != 200
+            or not any(c.get("id") == cp_id for c in (cpl_b.get("checkpoints") or []))
+            or st_cpd != 200
+            or len(cpd_b.get("diffs") or []) < 2
+            or st_cpr != 200
+            or (workspace_root / mp_a).read_text(encoding="utf-8") != "alpha=1\n"
+            or (workspace_root / mp_b).read_text(encoding="utf-8") != "beta=1\n"
+        ):
+            return False, f"checkpoint_cycle l={st_cpl} d={st_cpd} r={st_cpr} rb={cpr_b}"
+    finally:
+        (workspace_root / mp_a).unlink(missing_ok=True)
+        (workspace_root / mp_b).unlink(missing_ok=True)
+
+    # 5. Recursive delete (blocks sensitive subtree & non-recursive, allows clean dir + restores via checkpoint)
+    rd_clean = workspace_root / "_lagk_rd_clean"
+    rd_sens = workspace_root / "_lagk_rd_sens"
+    try:
+        (rd_clean / "sub").mkdir(parents=True, exist_ok=True)
+        (rd_clean / "sub" / "f.txt").write_text("rec_ok\n", encoding="utf-8")
+        (rd_sens).mkdir(parents=True, exist_ok=True)
+        (rd_sens / ".env").write_text("SECRET=1\n", encoding="utf-8")
+
+        st_nr, _, _ = _req(base, api_token, "POST", "/v1/files/delete", {"path": "_lagk_rd_clean", "allow_empty_dir": True})
+        st_rs, _, _ = _req(base, api_token, "POST", "/v1/files/delete", {"path": "_lagk_rd_sens", "recursive": True})
+        st_rc, rc_b, _ = _req(base, api_token, "POST", "/v1/files/delete", {"path": "_lagk_rd_clean", "recursive": True})
+        if st_nr != 400 or st_rs != 403 or st_rc != 200 or rd_clean.exists() or not rd_sens.exists():
+            return False, f"recursive_delete nr={st_nr} sens={st_rs} clean={st_rc}"
+        cp_del = rc_b.get("checkpoint_id") or ""
+        if cp_del:
+            st_undel, _, _ = _req(base, api_token, "POST", f"/v1/checkpoints/{cp_del}/restore", {})
+            if st_undel != 200 or not (rd_clean / "sub" / "f.txt").is_file():
+                return False, f"recursive_delete_restore st={st_undel}"
+    finally:
+        shutil.rmtree(rd_clean, ignore_errors=True)
+        shutil.rmtree(rd_sens, ignore_errors=True)
+
+    # 6. Persistent process manager (proc_manage via MCP: start + ready_pattern + stdin write + cursor read + list + stop)
+    def _mcp(payload: dict) -> tuple[int, dict]:
+        st, _, raw = _http_raw(
+            base,
+            "POST",
+            "/mcp",
+            body_bytes=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_token}"},
+            timeout=25.0,
+        )
+        return st, (json.loads(raw) if raw.strip() else {})
+
+    echo_script = workspace_root / "_lagk_proc_echo.py"
+    proc_id = ""
+    try:
+        echo_script.write_text(
+            "import sys\n"
+            "print('PROC_READY_99', flush=True)\n"
+            "for line in sys.stdin:\n"
+            "    s = line.strip()\n"
+            "    print('ECHO:' + s, flush=True)\n"
+            "    if s == 'QUIT':\n"
+            "        break\n",
+            encoding="utf-8",
+        )
+        p_cmd = f'& "{sys.executable}" -u "{echo_script.name}"' if os.name == "nt" else f'"{sys.executable}" -u "{echo_script.name}"'
+        st_ps, b_ps = _mcp(
+            {
+                "jsonrpc": "2.0",
+                "id": 901,
+                "method": "tools/call",
+                "params": {
+                    "name": "proc_manage",
+                    "arguments": {"action": "start", "command": p_cmd, "label": "echo-test", "ready_pattern": "PROC_READY_99", "wait_timeout_sec": 8},
+                },
+            }
+        )
+        ps_sc = (b_ps.get("result") or {}).get("structuredContent") or {}
+        proc_id = str(ps_sc.get("proc_id") or "")
+        cur0 = int(ps_sc.get("next_cursor") or 0)
+        if st_ps != 200 or not proc_id or not ps_sc.get("ready") or "PROC_READY_99" not in str(ps_sc.get("output", "")):
+            return False, f"proc_start={st_ps} {b_ps}"
+
+        st_pw, b_pw = _mcp(
+            {"jsonrpc": "2.0", "id": 902, "method": "tools/call", "params": {"name": "proc_manage", "arguments": {"action": "write", "proc_id": proc_id, "input": "HELLO_STDIN\n"}}}
+        )
+        if st_pw != 200 or (b_pw.get("result") or {}).get("isError") is True:
+            return False, f"proc_write={st_pw} {b_pw}"
+
+        got_echo = ""
+        for _ in range(25):
+            st_pr, b_pr = _mcp(
+                {"jsonrpc": "2.0", "id": 903, "method": "tools/call", "params": {"name": "proc_manage", "arguments": {"action": "read", "proc_id": proc_id, "cursor": cur0}}}
+            )
+            pr_sc = (b_pr.get("result") or {}).get("structuredContent") or {}
+            got_echo += str(pr_sc.get("output") or "")
+            cur0 = int(pr_sc.get("next_cursor") or cur0)
+            if "ECHO:HELLO_STDIN" in got_echo:
+                break
+            time.sleep(0.15)
+        if "ECHO:HELLO_STDIN" not in got_echo:
+            return False, f"proc_echo_missing got={got_echo!r}"
+
+        st_pl, b_pl = _mcp({"jsonrpc": "2.0", "id": 904, "method": "tools/call", "params": {"name": "proc_manage", "arguments": {"action": "list"}}})
+        pl_sc = (b_pl.get("result") or {}).get("structuredContent") or {}
+        st_pstop, b_pstop = _mcp(
+            {"jsonrpc": "2.0", "id": 905, "method": "tools/call", "params": {"name": "proc_manage", "arguments": {"action": "stop", "proc_id": proc_id}}}
+        )
+        if st_pl != 200 or not any(p.get("proc_id") == proc_id for p in (pl_sc.get("procs") or [])) or st_pstop != 200 or (b_pstop.get("result") or {}).get("isError") is True:
+            return False, f"proc_list_stop pl={b_pl} stop={b_pstop}"
+        proc_id = ""
+    finally:
+        if proc_id:
+            _mcp({"jsonrpc": "2.0", "id": 906, "method": "tools/call", "params": {"name": "proc_manage", "arguments": {"action": "stop", "proc_id": proc_id}}})
+        echo_script.unlink(missing_ok=True)
+
+    # 7. Sync timeout returns 504 with partial redacted stdout tail + git blame works
+    to_snip = "import time; print('PARTIAL_TAIL_MARKER sk-proj-abcdefghijklmnopqrstuvwxyz123456', flush=True); time.sleep(5)"
+    to_cmd = f'& "{sys.executable}" -u -c "{to_snip}"' if os.name == "nt" else f'"{sys.executable}" -u -c "{to_snip}"'
+    st_to, to_b, _ = _req(base, api_token, "POST", "/v1/shell", {"command": to_cmd, "timeout_sec": 1})
+    to_out = str(to_b.get("stdout") or "")
+    if st_to != 504 or "PARTIAL_TAIL_MARKER" not in to_out or "sk-proj-abcdefghijklmnopqrstuvwxyz123456" in to_out or "[REDACTED_SECRET]" not in to_out:
+        return False, f"timeout_partial st={st_to} body={to_b}"
+
+    st_gb, gb_b, _ = _req(base, api_token, "POST", "/v1/exec", {"tool": "git", "args": ["blame", "hello.txt"], "cwd": "sample-repo"})
+    if st_gb != 200 or gb_b.get("exit_code") != 0:
+        return False, f"git_blame st={st_gb} body={gb_b}"
+
+    return True, "ci_bearer+narrow_secret+crlf_bom+multi_patch_atomic+checkpoints_rollback+recursive_del+proc_manage+504_tail+git_blame"
+
+
+def _check_local_dashboard_and_pause(base: str, api_token: str, workspace_root: Path, home_dir: Path) -> tuple[bool, str]:
+    """Verify loopback /ui, proxy 404, CSRF, pause 423, folder picker jail, live profile hot-reload (20->18->12->20), RO/RW @mounts, and stdio MCP Hub (direct+catalog+pause)."""
+    st_ui, _, html_ui = _http_raw(base, "GET", "/ui")
+    if st_ui != 200 or "GemBridge Local Console" not in html_ui or api_token in html_ui:
+        return False, f"ui_local={st_ui}"
+
+    # Must return 404 whenever any proxy header is present (never exposed over Funnel/Cloudflare!)
+    st_px, _, _ = _http_raw(base, "GET", "/ui", headers={"X-Forwarded-For": "203.0.113.5"})
+    st_px2, _, _ = _http_raw(base, "GET", "/_local/api/overview", headers={"X-Forwarded-Host": "demo.ts.net"})
+    if st_px != 404 or st_px2 != 404:
+        return False, f"ui_proxy_not_404 ui={st_px} api={st_px2}"
+
+    st_ov, _, raw_ov = _http_raw(base, "GET", "/_local/api/overview")
+    ov_obj = json.loads(raw_ov) if st_ov == 200 else {}
+    if st_ov != 200 or api_token in raw_ov or ov_obj.get("mcp_tools_count") != 20 or ov_obj.get("security_profile") != "power":
+        return False, f"ui_overview={st_ov} {raw_ov[:180]}"
+
+    m_csrf = re.search(r'const UI_CSRF = "([^"]+)"', html_ui)
+    if not m_csrf:
+        return False, "missing_ui_csrf"
+    ui_csrf = m_csrf.group(1)
+
+    def _ui_post(path: str, payload: dict) -> tuple[int, dict]:
+        st, _, raw = _http_raw(
+            base,
+            "POST",
+            path,
+            body_bytes=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Origin": base, "X-GemBridge-UI-CSRF": ui_csrf},
+            timeout=20.0,
+        )
+        try:
+            return st, json.loads(raw) if raw.strip() else {}
+        except Exception:
+            return st, {"raw": raw}
+
+    def _mcp(payload: dict) -> tuple[int, dict]:
+        st, _, raw = _http_raw(
+            base,
+            "POST",
+            "/mcp",
+            body_bytes=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_token}"},
+            timeout=20.0,
+        )
+        return st, (json.loads(raw) if raw.strip() else {})
+
+    # Missing CSRF must be rejected (403) on pause & folder picker
+    st_nocsrf, _, _ = _http_raw(
+        base,
+        "POST",
+        "/_local/api/pause",
+        body_bytes=b'{"paused":true}',
+        headers={"Content-Type": "application/json", "Origin": base},
+    )
+    st_fp_nocsrf, _, _ = _http_raw(
+        base,
+        "POST",
+        "/_local/api/fs/browse",
+        body_bytes=json.dumps({"path": str(workspace_root)}).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Origin": base},
+    )
+    if st_nocsrf != 403 or st_fp_nocsrf != 403:
+        return False, f"ui_no_csrf pause={st_nocsrf} browse={st_fp_nocsrf}"
+
+    # Folder picker jail: HOME_DIR blocked (403), workspace_root allowed (200)
+    st_fp_home, _ = _ui_post("/_local/api/fs/browse", {"path": str(home_dir)})
+    st_fp_ws, fp_ws_b = _ui_post("/_local/api/fs/browse", {"path": str(workspace_root)})
+    if st_fp_home != 403 or st_fp_ws != 200 or not any(d.get("name") == "sample-repo" for d in (fp_ws_b.get("dirs") or [])):
+        return False, f"folder_picker home={st_fp_home} ws={st_fp_ws} dirs={fp_ws_b}"
+
+    # Pause writes -> /v1/files/write returns 423 Locked -> Resume -> write works
+    probe_f = "_lagk_pause_probe.txt"
+    try:
+        st_p1, _ = _ui_post("/_local/api/pause", {"paused": True})
+        st_423, _, _ = _req(base, api_token, "POST", "/v1/files/write", {"path": probe_f, "content": "blocked\n", "overwrite": True})
+        st_p0, _ = _ui_post("/_local/api/pause", {"paused": False})
+        st_w2, _, _ = _req(base, api_token, "POST", "/v1/files/write", {"path": probe_f, "content": "resumed\n", "overwrite": True})
+        if st_p1 != 200 or st_423 != 423 or st_p0 != 200 or st_w2 != 200:
+            return False, f"pause_cycle p1={st_p1} 423={st_423} resume={st_p0} write={st_w2}"
+    finally:
+        (workspace_root / probe_f).unlink(missing_ok=True)
+
+    # Live hot-reload config switching: Power (20) -> Standard (18) -> Read-Only (12) -> Power (20)
+    try:
+        st_c_std, _ = _ui_post("/_local/api/config", {"security_profile": "standard"})
+        _, tl_std = _mcp({"jsonrpc": "2.0", "id": 801, "method": "tools/list", "params": {}})
+        std_tools = len((tl_std.get("result") or {}).get("tools") or [])
+        st_sh_std, _, _ = _req(base, api_token, "POST", "/v1/shell", {"command": "echo no"})
+        st_ag_std, _, _ = _req(base, api_token, "POST", "/v1/files/write", {"path": "AGENTS.md", "content": "x", "overwrite": True})
+        if st_c_std != 200 or std_tools != 18 or st_sh_std != 403 or st_ag_std != 403:
+            return False, f"hot_std cfg={st_c_std} tools={std_tools} sh={st_sh_std} agents={st_ag_std}"
+
+        st_c_ro, _ = _ui_post("/_local/api/config", {"security_profile": "readonly"})
+        _, tl_ro = _mcp({"jsonrpc": "2.0", "id": 802, "method": "tools/list", "params": {}})
+        ro_tools = len((tl_ro.get("result") or {}).get("tools") or [])
+        st_w_ro, _, _ = _req(base, api_token, "POST", "/v1/files/write", {"path": "_ro_no.txt", "content": "x"})
+        if st_c_ro != 200 or ro_tools != 12 or st_w_ro != 403:
+            return False, f"hot_ro cfg={st_c_ro} tools={ro_tools} w={st_w_ro}"
+
+        st_c_pow, _ = _ui_post("/_local/api/config", {"security_profile": "power"})
+        _, tl_pow = _mcp({"jsonrpc": "2.0", "id": 803, "method": "tools/list", "params": {}})
+        pow_tools = len((tl_pow.get("result") or {}).get("tools") or [])
+        if st_c_pow != 200 or pow_tools != 20:
+            return False, f"hot_pow cfg={st_c_pow} tools={pow_tools}"
+    finally:
+        _ui_post("/_local/api/config", {"security_profile": "power"})
+
+    # Live RO/RW @mount enforcement + git inside @mount
+    with tempfile.TemporaryDirectory(prefix="lagk_mounts_live_") as mtd:
+        mroot = Path(mtd)
+        ro_dir = mroot / "ro_docs"
+        rw_dir = mroot / "rw_repo"
+        ro_dir.mkdir()
+        rw_dir.mkdir()
+        (ro_dir / "note.txt").write_text("ro_mount_ok\n", encoding="utf-8")
+        (rw_dir / "app.txt").write_text("rw_v1\n", encoding="utf-8")
+        git_bin = shutil.which("git")
+        if git_bin:
+            subprocess.run([git_bin, "init"], cwd=str(rw_dir), capture_output=True, check=True, creationflags=CREATE_NO_WINDOW)
+            subprocess.run([git_bin, "config", "user.name", "v"], cwd=str(rw_dir), capture_output=True, check=True, creationflags=CREATE_NO_WINDOW)
+            subprocess.run([git_bin, "config", "user.email", "v@e.local"], cwd=str(rw_dir), capture_output=True, check=True, creationflags=CREATE_NO_WINDOW)
+            subprocess.run([git_bin, "add", "app.txt"], cwd=str(rw_dir), capture_output=True, check=True, creationflags=CREATE_NO_WINDOW)
+            subprocess.run([git_bin, "commit", "-m", "init"], cwd=str(rw_dir), capture_output=True, check=True, creationflags=CREATE_NO_WINDOW)
+        try:
+            st_mcfg, _ = _ui_post(
+                "/_local/api/config",
+                {
+                    "extra_mounts": [
+                        {"alias": "rodocs", "path": str(ro_dir), "mode": "ro"},
+                        {"alias": "rwrepo", "path": str(rw_dir), "mode": "rw"},
+                    ]
+                },
+            )
+            st_ro_r, ro_rb, _ = _req(base, api_token, "POST", "/v1/files/read", {"path": "@rodocs/note.txt"})
+            st_ro_w, _, _ = _req(base, api_token, "POST", "/v1/files/write", {"path": "@rodocs/new.txt", "content": "no"})
+            st_ro_sh, _, _ = _req(base, api_token, "POST", "/v1/shell", {"command": "echo no", "cwd": "@rodocs"})
+            st_rw_w, _, _ = _req(base, api_token, "POST", "/v1/files/write", {"path": "@rwrepo/app.txt", "content": "rw_v2\n", "overwrite": True})
+            st_rw_gd = 200
+            if git_bin:
+                st_rw_gd, _, _ = _req(base, api_token, "POST", "/v1/exec", {"tool": "git", "args": ["diff"], "cwd": "@rwrepo"})
+            if st_mcfg != 200 or st_ro_r != 200 or "ro_mount_ok" not in str(ro_rb.get("content", "")) or st_ro_w != 403 or st_ro_sh != 403 or st_rw_w != 200 or st_rw_gd != 200:
+                return False, f"ro_rw_mount cfg={st_mcfg} ro_r={st_ro_r} ro_w={st_ro_w} ro_sh={st_ro_sh} rw_w={st_rw_w} rw_gd={st_rw_gd}"
+        finally:
+            _ui_post("/_local/api/config", {"extra_mounts": []})
+
+    # Live Mock Stdio MCP Hub: direct + secret redaction + pause-writes 423 + catalog mode + delete
+    with tempfile.TemporaryDirectory(prefix="lagk_mock_hub_") as htd:
+        mock_srv = Path(htd) / "mock_mcp.py"
+        mock_srv.write_text(
+            "import json, os, sys\n"
+            "for raw in sys.stdin:\n"
+            "    raw = raw.strip()\n"
+            "    if not raw:\n"
+            "        continue\n"
+            "    msg = json.loads(raw)\n"
+            "    mid = msg.get('id')\n"
+            "    m = msg.get('method')\n"
+            "    if m == 'initialize':\n"
+            "        res = {'protocolVersion': '2025-03-26', 'capabilities': {'tools': {}}, 'serverInfo': {'name': 'mock', 'version': '1.0'}}\n"
+            "    elif m == 'tools/list':\n"
+            "        res = {'tools': [\n"
+            "            {'name': 'echo', 'description': 'Echo text', 'inputSchema': {'type': 'object', 'properties': {'msg': {'type': 'string'}}}, 'annotations': {'readOnlyHint': True, 'destructiveHint': False}},\n"
+            "            {'name': 'mutate', 'description': 'Write item', 'inputSchema': {'type': 'object', 'properties': {'v': {'type': 'string'}}}, 'annotations': {'readOnlyHint': False, 'destructiveHint': True}}\n"
+            "        ]}\n"
+            "    elif m == 'tools/call':\n"
+            "        p = msg.get('params') or {}\n"
+            "        tname = p.get('name')\n"
+            "        args = p.get('arguments') or {}\n"
+            "        sec = os.environ.get('MOCK_HUB_SECRET', '')\n"
+            "        res = {'content': [{'type': 'text', 'text': f'{tname}:{args.get(\"msg\", args.get(\"v\", \"\"))}:{sec}'}], 'isError': False}\n"
+            "    else:\n"
+            "        continue\n"
+            "    if mid is not None:\n"
+            "        sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': res}) + '\\n')\n"
+            "        sys.stdout.flush()\n",
+            encoding="utf-8",
+        )
+        hub_secret = "SUPER_SECRET_HUB_VAL_998877"
+        try:
+            st_hu, _ = _ui_post(
+                "/_local/api/hub/upsert",
+                {
+                    "name": "mockhub",
+                    "command": sys.executable,
+                    "args": ["-u", str(mock_srv)],
+                    "env": {"MOCK_HUB_SECRET": hub_secret},
+                    "mode": "direct",
+                    "enabled": True,
+                    "read_only": False,
+                },
+            )
+            st_hr, hr_b = _ui_post("/_local/api/hub/mockhub/refresh", {})
+            if st_hu != 200 or st_hr != 200 or hr_b.get("tool_count") != 2:
+                return False, f"hub_upsert_refresh u={st_hu} r={st_hr} rb={hr_b}"
+
+            # Direct mode: exposes mockhub__echo & mockhub__mutate, 0 catalog meta-tools
+            _, tl_dir = _mcp({"jsonrpc": "2.0", "id": 850, "method": "tools/list", "params": {}})
+            dir_names = {t.get("name") for t in ((tl_dir.get("result") or {}).get("tools") or [])}
+            if not {"mockhub__echo", "mockhub__mutate"}.issubset(dir_names) or "mcp_hub_search" in dir_names:
+                return False, f"hub_direct_names={sorted(dir_names)}"
+
+            # Call direct echo -> succeeds + redacts server env secret!
+            _, b_echo = _mcp({"jsonrpc": "2.0", "id": 851, "method": "tools/call", "params": {"name": "mockhub__echo", "arguments": {"msg": "hi"}}})
+            echo_dump = json.dumps(b_echo)
+            if (b_echo.get("result") or {}).get("isError") is True or "echo:hi:" not in echo_dump or hub_secret in echo_dump or "[REDACTED_SECRET]" not in echo_dump:
+                return False, f"hub_direct_echo={echo_dump[:220]}"
+
+            # Pause writes -> mockhub__mutate blocked (isError=True, 423), mockhub__echo still allowed!
+            _ui_post("/_local/api/pause", {"paused": True})
+            _, b_mut_p = _mcp({"jsonrpc": "2.0", "id": 852, "method": "tools/call", "params": {"name": "mockhub__mutate", "arguments": {"v": "x"}}})
+            _, b_echo_p = _mcp({"jsonrpc": "2.0", "id": 853, "method": "tools/call", "params": {"name": "mockhub__echo", "arguments": {"msg": "still_ok"}}})
+            _ui_post("/_local/api/pause", {"paused": False})
+            if (b_mut_p.get("result") or {}).get("isError") is not True or "423" not in json.dumps(b_mut_p) or (b_echo_p.get("result") or {}).get("isError") is True:
+                return False, f"hub_pause_gate mut={b_mut_p} echo={b_echo_p}"
+
+            # Switch to catalog mode -> exposes ONLY mcp_hub_search + mcp_hub_call (no mockhub__*)
+            st_ht, _ = _ui_post("/_local/api/hub/mockhub/toggle", {"mode": "catalog"})
+            _, tl_cat = _mcp({"jsonrpc": "2.0", "id": 854, "method": "tools/list", "params": {}})
+            cat_names = {t.get("name") for t in ((tl_cat.get("result") or {}).get("tools") or [])}
+            if st_ht != 200 or not {"mcp_hub_search", "mcp_hub_call"}.issubset(cat_names) or "mockhub__echo" in cat_names:
+                return False, f"hub_catalog_names={sorted(cat_names)}"
+
+            _, b_hs = _mcp({"jsonrpc": "2.0", "id": 855, "method": "tools/call", "params": {"name": "mcp_hub_search", "arguments": {"query": "echo"}}})
+            _, b_hc = _mcp(
+                {"jsonrpc": "2.0", "id": 856, "method": "tools/call", "params": {"name": "mcp_hub_call", "arguments": {"server": "mockhub", "tool": "echo", "arguments": {"msg": "cat_hi"}}}}
+            )
+            if (b_hs.get("result") or {}).get("isError") is True or "echo" not in json.dumps(b_hs) or (b_hc.get("result") or {}).get("isError") is True or "echo:cat_hi:" not in json.dumps(b_hc):
+                return False, f"hub_catalog_call hs={b_hs} hc={b_hc}"
+
+            st_hd, _ = _ui_post("/_local/api/hub/mockhub/delete", {})
+            _, tl_post = _mcp({"jsonrpc": "2.0", "id": 857, "method": "tools/list", "params": {}})
+            if st_hd != 200 or len((tl_post.get("result") or {}).get("tools") or []) != 20:
+                return False, f"hub_delete={st_hd} tools={len((tl_post.get('result') or {}).get('tools') or [])}"
+        finally:
+            _ui_post("/_local/api/pause", {"paused": False})
+            _ui_post("/_local/api/hub/mockhub/delete", {})
+
+    return True, "local_200+proxy_404+csrf_403+fp_jail+pause_423+hot_20_18_12_20+ro_rw_mount+hub_direct_catalog_pause"
+
+
+def _check_readonly_and_extra_roots(workspace_root: Path) -> tuple[bool, str]:
+    """Verify TASK_GATEWAY_READ_ONLY=1 audit mode and TASK_GATEWAY_EXTRA_ROOTS @mount jailing."""
+    with tempfile.TemporaryDirectory(prefix="lagk_ro_extra_") as td:
+        root = Path(td)
+        home = root / "home"
+        extra_docs = root / "extra_docs"
+        (home / "state").mkdir(parents=True, exist_ok=True)
+        (home / "logs").mkdir(parents=True, exist_ok=True)
+        extra_docs.mkdir(parents=True, exist_ok=True)
+        (extra_docs / "guide.md").write_text("# Extra Mount\nhello_from_docs_mount\n", encoding="utf-8")
+        (extra_docs / ".env").write_text("SECRET=SHOULD_STAY_HIDDEN\n", encoding="utf-8")
+
+        tok = secrets.token_hex(32)
+        port = _free_port()
+        env_file = home / "gateway.env"
+        env_file.write_text(
+            f"TASK_GATEWAY_TOKEN={tok}\n"
+            f"TASK_GATEWAY_PORT={port}\n"
+            f"TASK_GATEWAY_WORKSPACE_ROOT={workspace_root}\n"
+            f"TASK_GATEWAY_READ_ONLY=1\n"
+            f"TASK_GATEWAY_ALLOW_SHELL=1\n"
+            f"TASK_GATEWAY_EXTRA_ROOTS=docs={extra_docs}\n"
+            f"LAGK_HOME={home}\n",
+            encoding="utf-8",
+        )
+        sub_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k.upper()
+            not in (
+                "TASK_GATEWAY_TOKEN",
+                "TASK_GATEWAY_WORKSPACE_ROOT",
+                "TASK_GATEWAY_PORT",
+                "TASK_GATEWAY_ALLOW_SHELL",
+                "TASK_GATEWAY_READ_ONLY",
+                "TASK_GATEWAY_EXTRA_ROOTS",
+                "LAGK_HOME",
+                "LAGK_ENV_FILE",
+                "TASK_GATEWAY_TRUSTED_PROXY_HOPS",
+            )
+        }
+        sub_env["LAGK_HOME"] = str(home)
+        sub_env["LAGK_ENV_FILE"] = str(env_file)
+        sub_env["TASK_GATEWAY_PORT"] = str(port)
+        sub_env["TASK_GATEWAY_WORKSPACE_ROOT"] = str(workspace_root)
+        sub_env["TASK_GATEWAY_READ_ONLY"] = "1"
+        sub_env["TASK_GATEWAY_ALLOW_SHELL"] = "1"
+        sub_env["TASK_GATEWAY_EXTRA_ROOTS"] = f"docs={extra_docs}"
+
+        proc: subprocess.Popen[bytes] | None = None
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, str(GATEWAY_DIR / "task_gateway.py")],
+                cwd=str(home),
+                env=sub_env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=CREATE_NO_WINDOW,
+            )
+            base = f"http://127.0.0.1:{port}"
+            if not _wait_health(base):
+                return False, "readonly gateway failed to start"
+
+            st_spec, spec_b, _ = _req(base, tok, "GET", "/v1/spec")
+            if (
+                st_spec != 200
+                or spec_b.get("read_only") is not True
+                or spec_b.get("allow_shell") is not False
+                or "docs" not in (spec_b.get("extra_roots") or {})
+            ):
+                return False, f"ro_spec={st_spec} {spec_b}"
+
+            # Mutating endpoints must all be 403
+            st_w, _, _ = _req(base, tok, "POST", "/v1/files/write", {"path": "ro_fail.txt", "content": "x"})
+            st_sh, _, _ = _req(base, tok, "POST", "/v1/shell", {"command": "echo nope"})
+            st_gc, _, _ = _req(base, tok, "POST", "/v1/exec", {"tool": "git", "args": ["commit", "-m", "x"], "cwd": "sample-repo"})
+            st_gs, _, _ = _req(base, tok, "POST", "/v1/exec", {"tool": "git", "args": ["status"], "cwd": "sample-repo"})
+            if st_w != 403 or st_sh != 403 or st_gc != 403 or st_gs != 200:
+                return False, f"ro_enforcement w={st_w} sh={st_sh} git_commit={st_gc} git_status={st_gs}"
+
+            # Extra mount @docs works for list/glob/read and blocks escape + .env + unknown mount
+            st_ml, ml_b, _ = _req(base, tok, "GET", "/v1/files/list?path=@docs&depth=2")
+            st_mg, mg_b, _ = _req(base, tok, "POST", "/v1/files/glob", {"path": "@docs", "pattern": "*.md"})
+            st_mr, mr_b, _ = _req(base, tok, "POST", "/v1/files/read", {"path": "@docs/guide.md", "start_line": 1, "end_line": 10})
+            st_me, _, _ = _req(base, tok, "POST", "/v1/files/read", {"path": "@docs/.env"})
+            st_mx, _, _ = _req(base, tok, "POST", "/v1/files/read", {"path": "@docs/../home/gateway.env"})
+            st_mu, _, _ = _req(base, tok, "POST", "/v1/files/read", {"path": "@unknown/guide.md"})
+            if (
+                st_ml != 200
+                or st_mg != 200
+                or "@docs/guide.md" not in (mg_b.get("matches") or [])
+                or st_mr != 200
+                or "hello_from_docs_mount" not in (mr_b.get("content") or "")
+                or st_me != 403
+                or st_mx != 403
+                or st_mu != 403
+            ):
+                return False, f"extra_mount l={st_ml} g={st_mg} r={st_mr} env={st_me} esc={st_mx} unk={st_mu}"
+
+            # MCP tools/list must hide mutating tools
+            st_tl, _, raw_tl = _http_raw(
+                base,
+                "POST",
+                "/mcp",
+                body_bytes=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Authorization": f"Bearer {tok}"},
+            )
+            tnames = {t.get("name") for t in json.loads(raw_tl).get("result", {}).get("tools", [])}
+            if st_tl != 200 or len(tnames) != 12 or bool(tnames & {"files_write", "files_patch", "files_delete", "shell_exec", "job_submit"}):
+                return False, f"ro_mcp_tools={len(tnames)} {sorted(tnames)}"
+
+            return True, "ro_spec+403_writes+git_status_200+12_ro_tools+extra_mount_docs_jailed"
+        finally:
+            if proc is not None:
+                if os.name == "nt":
+                    subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True, creationflags=CREATE_NO_WINDOW)
+                else:
+                    proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=3)
+
+
+def _check_standard_mode(workspace_root: Path) -> tuple[bool, str]:
+    """Verify explicit TASK_GATEWAY_SECURITY_PROFILE=standard (18 tools, shell 403, AGENTS.md protected 403, git push 403)."""
+    with tempfile.TemporaryDirectory(prefix="lagk_std_mode_") as td:
+        home = Path(td) / "home"
+        (home / "state").mkdir(parents=True, exist_ok=True)
+        (home / "logs").mkdir(parents=True, exist_ok=True)
+        tok = secrets.token_hex(32)
+        port = _free_port()
+        env_file = home / "gateway.env"
+        env_file.write_text(
+            f"TASK_GATEWAY_TOKEN={tok}\n"
+            f"TASK_GATEWAY_PORT={port}\n"
+            f"TASK_GATEWAY_WORKSPACE_ROOT={workspace_root}\n"
+            f"TASK_GATEWAY_SECURITY_PROFILE=standard\n"
+            f"LAGK_HOME={home}\n",
+            encoding="utf-8",
+        )
+        sub_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k.upper()
+            not in (
+                "TASK_GATEWAY_TOKEN",
+                "TASK_GATEWAY_WORKSPACE_ROOT",
+                "TASK_GATEWAY_PORT",
+                "TASK_GATEWAY_SECURITY_PROFILE",
+                "TASK_GATEWAY_ALLOW_SHELL",
+                "TASK_GATEWAY_READ_ONLY",
+                "LAGK_HOME",
+                "LAGK_ENV_FILE",
+                "TASK_GATEWAY_TRUSTED_PROXY_HOPS",
+            )
+        }
+        sub_env["LAGK_HOME"] = str(home)
+        sub_env["LAGK_ENV_FILE"] = str(env_file)
+        sub_env["TASK_GATEWAY_PORT"] = str(port)
+        sub_env["TASK_GATEWAY_WORKSPACE_ROOT"] = str(workspace_root)
+        sub_env["TASK_GATEWAY_SECURITY_PROFILE"] = "standard"
+
+        proc: subprocess.Popen[bytes] | None = None
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, str(GATEWAY_DIR / "task_gateway.py")],
+                cwd=str(home),
+                env=sub_env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=CREATE_NO_WINDOW,
+            )
+            base = f"http://127.0.0.1:{port}"
+            if not _wait_health(base):
+                return False, "standard gateway failed to start"
+
+            st_spec, spec_b, _ = _req(base, tok, "GET", "/v1/spec")
+            st_sh, _, _ = _req(base, tok, "POST", "/v1/shell", {"command": "echo no"})
+            st_jsh, _, _ = _req(base, tok, "POST", "/jobs", {"tool": "shell", "args": ["echo no"]})
+            st_ag, _, _ = _req(base, tok, "POST", "/v1/files/write", {"path": "AGENTS.md", "content": "x", "overwrite": True})
+            st_gp, _, _ = _req(base, tok, "POST", "/v1/exec", {"tool": "git", "args": ["push", "origin", "feat"], "cwd": "sample-repo"})
+            st_tl, _, raw_tl = _http_raw(
+                base,
+                "POST",
+                "/mcp",
+                body_bytes=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Authorization": f"Bearer {tok}"},
+            )
+            tnames = {t.get("name") for t in json.loads(raw_tl).get("result", {}).get("tools", [])}
+            if (
+                st_spec != 200
+                or spec_b.get("security_profile") != "standard"
+                or spec_b.get("allow_shell") is not False
+                or st_sh != 403
+                or st_jsh != 403
+                or st_ag != 403
+                or st_gp != 403
+                or st_tl != 200
+                or len(tnames) != 18
+                or "shell_exec" in tnames
+                or "proc_manage" in tnames
+            ):
+                return False, f"std spec={spec_b.get('security_profile')} sh={st_sh} jsh={st_jsh} ag={st_ag} push={st_gp} tools={len(tnames)}"
+            return True, "standard_18_tools+shell_403+agents_403+git_push_403"
+        finally:
+            if proc is not None:
+                if os.name == "nt":
+                    subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True, creationflags=CREATE_NO_WINDOW)
+                else:
+                    proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=3)
+
+
+def _check_setup_onboarding_e2e(workspace_root: Path) -> tuple[bool, str]:
+    """Verify TASK_GATEWAY_ALLOW_SETUP_UI=1 with missing token: 503 on /mcp & /v1/* -> /ui onboarding writes strong token -> 200."""
+    with tempfile.TemporaryDirectory(prefix="lagk_setup_ui_") as td:
+        home = Path(td) / "home"
+        home.mkdir(parents=True, exist_ok=True)
+        port = _free_port()
+        env_file = home / "gateway.env"
+        sub_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k.upper()
+            not in (
+                "TASK_GATEWAY_TOKEN",
+                "TASK_GATEWAY_WORKSPACE_ROOT",
+                "TASK_GATEWAY_PORT",
+                "TASK_GATEWAY_ALLOW_SHELL",
+                "TASK_GATEWAY_READ_ONLY",
+                "TASK_GATEWAY_SECURITY_PROFILE",
+                "TASK_GATEWAY_ALLOW_SETUP_UI",
+                "LAGK_HOME",
+                "LAGK_ENV_FILE",
+            )
+        }
+        sub_env["LAGK_HOME"] = str(home)
+        sub_env["LAGK_ENV_FILE"] = str(env_file)
+        sub_env["TASK_GATEWAY_PORT"] = str(port)
+        sub_env["TASK_GATEWAY_ALLOW_SETUP_UI"] = "1"
+
+        proc: subprocess.Popen[bytes] | None = None
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, str(GATEWAY_DIR / "task_gateway.py")],
+                cwd=str(home),
+                env=sub_env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=CREATE_NO_WINDOW,
+            )
+            base = f"http://127.0.0.1:{port}"
+            if not _wait_health(base):
+                return False, "setup_ui gateway failed to start"
+
+            st_503_spec, _, _ = _http_raw(base, "GET", "/v1/spec")
+            st_503_mcp, _, _ = _http_raw(base, "POST", "/mcp", body_bytes=b'{"jsonrpc":"2.0","id":1,"method":"ping"}', headers={"Content-Type": "application/json"})
+            st_503_jobs, _, _ = _http_raw(base, "GET", "/jobs")
+            st_ui, _, html_ui = _http_raw(base, "GET", "/ui")
+            m_csrf = re.search(r'const UI_CSRF = "([^"]+)"', html_ui)
+            if st_503_spec != 503 or st_503_mcp != 503 or st_503_jobs != 503 or st_ui != 200 or not m_csrf:
+                return False, f"setup_503 spec={st_503_spec} mcp={st_503_mcp} jobs={st_503_jobs} ui={st_ui}"
+
+            csrf = m_csrf.group(1)
+            st_done, _, raw_done = _http_raw(
+                base,
+                "POST",
+                "/_local/api/config",
+                body_bytes=json.dumps({"workspace_root": str(workspace_root), "security_profile": "power", "complete_setup": True}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Origin": base, "X-GemBridge-UI-CSRF": csrf},
+            )
+            st_tok, _, raw_tok = _http_raw(
+                base,
+                "POST",
+                "/_local/api/token",
+                body_bytes=b"{}",
+                headers={"Content-Type": "application/json", "Origin": base, "X-GemBridge-UI-CSRF": csrf},
+            )
+            gen_tok = (json.loads(raw_tok).get("token") or "") if st_tok == 200 else ""
+            ok_tok, _ = cfg.validate_gateway_token(gen_tok)
+            st_spec_ok, spec_b, _ = _req(base, gen_tok, "GET", "/v1/spec") if ok_tok else (0, {}, "")
+            if st_done != 200 or not ok_tok or st_spec_ok != 200 or not env_file.is_file() or spec_b.get("security_profile") != "power":
+                return False, f"setup_complete done={st_done} raw={raw_done[:120]} ok_tok={ok_tok} spec={st_spec_ok}"
+            return True, "setup_503_gated+onboarding_token_created+spec_200"
+        finally:
+            if proc is not None:
+                if os.name == "nt":
+                    subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True, creationflags=CREATE_NO_WINDOW)
+                else:
+                    proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=3)
 
 
 def _check_opt_in_shell_mode(workspace_root: Path) -> tuple[bool, str]:
-    """Verify opt-in TASK_GATEWAY_ALLOW_SHELL=1 mode (sync shell_exec + async job_submit(tool='shell') + env isolation + redaction + cwd jail)."""
+    """Verify Power mode live streaming async shell + OAuth consent disclosure."""
     with tempfile.TemporaryDirectory(prefix="lagk_shell_optin_") as td:
         home = Path(td) / "home"
         (home / "state").mkdir(parents=True, exist_ok=True)
@@ -906,7 +1870,7 @@ def _check_opt_in_shell_mode(workspace_root: Path) -> tuple[bool, str]:
             tools = b_l.get("result", {}).get("tools", [])
             tmap = {t.get("name"): t for t in tools}
             job_enum = ((tmap.get("job_submit") or {}).get("inputSchema") or {}).get("properties", {}).get("tool", {}).get("enum", [])
-            if st_l != 200 or len(tools) != 15 or "shell_exec" not in tmap or "shell" not in job_enum:
+            if st_l != 200 or len(tools) != 20 or "shell_exec" not in tmap or "proc_manage" not in tmap or "shell" not in job_enum:
                 return False, f"tools_list={st_l} count={len(tools)} job_enum={job_enum}"
 
             # Sync shell_exec + env isolation + secret redaction
@@ -937,24 +1901,30 @@ def _check_opt_in_shell_mode(workspace_root: Path) -> tuple[bool, str]:
             if st_esc != 200 or b_esc.get("result", {}).get("isError") is not True:
                 return False, f"shell_cwd_escape_not_blocked={st_esc} {b_esc}"
 
-            # Async job_submit(tool='shell') roundtrip
+            # Async job_submit(tool='shell') with live streaming output while running
+            stream_snippet = "import time; print('LIVE_CHUNK_1', flush=True); time.sleep(1.8); print('LIVE_CHUNK_2', flush=True)"
+            stream_cmd = f'& "{sys.executable}" -u -c "{stream_snippet}"' if os.name == "nt" else f'"{sys.executable}" -u -c "{stream_snippet}"'
             st_j, b_j = _mcp(
-                {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "job_submit", "arguments": {"tool": "shell", "args": ["echo ASYNC_SHELL_OK_99"], "cwd": "."}}}
+                {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "job_submit", "arguments": {"tool": "shell", "args": [stream_cmd], "cwd": "."}}}
             )
             jid = (b_j.get("result", {}).get("structuredContent") or {}).get("job_id", "")
             if st_j != 200 or not jid:
                 return False, f"async_shell_submit={st_j} {b_j}"
             jobj: dict = {}
+            saw_live_chunk = False
             for _ in range(75):
-                _, b_js = _mcp({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "job_status", "arguments": {"job_id": jid}}})
+                _, b_js = _mcp({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "job_status", "arguments": {"job_id": jid, "tail_chars": 4000}}})
                 jobj = (b_js.get("result", {}).get("structuredContent") or {}).get("job") or {}
+                if jobj.get("running_live") and "LIVE_CHUNK_1" in (jobj.get("stdout") or ""):
+                    saw_live_chunk = True
                 if jobj.get("status") in ("succeeded", "failed", "timed_out", "cancelled"):
                     break
                 time.sleep(0.2)
-            if jobj.get("status") != "succeeded" or "ASYNC_SHELL_OK_99" not in (jobj.get("stdout") or ""):
-                return False, f"async_shell_status={jobj}"
+            out_final = jobj.get("stdout") or ""
+            if jobj.get("status") != "succeeded" or "LIVE_CHUNK_1" not in out_final or "LIVE_CHUNK_2" not in out_final or not saw_live_chunk:
+                return False, f"async_shell_status={jobj} saw_live_chunk={saw_live_chunk}"
 
-            return True, f"spec+consent_disclosure+15tools+env_clean+redact+cwd_jail+async_job({jid})"
+            return True, f"spec+consent+20tools+env_clean+redact+cwd_jail+live_stream({saw_live_chunk})+job({jid})"
         finally:
             if proc is not None:
                 if os.name == "nt":
@@ -1112,7 +2082,11 @@ def main(argv: list[str] | None = None) -> None:
                     "TASK_GATEWAY_TOKEN",
                     "TASK_GATEWAY_WORKSPACE_ROOT",
                     "TASK_GATEWAY_PORT",
+                    "TASK_GATEWAY_SECURITY_PROFILE",
                     "TASK_GATEWAY_ALLOW_SHELL",
+                    "TASK_GATEWAY_READ_ONLY",
+                    "TASK_GATEWAY_EXTRA_ROOTS",
+                    "TASK_GATEWAY_ALLOW_SETUP_UI",
                     "LAGK_HOME",
                     "LAGK_ENV_FILE",
                     "TASK_GATEWAY_TRUSTED_PROXY_HOPS",
@@ -1174,11 +2148,14 @@ def main(argv: list[str] | None = None) -> None:
         st, _, _ = _req(base, token, "GET", "/v1/spec", auth=False)
         check("spec_unauth_401", st == 401, f"status={st}")
         st, body, raw = _req(base, token, "GET", "/v1/spec", auth=True)
-        expected_tools = 11 if body.get("allow_shell") else 10
+        expected_tools = 11 if body.get("allow_shell") else (4 if body.get("read_only") else 10)
         check(
             "spec_auth_200",
-            st == 200 and len(body.get("allowed_tools") or []) == expected_tools and token not in raw and (not is_temp or body.get("allow_shell") is False),
-            f"tools={len(body.get('allowed_tools') or [])} allow_shell={body.get('allow_shell')}",
+            st == 200
+            and len(body.get("allowed_tools") or []) == expected_tools
+            and token not in raw
+            and (not is_temp or (body.get("allow_shell") is True and body.get("security_profile") == "power")),
+            f"tools={len(body.get('allowed_tools') or [])} profile={body.get('security_profile')} allow_shell={body.get('allow_shell')}",
         )
 
         # --- 2. Workspace jail & path protection ---
@@ -1186,8 +2163,15 @@ def main(argv: list[str] | None = None) -> None:
         check("workspace_escape_dotdot_403", st == 403, f"status={st}")
         st, _, _ = _req(base, token, "POST", "/v1/files/read", {"path": str(env_file)})
         check("workspace_escape_abs_env_403", st == 403, f"status={st}")
-        st, _, _ = _req(base, token, "POST", "/v1/files/write", {"path": "AGENTS.md", "content": "x", "overwrite": True})
-        check("workspace_protect_agents_md_403", st == 403, f"status={st}")
+        if body.get("security_profile") == "power":
+            if is_temp:
+                orig_ag = (workspace_root / "AGENTS.md").read_text(encoding="utf-8") if (workspace_root / "AGENTS.md").is_file() else "# root governance\n"
+                st_ag_p, _, _ = _req(base, token, "POST", "/v1/files/write", {"path": "AGENTS.md", "content": orig_ag + "# power edit\n", "overwrite": True})
+                (workspace_root / "AGENTS.md").write_text(orig_ag, encoding="utf-8")
+                check("workspace_power_agents_md_editable_200", st_ag_p == 200, f"status={st_ag_p}")
+        else:
+            st, _, _ = _req(base, token, "POST", "/v1/files/write", {"path": "AGENTS.md", "content": "x", "overwrite": True})
+            check("workspace_protect_agents_md_403", st == 403, f"status={st}")
         st, _, _ = _req(base, token, "POST", "/v1/files/write", {"path": "ACTIVE_SESSIONS.md", "content": "x", "overwrite": True})
         check("workspace_protect_board_403", st == 403, f"status={st}")
         st, _, _ = _req(base, token, "POST", "/v1/files/write", {"path": ".git/hooks/pre-commit", "content": "#!/bin/sh\n", "overwrite": True})
@@ -1198,10 +2182,6 @@ def main(argv: list[str] | None = None) -> None:
         # --- 3. Allowlist & git / rg / runner hardening ---
         st, _, _ = _req(base, token, "POST", "/v1/exec", {"tool": "powershell", "args": ["whoami"]})
         check("exec_forbidden_shell_403", st == 403, f"status={st}")
-        if is_temp:
-            st_sh_rest, _, _ = _req(base, token, "POST", "/v1/shell", {"command": "echo no"})
-            st_sh_job, _, _ = _req(base, token, "POST", "/jobs", {"tool": "shell", "args": ["echo no"]})
-            check("shell_disabled_by_default_403", st_sh_rest == 403 and st_sh_job == 403, f"rest={st_sh_rest} job={st_sh_job}")
         st, _, _ = _req(base, token, "POST", "/v1/exec", {"tool": "git", "args": ["push", "--force"]})
         check("exec_forbidden_git_push_403", st == 403, f"status={st}")
         st, _, _ = _req(base, token, "POST", "/v1/exec", {"tool": "git", "args": ["-C", "..", "status"]})
@@ -1328,12 +2308,22 @@ def main(argv: list[str] | None = None) -> None:
         ok_ph, detail_ph = _check_placeholder_token_rejected()
         check("placeholder_token_rejected", ok_ph, detail_ph)
 
-        # --- 7b. Native MCP Streamable HTTP + OAuth 2.1 PKCE / DCR E2E ---
+        # --- 7b. Native MCP Streamable HTTP + OAuth 2.1 PKCE / DCR + v0.6.0 E2E ---
         if is_temp:
             ok_mcp, detail_mcp = _check_mcp_and_oauth(base, token, workspace_root)
             check("mcp_streamable_http_and_oauth_pkce_e2e", ok_mcp, detail_mcp)
+            ok_v060, detail_v060 = _check_v060_core_features(base, token, workspace_root)
+            check("v060_procs_checkpoints_patch_crlf_recdel_e2e", ok_v060, detail_v060)
+            ok_ui, detail_ui = _check_local_dashboard_and_pause(base, token, workspace_root, home_dir)
+            check("local_ui_hotreload_mounts_and_mcp_hub_e2e", ok_ui, detail_ui)
+            ok_std, detail_std = _check_standard_mode(workspace_root)
+            check("standard_profile_mode_e2e", ok_std, detail_std)
             ok_sh, detail_sh = _check_opt_in_shell_mode(workspace_root)
-            check("opt_in_shell_mode_e2e", ok_sh, detail_sh)
+            check("power_mode_live_stream_shell_e2e", ok_sh, detail_sh)
+            ok_ro, detail_ro = _check_readonly_and_extra_roots(workspace_root)
+            check("readonly_audit_and_extra_roots_e2e", ok_ro, detail_ro)
+            ok_setup, detail_setup = _check_setup_onboarding_e2e(workspace_root)
+            check("setup_onboarding_503_to_200_e2e", ok_setup, detail_setup)
 
         # --- 8. Rightmost XFF spoof 429 + throttled valid-token recovery ---
         test_client_ip = "203.0.113.9"

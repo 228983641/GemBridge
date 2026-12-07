@@ -199,12 +199,36 @@ jobs:
               m = re.search(r"SUMMARY:\s*(\d+)/(\d+)\s+PASSED", ver.stdout)
               assert m, f"Missing SUMMARY in verify.py output:\n{ver.stdout}"
               passed, total = int(m.group(1)), int(m.group(2))
-              assert passed == total and total >= 31, f"Unexpected verify.py result {passed}/{total}:\n{ver.stdout}"
+              assert passed == total and total >= 37, f"Unexpected verify.py result {passed}/{total}:\n{ver.stdout}"
               assert "[PASS] files_search_positive_hit_200" in ver.stdout
               assert "[PASS] files_search_python_fallback_e2e" in ver.stdout
               assert "[PASS] mcp_streamable_http_and_oauth_pkce_e2e" in ver.stdout
+              assert "[PASS] v060_procs_checkpoints_patch_crlf_recdel_e2e" in ver.stdout
+              assert "[PASS] local_ui_hotreload_mounts_and_mcp_hub_e2e" in ver.stdout
+              assert "[PASS] standard_profile_mode_e2e" in ver.stdout
+              assert "[PASS] power_mode_live_stream_shell_e2e" in ver.stdout
+              assert "[PASS] readonly_audit_and_extra_roots_e2e" in ver.stdout
+              assert "[PASS] setup_onboarding_503_to_200_e2e" in ver.stdout
               if sys.platform == "win32":
                   assert "[PASS] native_rg_shim_120kb_json_guard" in ver.stdout
+
+              # Verify unified `gembridge up` CLI lifecycle (starts healthy, prints /ui + /mcp, exits cleanly)
+              up_home = root / "cli_home"
+              up_res = subprocess.run(
+                  [
+                      sys.executable, "-m", "gateway.cli", "up",
+                      "--home", str(up_home),
+                      "--workspace", str(ws),
+                      "--port", "18793",
+                      "--tunnel", "none",
+                      "--exit-after-ready",
+                  ],
+                  capture_output=True,
+                  text=True,
+                  encoding="utf-8",
+              )
+              assert up_res.returncode == 0, f"cli up failed:\n{up_res.stdout}\n{up_res.stderr}"
+              assert "GemBridge v0.6.0 is LIVE" in up_res.stdout and "http://127.0.0.1:18793/ui" in up_res.stdout
 
               # Verify automatic fallback (SEARCH_ENGINE_PREF='auto') when _find_rg_exec() returns None
               auto_env = os.environ.copy()

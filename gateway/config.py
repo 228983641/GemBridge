@@ -8,10 +8,17 @@ Never prints or logs secret values.
 
 from __future__ import annotations
 
+import csv
+import io
+import locale
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
+import subprocess
+import threading
+from typing import Any
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 REPO_ROOT = PACKAGE_DIR.parent
@@ -99,6 +106,496 @@ def get_workspace_root(home: Path | None = None) -> Path:
     return Path(raw).expanduser().resolve() if raw else Path.cwd().resolve()
 
 
+_EXTRA_ROOT_ALIAS_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+_IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003
+_IO_REPARSE_TAG_SYMLINK = 0xA000000C
+_CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+_TRUTHY_VALUES = frozenset({"1", "true", "yes", "on"})
+_FALSY_VALUES = frozenset({"0", "false", "no", "off"})
+
+ENV_UPSERT_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "TASK_GATEWAY_WORKSPACE_ROOT",
+        "TASK_GATEWAY_EXTRA_ROOTS",
+        "TASK_GATEWAY_SECURITY_PROFILE",
+        "TASK_GATEWAY_ALLOW_SHELL",
+        "TASK_GATEWAY_READ_ONLY",
+        "TASK_GATEWAY_ALLOW_BROAD_ROOTS",
+        "TASK_GATEWAY_PUBLIC_URL",
+        "TASK_GATEWAY_SEARCH_ENGINE",
+        "TASK_GATEWAY_MAX_WRITE_BYTES",
+        "TASK_GATEWAY_PROTECT_SUBDIR_GOVERNANCE",
+    }
+)
+
+_WIN_PRINCIPAL_LOCK = threading.Lock()
+_WIN_PRINCIPAL_CACHE: str | None = None
+
+_WIN_SYSTEM_SKIP_DIRS = frozenset(
+    {
+        "$recycle.bin",
+        "system volume information",
+        "config.msi",
+        "recovery",
+        "msocache",
+    }
+)
+
+
+def is_link_or_junction(path: Path) -> bool:
+    """Return True if path is a POSIX/Windows symlink or an NTFS directory junction."""
+    try:
+        if path.is_symlink():
+            return True
+    except OSError:
+        pass
+    is_junc = getattr(path, "is_junction", None)
+    if callable(is_junc):
+        try:
+            if is_junc():
+                return True
+        except OSError:
+            pass
+    if os.name == "nt":
+        try:
+            st = os.lstat(path)
+            tag = getattr(st, "st_reparse_tag", 0)
+            if tag in (_IO_REPARSE_TAG_SYMLINK, _IO_REPARSE_TAG_MOUNT_POINT):
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def _get_windows_user_principal() -> str:
+    global _WIN_PRINCIPAL_CACHE
+    with _WIN_PRINCIPAL_LOCK:
+        if _WIN_PRINCIPAL_CACHE is not None:
+            return _WIN_PRINCIPAL_CACHE
+    principal = ""
+    try:
+        proc = subprocess.run(
+            ["whoami", "/user", "/fo", "csv", "/nh"],
+            capture_output=True,
+            text=True,
+            encoding=locale.getpreferredencoding(False),
+            errors="replace",
+            timeout=5,
+            creationflags=_CREATE_NO_WINDOW,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            rows = list(csv.reader(io.StringIO(proc.stdout.strip())))
+            if rows and len(rows[0]) >= 2:
+                sid = rows[0][1].strip()
+                if sid.startswith("S-1-"):
+                    principal = f"*{sid}"
+    except Exception:
+        pass
+    if not principal:
+        domain = os.environ.get("USERDOMAIN", "").strip()
+        user = os.environ.get("USERNAME", "").strip()
+        principal = f"{domain}\\{user}" if (domain and user) else user
+    if principal:
+        with _WIN_PRINCIPAL_LOCK:
+            _WIN_PRINCIPAL_CACHE = principal
+    return principal
+
+
+def tighten_file_acl(path: Path, *, is_dir: bool = False) -> tuple[bool, str]:
+    """Apply owner-only permissions (0o600/0o700 on POSIX, icacls owner+SYSTEM on Windows)."""
+    if os.name == "nt":
+        principal = _get_windows_user_principal()
+        if not principal:
+            return False, "unable to determine current Windows user SID"
+        grant = f"{principal}:(OI)(CI)(F)" if is_dir else f"{principal}:(F)"
+        sys_grant = "*S-1-5-18:(OI)(CI)(F)" if is_dir else "*S-1-5-18:(F)"
+        try:
+            proc = subprocess.run(
+                ["icacls", str(path), "/inheritance:r", "/grant:r", grant, sys_grant],
+                capture_output=True,
+                text=True,
+                encoding=locale.getpreferredencoding(False),
+                errors="replace",
+                timeout=10,
+                creationflags=_CREATE_NO_WINDOW,
+            )
+        except Exception as exc:
+            return False, f"icacls failed: {exc}"
+        if proc.returncode != 0:
+            msg = (proc.stderr or proc.stdout).strip()[:200]
+            return False, f"icacls failed (rc={proc.returncode}): {msg}"
+        return True, ""
+    try:
+        os.chmod(path, 0o700 if is_dir else 0o600)
+        return True, ""
+    except OSError as exc:
+        return False, f"chmod failed: {exc}"
+
+
+def upsert_env_atomic(
+    env_path: Path,
+    updates: dict[str, str],
+    *,
+    allow_token_create: bool = False,
+) -> tuple[bool, str]:
+    """
+    Atomically update allowlisted keys in an env file while preserving comments and unrelated keys.
+
+    - Rejects \\r, \\n, and \\0 in keys and values.
+    - Only permits ENV_UPSERT_ALLOWED_KEYS, plus TASK_GATEWAY_TOKEN exclusively when
+      allow_token_create=True and TASK_GATEWAY_TOKEN is not already set in env_path.
+    - Writes to a sibling temp file, applies owner-only ACLs (0o600 / icacls), then os.replace().
+    """
+    if not isinstance(updates, dict):
+        raise ValueError("updates must be a dict[str, str]")
+
+    target = Path(env_path)
+    existing_map = parse_env_file(target) if target.is_file() else {}
+    token_already_set = bool(existing_map.get("TASK_GATEWAY_TOKEN", "").strip())
+
+    clean_updates: dict[str, str] = {}
+    for raw_k, raw_v in updates.items():
+        if not isinstance(raw_k, str) or not isinstance(raw_v, str):
+            raise ValueError("env keys and values must be strings")
+        if any(ch in raw_k for ch in ("\r", "\n", "\x00")):
+            raise ValueError("env key must not contain control characters or newlines")
+        if any(ch in raw_v for ch in ("\r", "\n", "\x00")):
+            raise ValueError(f"env value for {raw_k!r} must not contain control characters or newlines")
+        k = raw_k.strip()
+        if not k:
+            raise ValueError("env key must not be empty")
+        if k == "TASK_GATEWAY_TOKEN":
+            if not allow_token_create:
+                raise ValueError("TASK_GATEWAY_TOKEN cannot be modified unless allow_token_create=True")
+            if token_already_set:
+                raise ValueError("TASK_GATEWAY_TOKEN is already set and cannot be overwritten via upsert_env_atomic")
+            ok_tok, tok_reason = validate_gateway_token(raw_v)
+            if not ok_tok:
+                raise ValueError(tok_reason)
+        elif k not in ENV_UPSERT_ALLOWED_KEYS:
+            raise ValueError(f"Disallowed config key for env upsert: {k}")
+        clean_updates[k] = raw_v
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    seen: set[str] = set()
+    out_lines: list[str] = []
+
+    if target.is_file():
+        existing_lines = target.read_text(encoding="utf-8-sig", errors="replace").splitlines()
+        for ln in existing_lines:
+            stripped = ln.strip()
+            bare = stripped[7:].strip() if stripped.startswith("export ") else stripped
+            if "=" in bare and not bare.startswith("#"):
+                k = bare.split("=", 1)[0].strip()
+                if k in clean_updates:
+                    if k not in seen:
+                        out_lines.append(f"{k}={clean_updates[k]}")
+                        seen.add(k)
+                    continue
+            out_lines.append(ln)
+    else:
+        out_lines.append("# Managed by GemBridge - KEEP PRIVATE")
+
+    for k, v in clean_updates.items():
+        if k not in seen:
+            out_lines.append(f"{k}={v}")
+
+    payload = ("\n".join(out_lines) + "\n").encode("utf-8")
+    tmp = target.with_name(f".{target.name}.{secrets.token_hex(6)}.tmp")
+    try:
+        if os.name == "nt":
+            with tmp.open("wb") as fh:
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+            ok_acl, acl_err = tighten_file_acl(tmp, is_dir=False)
+        else:
+            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                fh = os.fdopen(fd, "wb")
+                fd = -1
+                with fh:
+                    fh.write(payload)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+            finally:
+                if fd >= 0:
+                    os.close(fd)
+            ok_acl, acl_err = tighten_file_acl(tmp, is_dir=False)
+        os.replace(tmp, target)
+        return ok_acl, acl_err
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def get_allow_broad_roots(home: Path | None = None) -> bool:
+    """Return True when user explicitly opted into drive-root / user-home / full-PC workspace roots."""
+    raw = get_setting("TASK_GATEWAY_ALLOW_BROAD_ROOTS", "0", home=home).strip().lower()
+    return raw in _TRUTHY_VALUES
+
+
+def is_broad_root_dir(path: Path) -> bool:
+    """Return True when path is a filesystem/drive root or an ancestor of/equal to the user home directory."""
+    try:
+        resolved = path.expanduser().resolve(strict=False)
+    except OSError:
+        resolved = path
+    if resolved == resolved.parent:
+        return True
+    try:
+        home_dir = Path.home().resolve(strict=False)
+        if _paths_same_or_inside(home_dir, resolved):
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def list_system_drive_mounts() -> list[dict[str, Any]]:
+    """Return candidate full-machine drive/root mounts (Windows drives C:, D:, ...; POSIX '/')."""
+    if os.name == "nt":
+        out: list[dict[str, Any]] = []
+        for drv in _list_windows_drives():
+            letter = drv[0].lower()
+            if not letter.isalpha():
+                continue
+            try:
+                p = Path(drv).resolve(strict=True)
+                if p.is_dir():
+                    out.append({"alias": f"drive_{letter}", "path": p, "mode": "rw"})
+            except OSError:
+                continue
+        return out
+    return [{"alias": "root", "path": Path("/").resolve(), "mode": "rw"}]
+
+
+def parse_extra_mounts(
+    raw: str,
+    *,
+    forbidden_dirs: tuple[Path, ...] = (),
+    allow_broad_roots: bool = False,
+) -> list[dict[str, Any]]:
+    """
+    Parse TASK_GATEWAY_EXTRA_ROOTS into structured mount specs:
+    [{"alias": str, "path": Path, "mode": "rw" | "ro"}].
+
+    Supports `alias=/path`, `alias:rw=/path`, and `alias:ro=/path` (safe with Windows `C:\\`),
+    skipping symlinks, Windows directory junctions, non-directories, and forbidden_dirs overlaps.
+    When `allow_broad_roots=True`, ancestor directories (such as C:\\ or user home) are permitted
+    while still rejecting any path equal to or inside `forbidden_dirs` (control plane).
+    """
+    if not raw or not isinstance(raw, str):
+        return []
+    mounts_by_alias: dict[str, dict[str, Any]] = {}
+    for chunk in re.split(r"[;\r\n]+", raw):
+        item = chunk.strip()
+        if not item or "=" not in item:
+            continue
+        lhs, path_raw = item.split("=", 1)
+        lhs = lhs.strip()
+        mode = "rw"
+        if ":" in lhs:
+            alias_part, mode_part = lhs.split(":", 1)
+            alias = alias_part.strip().lower()
+            mode = mode_part.strip().lower()
+            if mode not in ("rw", "ro"):
+                continue
+        else:
+            alias = lhs.lower()
+        p_str = _strip_quotes(path_raw.strip())
+        if not alias or not p_str or not _EXTRA_ROOT_ALIAS_RE.fullmatch(alias):
+            continue
+        try:
+            cand = Path(p_str).expanduser()
+            if cand != cand.parent and is_link_or_junction(cand):
+                continue
+            resolved = cand.resolve(strict=True)
+            if not resolved.is_dir():
+                continue
+        except OSError:
+            continue
+        if allow_broad_roots:
+            if any(_paths_same_or_inside(resolved, fb) for fb in forbidden_dirs):
+                continue
+        else:
+            if any(_paths_same_or_inside(resolved, fb) or _paths_same_or_inside(fb, resolved) for fb in forbidden_dirs):
+                continue
+        mounts_by_alias[alias] = {"alias": alias, "path": resolved, "mode": mode}
+    return list(mounts_by_alias.values())
+
+
+def get_extra_mounts(
+    home: Path | None = None,
+    *,
+    forbidden_dirs: tuple[Path, ...] = (),
+    allow_broad_roots: bool | None = None,
+) -> list[dict[str, Any]]:
+    """Load structured TASK_GATEWAY_EXTRA_ROOTS mounts (with rw/ro mode)."""
+    raw = get_setting("TASK_GATEWAY_EXTRA_ROOTS", "", home=home)
+    broad = get_allow_broad_roots(home) if allow_broad_roots is None else bool(allow_broad_roots)
+    return parse_extra_mounts(raw, forbidden_dirs=forbidden_dirs, allow_broad_roots=broad)
+
+
+def format_extra_mounts(mounts: list[dict[str, Any]]) -> str:
+    """Serialize mount dicts back into canonical TASK_GATEWAY_EXTRA_ROOTS format."""
+    parts: list[str] = []
+    for m in mounts:
+        alias = str(m.get("alias", "")).strip().lower()
+        path_val = str(m.get("path", "")).strip()
+        mode = str(m.get("mode", "rw")).strip().lower()
+        if not alias or not path_val or not _EXTRA_ROOT_ALIAS_RE.fullmatch(alias):
+            continue
+        if mode == "ro":
+            parts.append(f"{alias}:ro={path_val}")
+        else:
+            parts.append(f"{alias}={path_val}")
+    return ";".join(parts)
+
+
+def get_extra_roots(
+    home: Path | None = None,
+    *,
+    forbidden_dirs: tuple[Path, ...] = (),
+) -> dict[str, Path]:
+    """Parse TASK_GATEWAY_EXTRA_ROOTS ('alias1=/path/one;alias2:ro=/path/two') -> {alias: Path}."""
+    return {m["alias"]: m["path"] for m in get_extra_mounts(home, forbidden_dirs=forbidden_dirs)}
+
+
+def get_security_profile(home: Path | None = None) -> tuple[str, bool, bool]:
+    """
+    Resolve effective security profile -> (profile, allow_shell, read_only).
+
+    Precedence:
+    1. TASK_GATEWAY_READ_ONLY truthy OR profile == 'readonly' -> ('readonly', False, True)
+    2. profile == 'standard' OR TASK_GATEWAY_ALLOW_SHELL explicitly falsy -> ('standard', False, False)
+    3. Default / profile == 'power' / ALLOW_SHELL truthy -> ('power', True, False)
+    """
+    profile_raw = get_setting("TASK_GATEWAY_SECURITY_PROFILE", "", home=home).strip().lower()
+    if profile_raw in ("read_only", "read-only"):
+        profile_raw = "readonly"
+    ro_raw = get_setting("TASK_GATEWAY_READ_ONLY", "", home=home).strip().lower()
+    shell_raw = get_setting("TASK_GATEWAY_ALLOW_SHELL", "", home=home).strip().lower()
+
+    if ro_raw in _TRUTHY_VALUES or profile_raw == "readonly":
+        return "readonly", False, True
+    if profile_raw == "standard" or shell_raw in _FALSY_VALUES:
+        return "standard", False, False
+    return "power", True, False
+
+
+def _list_windows_drives() -> list[str]:
+    listdrives = getattr(os, "listdrives", None)
+    if callable(listdrives):
+        try:
+            return sorted(str(d) for d in listdrives() if d)
+        except OSError:
+            pass
+    drives: list[str] = []
+    try:
+        import ctypes
+
+        mask = int(ctypes.windll.kernel32.GetLogicalDrives())
+        for idx in range(26):
+            if mask & (1 << idx):
+                letter = chr(65 + idx)
+                drives.append(f"{letter}:\\")
+    except Exception:
+        for letter in "CDEFGHIJKLMNOPQRSTUVWXYZ":
+            cand = f"{letter}:\\"
+            if os.path.isdir(cand):
+                drives.append(cand)
+    return drives
+
+
+def browse_local_directories(
+    raw_path: str = "",
+    *,
+    forbidden_dirs: tuple[Path, ...] = (),
+    denied_names: set[str] | frozenset[str] = (),
+    include_hidden: bool = False,
+    max_dirs: int = 200,
+) -> dict[str, Any]:
+    """
+    Cross-platform directory browser for the loopback Local UI folder picker.
+
+    - Empty raw_path lists logical drives on Windows (3.12+ os.listdrives with 3.11 ctypes fallback)
+      and '/' on POSIX.
+    - Skips symlinks, Windows junctions, denied dir names, system/hidden dirs (unless include_hidden),
+      and forbidden_dirs; caps results at max_dirs sorted alphabetically.
+    """
+    if not isinstance(raw_path, str):
+        raise ValueError("path must be a string")
+    if "\x00" in raw_path:
+        raise ValueError("path must not contain NUL bytes")
+
+    cleaned = raw_path.strip()
+    if not cleaned:
+        if os.name == "nt":
+            dirs = [{"name": d, "path": d} for d in _list_windows_drives()]
+            return {"current": "", "parent": "", "is_drives": True, "dirs": dirs[:max_dirs]}
+        cleaned = "/"
+    elif os.name == "nt" and len(cleaned) == 2 and cleaned[0].isalpha() and cleaned[1] == ":":
+        cleaned = cleaned + "\\"
+
+    cand = Path(cleaned).expanduser()
+    if cand != cand.parent and is_link_or_junction(cand):
+        raise PermissionError(f"Refusing symlink or junction directory: {cleaned}")
+    resolved = cand.resolve(strict=True)
+    if not resolved.is_dir():
+        raise NotADirectoryError(f"Not a directory: {cleaned}")
+    if any(_paths_same_or_inside(resolved, fb) for fb in forbidden_dirs):
+        raise PermissionError(f"Directory is protected: {resolved}")
+
+    parent = "" if resolved == resolved.parent else str(resolved.parent)
+    denied_lower = {str(n).lower() for n in denied_names}
+    cap = max(1, min(1000, int(max_dirs)))
+
+    entries: list[dict[str, str]] = []
+    with os.scandir(resolved) as it:
+        for ent in it:
+            name = ent.name
+            low = name.lower()
+            if low in denied_lower:
+                continue
+            if os.name == "nt" and low in _WIN_SYSTEM_SKIP_DIRS:
+                continue
+            if not include_hidden and (name.startswith(".") or (os.name == "nt" and name.startswith("$"))):
+                continue
+            try:
+                if not ent.is_dir(follow_symlinks=False):
+                    continue
+                if os.name == "nt" and not include_hidden:
+                    st = ent.stat(follow_symlinks=False)
+                    attrs = getattr(st, "st_file_attributes", 0)
+                    # FILE_ATTRIBUTE_SYSTEM (0x4) | FILE_ATTRIBUTE_REPARSE_POINT (0x400)
+                    if attrs & 0x4:
+                        continue
+            except OSError:
+                continue
+            child_path = Path(ent.path)
+            if is_link_or_junction(child_path):
+                continue
+            try:
+                child_res = child_path.resolve(strict=True)
+            except OSError:
+                continue
+            if any(_paths_same_or_inside(child_res, fb) for fb in forbidden_dirs):
+                continue
+            entries.append({"name": name, "path": str(child_res)})
+
+    entries.sort(key=lambda item: item["name"].lower())
+    return {
+        "current": str(resolved),
+        "parent": parent,
+        "is_drives": False,
+        "dirs": entries[:cap],
+    }
+
+
 def get_extra_dirs(home: Path | None = None) -> tuple[Path, ...]:
     raw = get_setting("LAGK_EXTRA_DIRS", "", home=home)
     if not raw:
@@ -166,9 +663,14 @@ def find_executable_safe(
     norm_exclude_dirs: list[Path] = []
     for d in exclude_dirs:
         try:
-            norm_exclude_dirs.append(d.resolve())
+            d_res = d.resolve()
         except OSError:
-            norm_exclude_dirs.append(d)
+            d_res = d
+        # Never exclude whole drives, '/', or user-home ancestors from PATH lookup,
+        # otherwise system tools (powershell, git, node, python, rg) become unfindable.
+        if is_broad_root_dir(d_res):
+            continue
+        norm_exclude_dirs.append(d_res)
 
     norm_exclude_files: list[Path] = list(exclude_files)
 
