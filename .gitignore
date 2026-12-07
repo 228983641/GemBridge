@@ -22,8 +22,11 @@ __pycache__/
 *.log
 *.tmp
 
-# Virtual environments & OS files
+# Virtual environments, packaging & OS files
 .venv/
 venv/
+dist/
+build/
+*.egg-info/
 .DS_Store
 Thumbs.db

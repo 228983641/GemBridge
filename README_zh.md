@@ -1,5 +1,6 @@
 # GemBridge
 
+[![PyPI](https://img.shields.io/pypi/v/gembridge)](https://pypi.org/project/gembridge/)
 [![CI](https://github.com/mingzi206-gh/GemBridge/actions/workflows/ci.yml/badge.svg)](https://github.com/mingzi206-gh/GemBridge/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/mingzi206-gh/GemBridge)](https://github.com/mingzi206-gh/GemBridge/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -11,11 +12,7 @@ GemBridge 是一个本地远程 MCP 服务器（`/mcp`，支持 OAuth 2.1 与 Be
 
 无需购买域名，运行时只依赖 2 个 Python 包（`starlette`、`uvicorn`），自带纯本机回环控制面板，用于管理工作区范围、权限档位、文件快照和本机 `stdio` MCP 聚合。
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/console-overview-dark-zh.png">
-  <source media="(prefers-color-scheme: light)" srcset="assets/console-overview-light-zh.png">
-  <img alt="GemBridge 本地控制面板" src="assets/console-overview-light-zh.png">
-</picture>
+![GemBridge 20 秒实机演示：uvx 启动、热切权限、本地 MCP 聚合、自动快照 Diff 与一键回滚](assets/demo.gif)
 
 ## 主要能力
 
@@ -31,13 +28,11 @@ GemBridge 是一个本地远程 MCP 服务器（`/mcp`，支持 OAuth 2.1 与 Be
 ### 命令行直接启动
 
 ```bash
-# 免克隆直接运行
-uvx --from git+https://github.com/mingzi206-gh/GemBridge.git gembridge up --workspace /path/to/your/code
+# 免安装直接运行（推荐）
+uvx gembridge up --workspace /path/to/your/code
 
-# 或本地克隆安装
-git clone https://github.com/mingzi206-gh/GemBridge.git
-cd GemBridge
-pip install -e .
+# 或通过 pip / uv tool 全局安装
+pip install gembridge
 gembridge up                                            # 首次无配置时打开本机 /ui 初始化引导
 gembridge up --workspace /path/to/your/code             # 全能开发模式（默认，20 工具）
 gembridge up --workspace /path/to/your/code --standard  # 标准平衡模式（18 工具，无自由终端）
@@ -46,7 +41,7 @@ gembridge up --workspace /path/to/your/code --read-only # 只读审计模式（1
 
 首次运行 `gembridge up` 会自动初始化 `~/.local-agent-gateway`、生成权限收紧的 64-hex `TASK_GATEWAY_TOKEN`，在同一终端拉起网关和 HTTPS 隧道（`--tunnel auto` 优先 Tailscale Funnel，其次 `cloudflared`），并输出 `/mcp` 地址与 `http://127.0.0.1:8787/ui`。
 
-如果需要注册后台常驻服务（Windows 计划任务、Linux `systemd`、macOS `launchd`）和生成 Gemini Skill 模板，运行 `python init.py --workspace /path/to/your/code`。重复运行 `init.py` 会保留现有 Token。
+如需直接体验尚未发布到 PyPI 的最新主分支提交，可执行 `uvx --from git+https://github.com/mingzi206-gh/GemBridge.git gembridge up --workspace /path/to/your/code`。如果需要注册后台常驻服务（Windows 计划任务、Linux `systemd`、macOS `launchd`）和生成 Gemini Skill 模板，克隆仓库后运行 `python init.py --workspace /path/to/your/code`（重复运行会保留现有 Token）。
 
 ### 或交给 AI 编程助手安装
 
@@ -63,6 +58,12 @@ gembridge up --workspace /path/to/your/code --read-only # 只读审计模式（1
 ## 权限模式与目录范围
 
 在 `/ui` 中点击即可热切换，也可修改 `gateway.env` 里的 `TASK_GATEWAY_SECURITY_PROFILE`，无需重启网关：
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/console-overview-dark-zh.png">
+  <source media="(prefers-color-scheme: light)" srcset="assets/console-overview-light-zh.png">
+  <img alt="GemBridge 本地控制面板" src="assets/console-overview-light-zh.png">
+</picture>
 
 | 模式 | 原生 MCP 工具数 | 开放能力 |
 | :--- | :--- | :--- |

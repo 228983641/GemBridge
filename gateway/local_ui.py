@@ -140,7 +140,7 @@ _DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
     --radius-sm: 5px;
     --radius-md: 6px;
     --radius-lg: 8px;
-    --rail-w: 212px;
+    --rail-w: 224px;
     --ease: cubic-bezier(0.22, 1, 0.36, 1);
   }
   :root:has(> head > meta[name="color-scheme"][content="light"]) { color-scheme: light; }
@@ -408,7 +408,12 @@ _DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
   .rail-controls {
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 5px;
+    min-width: 0;
+  }
+  .rail-controls .seg button {
+    padding: 3px 5px;
+    font-size: 0.74rem;
   }
   .seg {
     display: inline-flex;

@@ -1,0 +1,66 @@
+name: Publish to PyPI
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build sdist & wheel
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install build & twine
+        run: python -m pip install --upgrade pip build twine
+
+      - name: Build distributions
+        run: python -m build --outdir dist/
+
+      - name: Validate distributions with twine check
+        run: twine check --strict dist/*
+
+      - name: Smoke-test wheel CLI in isolated venv
+        run: |
+          python -m venv /tmp/test-venv
+          /tmp/test-venv/bin/pip install dist/gembridge-*.whl
+          mkdir -p /tmp/test-ws /tmp/test-home
+          /tmp/test-venv/bin/gembridge --help
+          /tmp/test-venv/bin/gembridge up --home /tmp/test-home --workspace /tmp/test-ws --port 18794 --tunnel none --exit-after-ready
+
+      - name: Upload dist artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pypi-dist
+          path: dist/
+
+  publish:
+    name: Publish to PyPI (OIDC Trusted Publisher)
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/gembridge
+    permissions:
+      id-token: write
+    steps:
+      - name: Download dist artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: pypi-dist
+          path: dist/
+
+      - name: Publish package to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          skip-existing: true

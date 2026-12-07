@@ -1,21 +1,18 @@
 # GemBridge
 
+[![PyPI](https://img.shields.io/pypi/v/gembridge)](https://pypi.org/project/gembridge/)
 [![CI](https://github.com/mingzi206-gh/GemBridge/actions/workflows/ci.yml/badge.svg)](https://github.com/mingzi206-gh/GemBridge/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/mingzi206-gh/GemBridge)](https://github.com/mingzi206-gh/GemBridge/releases)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Python 3.11+](https://img.shields.io/badge/python-3.11+-3776ab.svg)](pyproject.toml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://github.com/mingzi206-gh/GemBridge/blob/main/LICENSE)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11+-3776ab.svg)](https://github.com/mingzi206-gh/GemBridge/blob/main/pyproject.toml)
 
-**English** | [简体中文](README_zh.md)
+**English** | [简体中文](https://github.com/mingzi206-gh/GemBridge/blob/main/README_zh.md)
 
 GemBridge is a local MCP server (`/mcp`, OAuth 2.1 + Bearer) and async task gateway (`/v1/*`, `/jobs`) that lets cloud AI clients like Gemini Web and Claude Web work directly on your local repositories over HTTPS.
 
 It requires no custom domain, runs with two Python dependencies (`starlette`, `uvicorn`), and includes a loopback-only desktop console for managing workspaces, permissions, checkpoints, and local `stdio` MCP servers.
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/console-overview-dark.png">
-  <source media="(prefers-color-scheme: light)" srcset="assets/console-overview-light.png">
-  <img alt="GemBridge Local Control Center" src="assets/console-overview-light.png">
-</picture>
+![GemBridge 20s Demo: uvx launch, live mode switch, MCP Hub, automatic checkpoint diff and rollback](https://raw.githubusercontent.com/mingzi206-gh/GemBridge/main/assets/demo.gif)
 
 ## What it does
 
@@ -31,13 +28,11 @@ Requires Python 3.11+ and an HTTPS tunnel when connecting cloud clients ([Tailsc
 ### Run directly
 
 ```bash
-# Run without cloning
-uvx --from git+https://github.com/mingzi206-gh/GemBridge.git gembridge up --workspace /path/to/your/code
+# Run without installing (recommended)
+uvx gembridge up --workspace /path/to/your/code
 
-# Or clone and install locally
-git clone https://github.com/mingzi206-gh/GemBridge.git
-cd GemBridge
-pip install -e .
+# Or install via pip / uv tool
+pip install gembridge
 gembridge up                                            # opens loopback /ui setup on first run
 gembridge up --workspace /path/to/your/code             # Power mode (default, 20 tools)
 gembridge up --workspace /path/to/your/code --standard  # Standard mode (18 allowlisted tools, no shell)
@@ -46,11 +41,11 @@ gembridge up --workspace /path/to/your/code --read-only # Read-only mode (12 rea
 
 `gembridge up` initializes `~/.local-agent-gateway` on first launch, generates a 64-hex `TASK_GATEWAY_TOKEN` with owner-only ACLs, starts the local gateway plus HTTPS tunnel (`--tunnel auto` prefers Tailscale Funnel over `cloudflared`), and prints both your `/mcp` URL and `http://127.0.0.1:8787/ui`.
 
-If you prefer background OS services (Windows Scheduled Task, Linux `systemd`, macOS `launchd`) and generated Gemini Skill templates, run `python init.py --workspace /path/to/your/code` instead. Re-running `init.py` preserves your existing token.
+To run the latest commit directly from GitHub before a PyPI release, use `uvx --from git+https://github.com/mingzi206-gh/GemBridge.git gembridge up --workspace /path/to/your/code`. If you prefer background OS services (Windows Scheduled Task, Linux `systemd`, macOS `launchd`) and generated Gemini Skill templates, clone the repo and run `python init.py --workspace /path/to/your/code` (re-running `init.py` preserves your existing token).
 
 ### Or ask your coding agent
 
-Paste this repository URL into Antigravity, Claude Code, Codex, or Cursor and ask it to install and verify `GemBridge`. The included [`AGENTS.md`](AGENTS.md) and `init.py` guardrails require the agent to ask which workspace folder you want to expose before configuring anything.
+Paste this repository URL into Antigravity, Claude Code, Codex, or Cursor and ask it to install and verify `GemBridge`. The included [`AGENTS.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/AGENTS.md) and `init.py` guardrails require the agent to ask which workspace folder you want to expose before configuring anything.
 
 ## Connecting clients
 
@@ -63,6 +58,12 @@ For Gemini Task / Scheduled Tasks over plain HTTP REST, import `~/.local-agent-g
 ## Permission profiles & scope
 
 Switch profiles live in `/ui` or via `TASK_GATEWAY_SECURITY_PROFILE` in `gateway.env` without restarting:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/mingzi206-gh/GemBridge/main/assets/console-overview-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/mingzi206-gh/GemBridge/main/assets/console-overview-light.png">
+  <img alt="GemBridge Local Control Center" src="https://raw.githubusercontent.com/mingzi206-gh/GemBridge/main/assets/console-overview-light.png">
+</picture>
 
 | Profile | Native MCP tools | Capabilities |
 | :--- | :--- | :--- |
@@ -79,17 +80,17 @@ Switch profiles live in `/ui` or via `TASK_GATEWAY_SECURITY_PROFILE` in `gateway
 GemBridge can aggregate your existing local `stdio` MCP servers behind the same `/mcp` endpoint. Click **Scan local MCPs** in `/ui` to discover servers from installed editors, keep small frequent servers in `Direct` mode, and route large toolkits (Playwright, Sentry, IDA/REA, etc.) into `Catalog` mode (exposing only `mcp_hub_search` and `mcp_hub_call` to the model).
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/console-hub-dark.png">
-  <source media="(prefers-color-scheme: light)" srcset="assets/console-hub-light.png">
-  <img alt="GemBridge Local MCP Hub" src="assets/console-hub-light.png">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/mingzi206-gh/GemBridge/main/assets/console-hub-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/mingzi206-gh/GemBridge/main/assets/console-hub-light.png">
+  <img alt="GemBridge Local MCP Hub" src="https://raw.githubusercontent.com/mingzi206-gh/GemBridge/main/assets/console-hub-light.png">
 </picture>
 
 ## Architecture
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/architecture-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="assets/architecture.svg">
-  <img alt="GemBridge Architecture" src="assets/architecture.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/mingzi206-gh/GemBridge/main/assets/architecture-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/mingzi206-gh/GemBridge/main/assets/architecture.svg">
+  <img alt="GemBridge Architecture" src="https://raw.githubusercontent.com/mingzi206-gh/GemBridge/main/assets/architecture.svg">
 </picture>
 
 | Path | Role |
@@ -123,4 +124,4 @@ python verify.py --public-url https://YOUR-PUBLIC-URL
 
 ## License
 
-[MIT](LICENSE)
+[MIT](https://github.com/mingzi206-gh/GemBridge/blob/main/LICENSE)

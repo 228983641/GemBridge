@@ -268,7 +268,7 @@ def _run_up(args: argparse.Namespace) -> int:
 
     if not env_file.is_file():
         init_py = REPO_ROOT / "init.py"
-        if init_py.is_file():
+        if init_py.is_file() and (REPO_ROOT / "templates").is_dir():
             init_cmd = [
                 sys.executable,
                 str(init_py),

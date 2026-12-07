@@ -1,14 +1,39 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "gembridge"
 version = "0.6.0"
-description = "Hardened native Remote MCP Server (/mcp, OAuth 2.1 PKCE) + Local MCP Hub + Live Async REST Gateway bridging Gemini Web / Claude Web and local code repositories."
+description = "Local Remote MCP server (/mcp, OAuth 2.1) + Local MCP Hub + loopback desktop console bridging cloud AI clients and local repositories."
 readme = "README.md"
-license = { file = "LICENSE" }
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
+authors = [
+    { name = "mingzi206" },
+]
+keywords = [
+    "mcp",
+    "model-context-protocol",
+    "gemini",
+    "claude",
+    "oauth2",
+    "local-gateway",
+    "ai-agent",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Environment :: Web Environment",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Build Tools",
+]
 dependencies = [
     "starlette>=0.38.0,<1.0",
     "uvicorn>=0.30.0,<1.0",
@@ -17,10 +42,12 @@ dependencies = [
 [project.urls]
 Homepage = "https://github.com/mingzi206-gh/GemBridge"
 Repository = "https://github.com/mingzi206-gh/GemBridge"
+Issues = "https://github.com/mingzi206-gh/GemBridge/issues"
+Changelog = "https://github.com/mingzi206-gh/GemBridge/releases"
 
 [project.scripts]
 gembridge = "gateway.cli:main"
 
 [tool.setuptools]
 packages = ["gateway"]
-py-modules = ["init", "verify"]
+include-package-data = false
