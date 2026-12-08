@@ -158,6 +158,7 @@ from .ui_bridge import _extract_local_ui_csrf, build_ui_bridge
 _DEFAULT_LOCK = threading.Lock()
 _DEFAULT_APP: Starlette | None = None
 _DEFAULT_CTX: GatewayContext | None = None
+_DEFAULT_HANDLERS: dict[str, Any] = {}
 
 
 def create_app(
@@ -228,11 +229,16 @@ def create_app(
 
 
 def _get_default_app() -> Starlette:
-    global _DEFAULT_APP, _DEFAULT_CTX
+    global _DEFAULT_APP, _DEFAULT_CTX, _DEFAULT_HANDLERS
     with _DEFAULT_LOCK:
         if _DEFAULT_APP is None:
             _DEFAULT_APP = create_app()
             _DEFAULT_CTX = _DEFAULT_APP.state.ctx
+            _DEFAULT_HANDLERS = {
+                r.endpoint.__name__: r.endpoint
+                for r in _DEFAULT_APP.routes
+                if hasattr(r, "endpoint") and getattr(r.endpoint, "__name__", "").startswith("handle_")
+            }
         return _DEFAULT_APP
 
 
@@ -344,6 +350,10 @@ def __getattr__(name: str) -> Any:
         return _get_default_ctx().runtime.is_allow_shell()
     if name == "API_TOKEN":
         return _get_default_ctx().runtime.get_api_token()
+    if name.startswith("handle_"):
+        _get_default_app()
+        if name in _DEFAULT_HANDLERS:
+            return _DEFAULT_HANDLERS[name]
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 

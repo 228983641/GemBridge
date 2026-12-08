@@ -335,11 +335,11 @@ jobs:
               auto_env.pop("TASK_GATEWAY_SEARCH_ENGINE", None)
               (ws / "auto_fallback_probe.txt").write_text("auto_fallback_magic_4242\n", encoding="utf-8")
               auto_code = (
-                  "import asyncio, json, sys; from pathlib import Path; "
-                  "sys.path.insert(0, str(Path('gateway').resolve())); "
+                  "import asyncio, json; from pathlib import Path; "
                   "from starlette.requests import Request; "
-                  "import task_gateway as tg; "
-                  "tg._find_rg_exec = lambda: None\n"
+                  "from gateway import exec_policy, file_ops, rest_routes, ui_bridge, task_gateway as tg; "
+                  "no_rg = lambda _ctx=None: None; "
+                  "exec_policy._find_rg_exec = file_ops._find_rg_exec = rest_routes._find_rg_exec = ui_bridge._find_rg_exec = no_rg\n"
                   "async def _run():\n"
                   "    body = json.dumps({'pattern': 'auto_fallback_magic_4242', 'path': '.'}).encode('utf-8')\n"
                   "    sent = False\n"
