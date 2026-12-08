@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-08
+
+### Changed
+- **Core gateway modular decoupling (`GatewayContext` + `create_app`)**: Broke the 7,395-line `gateway/task_gateway.py` monolith down to a 376-line factory/facade (`-94.9%`) with 7 cohesive internal modules (`context.py`, `security.py`, `exec_policy.py`, `jobs_store.py`, `file_ops.py`, `rest_routes.py`, `ui_bridge.py`) and zero import-time disk/SQLite side effects via `create_app(home_dir=..., env_overrides=...)` + PEP 562 lazy compatibility accessors.
+- **OAuth & MCP Hub separation**: Extracted `gateway/oauth_server.py` (1,686 lines) from `gateway/mcp_server.py` (`3,237 -> 1,745 lines`) and `gateway/mcp_discovery.py` (1,356 lines) from `gateway/mcp_hub.py` (`3,973 -> 2,694 lines`), preserving full public symbol re-exports and strictly maintaining 2 pure-Python runtime dependencies (`starlette`, `uvicorn`).
+- **Package-relative imports**: Eliminated bare `sys.path.insert(0, str(GATEWAY_DIR|SCRIPT_DIR))` import hacks across `gateway/cli.py`, `gateway/task_gateway.py`, `gateway/task_gateway_ctl.py`, `gateway/session_sync.py`, `gateway/wt.py`, `init.py`, and `verify.py`.
+
+### Performance & Testing
+- **33x faster `/mcp` hot path**: Added thread-safe 60s `PATH`-aware TTL caching around shell dialect and desktop CLI lookups (`_get_shell_dialect` and `_detect_desktop_clis_cached`), reducing in-process `/mcp ping` from ~68 ms to ~2.07 ms and `/mcp tools/list` from ~131 ms to ~4.04 ms.
+- **In-process ASGI factory integration suite**: Added `tests/test_asgi_factory.py` (stdlib + Starlette only, zero `httpx`) verifying zero import-time side effects, dual-instance isolation (auth, profiles, `423` write pause, per-app CSRF, OAuth pairing codes, MCP + `checkpoints_manage` rollback, clean Windows handle teardown) at ~1.4 ms/req.
+
 ## [0.7.0] - 2026-12-08
 
 ### Added
@@ -92,7 +103,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 - Initial public release of `local-agent-gateway-kit`: loopback Starlette/Uvicorn REST task gateway (`/v1/*`, `/jobs`), `session_sync.py` SQLite WAL handoff (`ACTIVE_SESSIONS.md`), `wt.py` worktree manager, `init.py` setup script, Windows/Linux CI, SVG architecture diagram, and English/Chinese READMEs.
 
-[Unreleased]: https://github.com/mingzi206-gh/GemBridge/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/mingzi206-gh/GemBridge/compare/v0.7.1...HEAD
+[0.7.1]: https://github.com/mingzi206-gh/GemBridge/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/mingzi206-gh/GemBridge/compare/v0.6.2...v0.7.0
 [0.6.2]: https://github.com/mingzi206-gh/GemBridge/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/mingzi206-gh/GemBridge/compare/v0.6.0...v0.6.1
