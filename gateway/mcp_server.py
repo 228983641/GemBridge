@@ -77,7 +77,7 @@ SUPPORTED_MCP_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"
 DEFAULT_MCP_VERSION = SUPPORTED_MCP_VERSIONS[0]
 MCP_SERVER_NAME = "gembridge"
 log = logging.getLogger("gembridge.mcp")
-MCP_SERVER_VERSION = str(_PKG_VERSION or "0.7.1")
+MCP_SERVER_VERSION = str(_PKG_VERSION or "0.8.0")
 
 SSE_MAX_GLOBAL_STREAMS = 8
 SSE_MAX_SESSION_STREAMS = 2
@@ -433,7 +433,7 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "files_patch",
-        "description": "Apply exact surgical text replacements to one existing file (`path` + `edits`) or atomically across multiple files (`files: [{path, edits}]`, up to 20 files with rollback on mid-commit failure) inside the workspace (up to 4 MiB/file, EOL/BOM preserved). Prefer this over files_write for existing files.",
+        "description": "Apply exact surgical text replacements to one existing file (`path` + `edits`) or atomically across multiple files (`files: [{path, edits}]`, up to 20 files with rollback on mid-commit failure) inside the workspace (up to 4 MiB/file, EOL/BOM preserved). Optionally run an inline `verify` check (e.g. `verify='pytest tests/test_foo.py -q'` or `{tool, args}`) in the same roundtrip with compacted output and optional `rollback_on_fail=true`. Prefer this over files_write for existing files.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -481,6 +481,14 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                         "additionalProperties": False,
                     },
                 },
+                "verify": {
+                    "description": "Optional post-patch verification check executed in the same call: either a command string (e.g. 'pytest tests/test_x.py -q') or structured object {'tool': 'pytest', 'args': ['-q'], 'cwd': '.'}. Pre-validated before writing files.",
+                },
+                "verify_cwd": {"type": "string", "default": ".", "description": "Working directory inside workspace for inline verify (default '.')."},
+                "verify_timeout_sec": {"type": "integer", "minimum": 1, "maximum": 30, "default": 20, "description": "Timeout in seconds for inline verify (1..30)."},
+                "rollback_on_fail": {"type": "boolean", "default": False, "description": "When true, automatically restore the pre-patch checkpoint if inline verify exits non-zero or times out."},
+                "compact": {"type": "boolean", "default": True, "description": "Compact inline verify test/build output into a high-signal summary (default true)."},
+                "max_verify_chars": {"type": "integer", "minimum": 300, "maximum": 16000, "default": 4000, "description": "Max characters for compacted inline verify output (300..16000)."},
             },
             "additionalProperties": False,
         },
@@ -562,6 +570,8 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "args": {"type": "array", "items": {"type": "string"}, "default": []},
                 "cwd": {"type": "string", "default": "."},
                 "timeout_sec": {"type": "integer", "minimum": 1, "maximum": 30, "default": 20},
+                "compact": {"type": "boolean", "default": False, "description": "When true, distill verbose test/build output into a high-signal failure/pass summary to save context tokens."},
+                "max_compact_chars": {"type": "integer", "minimum": 300, "maximum": 16000, "default": 4000},
             },
             "required": ["tool"],
             "additionalProperties": False,
@@ -582,6 +592,8 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "cwd": {"type": "string", "default": "."},
                 "timeout_sec": {"type": "integer", "minimum": 1, "maximum": 600, "default": 300},
                 "wait_sec": {"type": "number", "minimum": 0, "maximum": 25, "default": 0, "description": "Optional initial long-poll wait in seconds (0..25). Wakes immediately on job completion."},
+                "compact": {"type": "boolean", "default": False, "description": "When true and the job completes during wait_sec, distill verbose test/build logs into a compact high-signal summary."},
+                "max_compact_chars": {"type": "integer", "minimum": 300, "maximum": 16000, "default": 4000},
             },
             "required": ["tool"],
             "additionalProperties": False,
@@ -590,7 +602,7 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "job_status",
-        "description": "Poll live streaming status and redacted stdout/stderr of an asynchronous background job. Set wait_sec (up to 25) to long-poll and wake immediately when the job finishes instead of sleeping in shell_exec; pass stdout_offset/stderr_offset for incremental delta logs.",
+        "description": "Poll live streaming status and redacted stdout/stderr of an asynchronous background job. Set wait_sec (up to 25) to long-poll and wake immediately when the job finishes instead of sleeping in shell_exec; pass stdout_offset/stderr_offset for incremental delta logs or compact=true on completed test runs.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -599,6 +611,8 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "wait_sec": {"type": "number", "minimum": 0, "maximum": 25, "default": 0, "description": "Optional long-poll wait in seconds (0..25). Wakes immediately as soon as the job reaches a terminal state."},
                 "stdout_offset": {"type": "integer", "minimum": 0, "description": "Optional character offset to fetch only new stdout delta since the previous poll."},
                 "stderr_offset": {"type": "integer", "minimum": 0, "description": "Optional character offset to fetch only new stderr delta since the previous poll."},
+                "compact": {"type": "boolean", "default": False, "description": "When true on a finished job (without offsets), return a compacted high-signal summary of test/build logs."},
+                "max_compact_chars": {"type": "integer", "minimum": 300, "maximum": 16000, "default": 4000},
             },
             "required": ["job_id"],
             "additionalProperties": False,
@@ -1156,6 +1170,10 @@ def build_mcp_and_oauth_routes(
                     qp["stdout_offset"] = arguments["stdout_offset"]
                 if "stderr_offset" in arguments:
                     qp["stderr_offset"] = arguments["stderr_offset"]
+                if "compact" in arguments:
+                    qp["compact"] = "1" if arguments["compact"] else "0"
+                if "max_compact_chars" in arguments:
+                    qp["max_compact_chars"] = arguments["max_compact_chars"]
                 st, data = await _dispatch_internal(orig_request, "jobs_get", "GET", f"/jobs/{jid}", path_params={"job_id": jid}, query_params=qp)
         elif name == "job_list":
             qp = {"limit": arguments["limit"]} if "limit" in arguments else {}
@@ -1345,9 +1363,10 @@ def build_mcp_and_oauth_routes(
             parts.append("Running in READ-ONLY audit mode (file writes, shell, and desktop handoff disabled).")
         else:
             parts.append(
-                "Edit with files_patch (single or atomic multi-file up to 20 files), files_write (<=2 MiB), files_move, or files_delete; "
+                "Edit with files_patch (single or atomic multi-file up to 20 files; pass verify='pytest ...' + optional rollback_on_fail=true to edit and test in 1 turn), "
+                "files_write (<=2 MiB), files_move, or files_delete; "
                 "roll back any edit atomically with checkpoints_manage(action='list'|'diff'|'restore'); "
-                "probe dev servers with local_http_check; run <=30s tools via exec_tool and long commands via job_submit(wait_sec=25) + job_status(wait_sec=25, stdout_offset=...)."
+                "probe dev servers with local_http_check; run <=30s tools via exec_tool(compact=true) and long commands via job_submit(wait_sec=25, compact=true) + job_status(wait_sec=25, stdout_offset=...)."
             )
             if st.get("is_broad_workspace"):
                 parts.append(
@@ -1565,6 +1584,110 @@ def build_mcp_and_oauth_routes(
             return JSONResponse(responses, status_code=200, headers=out_headers)
 
         method_name = payload.get("method", "unknown") if isinstance(payload, dict) else "invalid"
+
+        # Streamable HTTP (MCP 2025-11-25) notifications/progress heartbeat streaming:
+        # Activated strictly when the client supplies params._meta.progressToken on a single
+        # tools/call request AND accepts text/event-stream (zero change for plain JSON callers).
+        progress_token: str | int | None = None
+        if (
+            isinstance(payload, dict)
+            and method_name == "tools/call"
+            and "id" in payload
+            and isinstance(payload.get("params"), dict)
+        ):
+            meta_obj = payload["params"].get("_meta")
+            if isinstance(meta_obj, dict):
+                raw_pt = meta_obj.get("progressToken")
+                if isinstance(raw_pt, int) and not isinstance(raw_pt, bool):
+                    progress_token = raw_pt
+                elif isinstance(raw_pt, str) and 1 <= len(raw_pt.strip()) <= 128:
+                    progress_token = raw_pt.strip()
+
+        accept_hdr = (request.headers.get("accept") or "").lower()
+        wants_sse = "text/event-stream" in accept_hdr
+        if progress_token is not None and wants_sse:
+            tool_label = str((payload.get("params") or {}).get("name") or "tool")[:64]
+            if existing_sid:
+                out_headers["Mcp-Session-Id"] = existing_sid
+            out_headers["MCP-Protocol-Version"] = _resolve_protocol_version_header(request, None)
+            out_headers["X-Accel-Buffering"] = "no"
+            out_headers["Connection"] = "keep-alive"
+
+            raw_interval = (request.headers.get("x-gembridge-progress-interval") or "").strip()
+            try:
+                interval_s = max(0.05, min(10.0, float(raw_interval))) if raw_interval else 3.0
+            except ValueError:
+                interval_s = 3.0
+
+            async def _sse_progress_stream():
+                task = asyncio.create_task(_handle_jsonrpc_message(request, payload))
+                step = 0
+                try:
+                    while not task.done():
+                        if shutdown_event is not None and shutdown_event.is_set():
+                            task.cancel()
+                            break
+                        done_set, _ = await asyncio.wait({task}, timeout=interval_s)
+                        if done_set:
+                            break
+                        if await request.is_disconnected():
+                            task.cancel()
+                            break
+                        step += 1
+                        elapsed_s = round(time.monotonic() - t0, 1)
+                        note = {
+                            "jsonrpc": "2.0",
+                            "method": "notifications/progress",
+                            "params": {
+                                "progressToken": progress_token,
+                                "progress": step,
+                                "message": f"Running {tool_label} ({elapsed_s}s elapsed)...",
+                            },
+                        }
+                        yield f"event: message\ndata: {_compact_json(note)}\n\n"
+
+                    if task.cancelled():
+                        return
+                    try:
+                        resp_obj_s, _new_sid_s, _neg_ver_s = await task
+                    except asyncio.CancelledError:
+                        return
+                    except Exception as exc:
+                        log.exception("Unhandled error in streaming MCP request method=%s", method_name)
+                        audit_event(ip, "POST", "/mcp", 500, {"method": str(method_name)[:64], "stream": True, "error": type(exc).__name__})
+                        err_frame = {
+                            "jsonrpc": "2.0",
+                            "id": payload.get("id"),
+                            "error": {"code": -32603, "message": f"Internal MCP error: {type(exc).__name__}"},
+                        }
+                        yield f"event: message\ndata: {_compact_json(err_frame)}\n\n"
+                        return
+
+                    elapsed_ms_s = int((time.monotonic() - t0) * 1000)
+                    audit_event(
+                        ip,
+                        "POST",
+                        "/mcp",
+                        200,
+                        {"method": str(method_name)[:64], "tool": tool_label, "stream": True, "progress_ticks": step, "elapsed_ms": elapsed_ms_s},
+                    )
+                    if resp_obj_s is not None:
+                        yield f"event: message\ndata: {_compact_json(resp_obj_s)}\n\n"
+                finally:
+                    if not task.done():
+                        task.cancel()
+                        try:
+                            await task
+                        except BaseException:
+                            pass
+
+            return StreamingResponse(
+                _sse_progress_stream(),
+                status_code=200,
+                headers=out_headers,
+                media_type="text/event-stream",
+            )
+
         try:
             resp_obj, new_sid, neg_ver = await _handle_jsonrpc_message(request, payload)
         except Exception as exc:

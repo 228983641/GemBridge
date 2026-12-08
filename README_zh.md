@@ -16,8 +16,8 @@ GemBridge 是一个本地远程 MCP 服务器（`/mcp`，支持 OAuth 2.1 与 Be
 
 ## 主要能力
 
-- **原生远程 MCP（`/mcp`）**：内置 MCP Streamable HTTP（`2025-11-25`）、OAuth 2.1（PKCE S256、动态客户端注册、2 分钟一次性配对码、Refresh Token 家族吊销）以及静态 Bearer 鉴权。
-- **面向云端网页的交互提速**：内置批量检索（`files_search_batch`，单次并发 1 到 8 个 search/glob/outline 查询）、单轮环境定向（`workspace_spec(include=["tree", "git", "runtime", "ports", "hub"])`）、事件驱动智能长等待（`job_submit`/`job_status`/`proc_manage` 最长 25 秒阻塞等待与增量日志游标），并自动拦截无意义的纯 `sleep` 空等命令。
+- **原生远程 MCP（`/mcp`）**：内置 MCP Streamable HTTP（`2025-11-25`，支持带 `progressToken` 的 `notifications/progress` SSE 进度保活流）、OAuth 2.1（PKCE S256、动态客户端注册、2 分钟一次性配对码、Refresh Token 家族吊销）以及静态 Bearer 鉴权。
+- **面向云端网页的交互提速**：支持单轮改代码 + 内联测试验证 + 失败自动回滚（`files_patch(..., verify="pytest ...", rollback_on_fail=true)`）、框架感知测试/构建日志智能压缩（`compact=true`）、批量检索（`files_search_batch`，单次并发 1 到 8 个 search/glob/outline 查询）、单轮环境定向（`workspace_spec(include=["tree", "git", "runtime", "ports", "hub"])`）、事件驱动智能长等待（`job_submit`/`job_status`/`proc_manage` 最长 25 秒阻塞等待与增量日志游标），并自动拦截无意义的纯 `sleep` 空等命令。
 - **本机控制面板（`/ui`）**：仅限本机回环访问（`http://127.0.0.1:8787/ui`，任何公网代理请求一律返回 `404`），支持可视化切换工作区、热切权限档位、签发 2 分钟配对码、管理扩展目录、查看后台进程和回滚文件改动。
 - **本地 MCP 聚合**：支持扫描并导入 Claude Desktop、Claude Code、Cursor、Antigravity、Gemini CLI、VS Code、Windsurf 与 Codex CLI 中已有的 `stdio` MCP 服务，提供一键桌面/浏览器预设（`chrome-devtools` 自动探测 `127.0.0.1:9222` CDP、`playwright`、`context7`、`memory`、`sequential-thinking`），支持 `直出`/`目录` 分流及 48 KB 输出预算截断。
 - **自动快照与边界隔离**：每次文件修改前自动留存快照并支持查看 Diff 与回滚；默认隔离 `.env`、`.ssh`、私钥证书、系统核心目录与 `~/.local-agent-gateway`，并对工具输出自动脱敏。

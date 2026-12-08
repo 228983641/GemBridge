@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-08
+
+### Added
+- **Atomic edit + inline verify + optional auto-rollback (`files_patch` / `files_patch_multi`)**: Added optional `verify` (string command or structured `{tool, args, cwd}`), `verify_cwd`, `verify_timeout_sec`, `rollback_on_fail`, `compact` (default `true`), and `max_verify_chars` parameters to `POST /v1/files/patch`, `POST /v1/files/patch_multi`, and MCP `files_patch`. Pre-validates `verify`, `verify_cwd` jail, `:ro` mount guard, and pure-sleep rejection before mutating any file; supports both Power mode shell commands and safe Standard mode allowlist mapping (`pytest`, `python -m py_compile|unittest|ruff|mypy`, `go test`, `cargo check`, `npm`/`bun`, `git`), and atomically restores the pre-patch checkpoint via `restore_checkpoint` when `rollback_on_fail=true` and verification fails or times out.
+- **Framework-aware smart log compaction (`gateway/verify_and_compact.py`)**: Zero-dependency output compactor supporting `pytest`, `unittest`, `go test`, `cargo`, `tsc`/`npm`/`bun`, and generic CLI logs, stripping noisy progress boilerplate and third-party site-packages frames while retaining failure assertions and summaries. Enabled by default for inline `files_patch(verify=...)` and opt-in (`compact=true`, `max_compact_chars`) on `POST /v1/exec`, `POST /jobs` (`wait_sec > 0`), `GET /jobs/{job_id}`, and MCP `exec_tool` / `job_submit` / `job_status`.
+- **MCP `2025-11-25` Streamable HTTP `notifications/progress` heartbeats**: `POST /mcp` streams periodic `notifications/progress` SSE keepalive frames (`X-Accel-Buffering: no`) when a single `tools/call` supplies `params._meta.progressToken` and `Accept` includes `text/event-stream`, preventing proxy/client timeouts during long tool runs while keeping plain JSON callers unchanged.
+- **New test coverage**: Added `tests/test_v080_verify_compact_progress.py` covering multi-framework log compaction, single- and multi-file inline verification with atomic rollback, Standard-mode allowlist mapping and pre-validation safety (`403`/`400`), `exec`/`jobs` compaction flags, and Streamable HTTP `notifications/progress` SSE streaming.
+
 ## [0.7.1] - 2026-12-08
 
 ### Changed
@@ -103,7 +111,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 - Initial public release of `local-agent-gateway-kit`: loopback Starlette/Uvicorn REST task gateway (`/v1/*`, `/jobs`), `session_sync.py` SQLite WAL handoff (`ACTIVE_SESSIONS.md`), `wt.py` worktree manager, `init.py` setup script, Windows/Linux CI, SVG architecture diagram, and English/Chinese READMEs.
 
-[Unreleased]: https://github.com/mingzi206-gh/GemBridge/compare/v0.7.1...HEAD
+[Unreleased]: https://github.com/mingzi206-gh/GemBridge/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/mingzi206-gh/GemBridge/compare/v0.7.1...v0.8.0
 [0.7.1]: https://github.com/mingzi206-gh/GemBridge/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/mingzi206-gh/GemBridge/compare/v0.6.2...v0.7.0
 [0.6.2]: https://github.com/mingzi206-gh/GemBridge/compare/v0.6.1...v0.6.2

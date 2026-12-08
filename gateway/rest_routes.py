@@ -74,6 +74,12 @@ from .jobs_store import (
     _run_job_worker,
     _wait_for_job_done,
 )
+from .verify_and_compact import (
+    MAX_COMPACT_OUTPUT_CHARS,
+    compact_command_output,
+    run_inline_verify,
+    validate_verify_spec,
+)
 from .security import (
     BodyTooLargeError,
     GatewayPermissionError,
@@ -894,6 +900,94 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
         except Exception as e:
             return _error_json(ctx, 400, str(e))
 
+    def _parse_bool_flag(raw: Any, default: bool = False) -> bool:
+        if raw is None:
+            return default
+        if isinstance(raw, bool):
+            return raw
+        return str(raw).strip().lower() in ("1", "true", "yes", "on")
+
+    def _prevalidate_patch_verify(body: dict[str, Any]) -> tuple[dict[str, Any] | None, bool, bool, int]:
+        raw_verify = body.get("verify")
+        if raw_verify is None or (isinstance(raw_verify, str) and not raw_verify.strip()):
+            return None, False, True, MAX_COMPACT_OUTPUT_CHARS
+        v_cwd = str(body.get("verify_cwd", ".") or ".")
+        v_timeout = int(body.get("verify_timeout_sec", 20) or 20)
+        rollback_on_fail = _parse_bool_flag(body.get("rollback_on_fail"), False)
+        compact_flag = _parse_bool_flag(body.get("compact"), True)
+        max_v_chars = max(300, min(16000, int(body.get("max_verify_chars", MAX_COMPACT_OUTPUT_CHARS) or MAX_COMPACT_OUTPUT_CHARS)))
+        spec = validate_verify_spec(ctx, raw_verify, verify_cwd=v_cwd, verify_timeout_sec=v_timeout)
+        return spec, rollback_on_fail, compact_flag, max_v_chars
+
+    async def _finalize_patch_with_verify(
+        ip: str,
+        endpoint: str,
+        resp: JSONResponse,
+        verify_spec: dict[str, Any] | None,
+        rollback_on_fail: bool,
+        compact_flag: bool,
+        max_v_chars: int,
+    ) -> JSONResponse:
+        if verify_spec is None or resp.status_code >= 400:
+            return resp
+        payload = json.loads(resp.body.decode("utf-8"))
+        if not payload.get("ok"):
+            return resp
+        verify_res = await run_inline_verify(
+            ctx,
+            verify_spec,
+            compact=compact_flag,
+            max_verify_chars=max_v_chars,
+        )
+        cp_id = payload.get("checkpoint_id")
+        payload["verify"] = verify_res
+        if verify_res["ok"]:
+            payload["rolled_back"] = False
+            audit_event(
+                ctx,
+                ip,
+                "POST",
+                endpoint,
+                200,
+                {"verify_tool": verify_res["tool"], "verify_rc": 0, "elapsed_s": verify_res["elapsed_sec"]},
+            )
+            return JSONResponse(payload, status_code=200)
+
+        rolled_back = False
+        rollback_error = ""
+        if rollback_on_fail and cp_id:
+            try:
+                await asyncio.to_thread(ctx.checkpoints.restore_checkpoint, str(cp_id))
+                rolled_back = True
+            except Exception as rb_exc:
+                rollback_error = ctx.redact(str(rb_exc))
+        payload["ok"] = False
+        payload["patch_applied"] = not rolled_back
+        payload["rolled_back"] = rolled_back
+        if rollback_error:
+            payload["rollback_error"] = rollback_error
+        if rolled_back:
+            payload["hint"] = f"Inline verify failed (exit_code={verify_res['exit_code']}); patch was atomically rolled back via checkpoint {cp_id}."
+        elif cp_id:
+            payload["hint"] = (
+                f"Patch applied (checkpoint_id={cp_id}) but inline verify failed (exit_code={verify_res['exit_code']}); "
+                f"fix or call checkpoints_manage(action='restore', cp_id='{cp_id}') to revert."
+            )
+        audit_event(
+            ctx,
+            ip,
+            "POST",
+            endpoint,
+            200,
+            {
+                "verify_tool": verify_res["tool"],
+                "verify_rc": verify_res["exit_code"],
+                "rolled_back": rolled_back,
+                "elapsed_s": verify_res["elapsed_sec"],
+            },
+        )
+        return JSONResponse(payload, status_code=200)
+
     async def handle_files_patch_multi(request: Request) -> JSONResponse:
         ok, err = await _check_auth_async(ctx, request)
         if not ok:
@@ -905,7 +999,11 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
             return w_err
         try:
             body = await _read_json_body(request, max_bytes=ctx.max_request_body_bytes)
-            return await _execute_multi_file_patch(ctx, ip, "/v1/files/patch_multi", body.get("files"))
+            verify_spec, rollback_on_fail, compact_flag, max_v_chars = _prevalidate_patch_verify(body)
+            resp = await _execute_multi_file_patch(ctx, ip, "/v1/files/patch_multi", body.get("files"))
+            return await _finalize_patch_with_verify(
+                ip, "/v1/files/patch_multi", resp, verify_spec, rollback_on_fail, compact_flag, max_v_chars
+            )
         except _PatchPlanError as e:
             return _error_json(ctx, e.status, str(e), hint=e.hint)
         except BodyTooLargeError as e:
@@ -929,13 +1027,17 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
             return w_err
         try:
             body = await _read_json_body(request, max_bytes=ctx.max_request_body_bytes)
+            verify_spec, rollback_on_fail, compact_flag, max_v_chars = _prevalidate_patch_verify(body)
             if "files" in body and body.get("files") is not None:
-                return await _execute_multi_file_patch(ctx, ip, "/v1/files/patch", body.get("files"))
+                resp = await _execute_multi_file_patch(ctx, ip, "/v1/files/patch", body.get("files"))
+                return await _finalize_patch_with_verify(
+                    ip, "/v1/files/patch", resp, verify_spec, rollback_on_fail, compact_flag, max_v_chars
+                )
             plan = await asyncio.to_thread(_plan_single_file_patch, ctx, str(body.get("path", "")), body.get("edits"))
             cp_id = await asyncio.to_thread(_safe_create_checkpoint, ctx, "files_patch", [(plan["resolved"], plan["rel"])])
             await asyncio.to_thread(_atomic_write_bytes, plan["resolved"], plan["out_bytes"])
             audit_event(ctx, ip, "POST", "/v1/files/patch", 200, {"path": plan["rel"], "edits": plan["edits_applied"]})
-            return JSONResponse(
+            base_resp = JSONResponse(
                 {
                     "ok": True,
                     "path": plan["rel"],
@@ -945,6 +1047,9 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
                     "encoding": plan["encoding"],
                     "checkpoint_id": cp_id,
                 }
+            )
+            return await _finalize_patch_with_verify(
+                ip, "/v1/files/patch", base_resp, verify_spec, rollback_on_fail, compact_flag, max_v_chars
             )
         except _PatchPlanError as e:
             return _error_json(ctx, e.status, str(e), hint=e.hint)
@@ -1416,6 +1521,26 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
             elapsed = round(time.monotonic() - t0, 2)
             out_s, tr1 = _format_proc_output(ctx, out_b)
             err_s, tr2 = _format_proc_output(ctx, err_b)
+            compact_flag = _parse_bool_flag(body.get("compact"), False)
+            exec_resp: dict[str, Any] = {
+                "ok": rc == 0,
+                "tool": tool,
+                "cwd": rel_eff,
+                "exit_code": rc,
+                "elapsed_sec": elapsed,
+                "truncated": bool(tr1 or tr2),
+                "stdout": out_s,
+                "stderr": err_s,
+            }
+            if compact_flag:
+                max_c = max(300, min(16000, int(body.get("max_compact_chars", MAX_COMPACT_OUTPUT_CHARS) or MAX_COMPACT_OUTPUT_CHARS)))
+                comp = compact_command_output(out_s, err_s, tool=tool, exit_code=rc, max_chars=max_c)
+                exec_resp["stdout"] = comp["summary"]
+                exec_resp["stderr"] = ""
+                exec_resp["compacted"] = comp["compacted"]
+                exec_resp["framework"] = comp["framework"]
+                exec_resp["saved_pct"] = comp["saved_pct"]
+                exec_resp["original_chars"] = comp["original_chars"]
             audit_event(
                 ctx,
                 ip,
@@ -1424,18 +1549,7 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
                 200,
                 {"tool": tool, "cwd": rel_eff, "args": _sanitize_args_for_audit(ctx, args), "rc": rc, "elapsed_s": elapsed},
             )
-            return JSONResponse(
-                {
-                    "ok": rc == 0,
-                    "tool": tool,
-                    "cwd": rel_eff,
-                    "exit_code": rc,
-                    "elapsed_sec": elapsed,
-                    "truncated": bool(tr1 or tr2),
-                    "stdout": out_s,
-                    "stderr": err_s,
-                }
-            )
+            return JSONResponse(exec_resp)
         except BodyTooLargeError as e:
             return _error_json(ctx, 413, str(e), hint=f"Keep request JSON body under {ctx.max_request_body_bytes // (1024 * 1024)} MiB.")
         except subprocess.TimeoutExpired as exc:
@@ -1552,6 +1666,21 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
                     if row.get("started_at"):
                         row["elapsed_sec"] = round((row["finished_at"] or time.time()) - row["started_at"], 2)
                     done = row["status"] not in ("queued", "running")
+                    if done and _parse_bool_flag(body.get("compact"), False):
+                        max_c = max(300, min(16000, int(body.get("max_compact_chars", MAX_COMPACT_OUTPUT_CHARS) or MAX_COMPACT_OUTPUT_CHARS)))
+                        comp = compact_command_output(
+                            out_s_val,
+                            err_s_val,
+                            tool=str(row.get("tool") or tool),
+                            exit_code=int(row.get("exit_code") if row.get("exit_code") is not None else 0),
+                            max_chars=max_c,
+                        )
+                        row["stdout"] = comp["summary"]
+                        row["stderr"] = ""
+                        row["compacted"] = comp["compacted"]
+                        row["framework"] = comp["framework"]
+                        row["saved_pct"] = comp["saved_pct"]
+                        row["original_chars"] = comp["original_chars"]
                     resp_payload: dict[str, Any] = {
                         "ok": True,
                         "job_id": job_id,
@@ -1674,6 +1803,26 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
         row["stderr_next_offset"] = err_total
         if row["started_at"]:
             row["elapsed_sec"] = round((row["finished_at"] or time.time()) - row["started_at"], 2)
+        compact_q = _parse_bool_flag(request.query_params.get("compact"), False)
+        if compact_q and row["status"] not in ("queued", "running") and stdout_offset is None and stderr_offset is None:
+            max_c_raw = request.query_params.get("max_compact_chars", "").strip()
+            try:
+                max_c = max(300, min(16000, int(max_c_raw))) if max_c_raw else MAX_COMPACT_OUTPUT_CHARS
+            except ValueError:
+                max_c = MAX_COMPACT_OUTPUT_CHARS
+            comp = compact_command_output(
+                str(row.get("stdout") or ""),
+                str(row.get("stderr") or ""),
+                tool=str(row.get("tool") or ""),
+                exit_code=int(row.get("exit_code") if row.get("exit_code") is not None else 0),
+                max_chars=max_c,
+            )
+            row["stdout"] = comp["summary"]
+            row["stderr"] = ""
+            row["compacted"] = comp["compacted"]
+            row["framework"] = comp["framework"]
+            row["saved_pct"] = comp["saved_pct"]
+            row["original_chars"] = comp["original_chars"]
         return JSONResponse({"ok": True, "job": row})
 
     async def handle_jobs_cancel(request: Request) -> JSONResponse:
