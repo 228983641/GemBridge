@@ -31,10 +31,13 @@ import urllib.error
 import urllib.request
 
 SCRIPT_DIR = Path(__file__).resolve().parent
-if str(SCRIPT_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPT_DIR))
-
-import config as cfg  # noqa: E402
+if __package__ in (None, ""):
+    _repo_root = str(SCRIPT_DIR.parent)
+    if _repo_root not in sys.path:
+        sys.path.insert(0, _repo_root)
+    from gateway import config as cfg
+else:
+    from . import config as cfg
 
 IS_WIN = sys.platform == "win32"
 STDERR_MAX_BYTES = 2 * 1024 * 1024

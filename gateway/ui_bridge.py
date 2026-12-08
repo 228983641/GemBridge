@@ -1,0 +1,766 @@
+#!/usr/bin/env python3
+"""
+Loopback Local UI control bridge (`build_ui_bridge(ctx)`) for Task-Gateway.
+
+Connects `local_ui.build_local_ui_routes(...)` and extra `/_local/api/*` control
+endpoints (`runtime-url`, `oauth/pairing-code`, `hub/presets`, `hub/preset`) strictly
+to a single `GatewayContext` with per-instance CSRF token isolation.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hmac
+import inspect
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import sys
+import threading
+import time
+from typing import Any
+
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response
+from starlette.routing import Route
+
+from . import config as cfg
+from . import local_ui
+from . import mcp_server
+from .context import GatewayContext
+from .exec_policy import _find_rg_exec
+from .file_ops import _get_shell_dialect, _spec_collect_hub
+from .jobs_store import _cancel_job_by_id, _db_exec, _ui_get_job_output
+from .security import (
+    DENIED_DIR_NAMES,
+    _extract_bearer_token,
+    _is_os_protected_system_path,
+    _read_json_body,
+    _read_recent_audit_events,
+    audit_event,
+)
+
+_LOCAL_NO_STORE = {"Cache-Control": "no-store"}
+
+
+def _validate_candidate_root_dir(
+    ctx: GatewayContext,
+    raw_dir: str,
+    label: str,
+    *,
+    allow_broad_roots: bool = False,
+) -> Path:
+    if not isinstance(raw_dir, str) or not raw_dir.strip():
+        raise ValueError(f"{label} must be a non-empty directory path")
+    if any(ch in raw_dir for ch in ("\x00", "\r", "\n")):
+        raise ValueError(f"{label} must not contain control characters")
+    cleaned = raw_dir.strip()
+    if os.name == "nt" and len(cleaned) == 2 and cleaned[0].isalpha() and cleaned[1] == ":":
+        cleaned += "\\"
+    cand = Path(cleaned).expanduser()
+    if cand != cand.parent and cfg.is_link_or_junction(cand):
+        raise ValueError(f"Refusing symlink or junction for {label}: {raw_dir}")
+    try:
+        resolved = cand.resolve(strict=True)
+    except OSError as exc:
+        raise ValueError(f"{label} does not exist: {raw_dir}") from exc
+    if not resolved.is_dir():
+        raise ValueError(f"{label} is not a directory: {raw_dir}")
+    if _is_os_protected_system_path(resolved):
+        raise ValueError(f"Refusing protected OS system directory for {label}: {resolved}")
+    if not allow_broad_roots:
+        if resolved == resolved.parent or resolved == Path.home().resolve():
+            raise ValueError(
+                f"Refusing filesystem root or user home directory for {label}: {resolved} "
+                "(enable 'Allow Drive / Full-PC Roots' in /ui first)"
+            )
+        if cfg._paths_same_or_inside(resolved, ctx.home_dir) or cfg._paths_same_or_inside(ctx.home_dir, resolved):
+            raise ValueError(f"Refusing control-plane overlap for {label}: {resolved}")
+    else:
+        if cfg._paths_same_or_inside(resolved, ctx.home_dir):
+            raise ValueError(f"Refusing gateway control directory for {label}: {resolved}")
+    return resolved
+
+
+def _is_broad_or_disallowed_mount_path(ctx: GatewayContext, path: Path) -> bool:
+    return (
+        cfg.is_broad_root_dir(path)
+        or _is_os_protected_system_path(path)
+        or cfg._paths_same_or_inside(path, ctx.home_dir)
+        or cfg._paths_same_or_inside(ctx.home_dir, path)
+    )
+
+
+def _ui_update_config(ctx: GatewayContext, payload: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(payload, dict):
+        raise ValueError("Config payload must be an object")
+
+    with ctx.ui_config_lock:
+        snap = ctx.runtime.snapshot()
+        env_updates: dict[str, str | None] = {}
+        new_ws: Path | None = None
+        new_mounts: list[dict[str, Any]] | None = None
+        new_profile: str | None = None
+        new_broad: bool | None = None
+        new_desktop_handoff: bool | None = None
+        new_clipboard_read: bool | None = None
+        new_public_url: str | None = None
+        new_token: str | None = None
+        new_setup_req: bool | None = None
+
+        if "allow_broad_roots" in payload and payload["allow_broad_roots"] is not None:
+            new_broad = bool(payload["allow_broad_roots"])
+            env_updates["TASK_GATEWAY_ALLOW_BROAD_ROOTS"] = "1" if new_broad else "0"
+
+        if "allow_desktop_handoff" in payload and payload["allow_desktop_handoff"] is not None:
+            new_desktop_handoff = bool(payload["allow_desktop_handoff"])
+            env_updates["TASK_GATEWAY_ALLOW_DESKTOP_HANDOFF"] = "1" if new_desktop_handoff else "0"
+
+        if "allow_clipboard_read" in payload and payload["allow_clipboard_read"] is not None:
+            new_clipboard_read = bool(payload["allow_clipboard_read"])
+            env_updates["TASK_GATEWAY_ALLOW_CLIPBOARD_READ"] = "1" if new_clipboard_read else "0"
+
+        eff_broad = bool(snap.get("allow_broad_roots", False)) if new_broad is None else new_broad
+
+        if "workspace_root" in payload and payload["workspace_root"] is not None:
+            new_ws = _validate_candidate_root_dir(
+                ctx, str(payload["workspace_root"]), "workspace_root", allow_broad_roots=eff_broad
+            )
+            env_updates["TASK_GATEWAY_WORKSPACE_ROOT"] = str(new_ws)
+
+        if bool(payload.get("mount_all_drives", False)):
+            if not eff_broad:
+                raise ValueError("Enable 'Allow Drive / Full-PC Roots' before mounting all system drives")
+            cur_ws = new_ws or snap["workspace_root"]
+            merged: list[dict[str, Any]] = list(snap["extra_mounts"])
+            existing_paths = {os.path.normcase(str(m["path"])) for m in merged}
+            existing_paths.add(os.path.normcase(str(cur_ws)))
+            existing_aliases = {str(m["alias"]).lower() for m in merged}
+            for dm in cfg.list_system_drive_mounts():
+                p_norm = os.path.normcase(str(dm["path"]))
+                if p_norm in existing_paths:
+                    continue
+                al = str(dm["alias"]).lower()
+                if al in existing_aliases:
+                    continue
+                merged.append(dm)
+                existing_paths.add(p_norm)
+                existing_aliases.add(al)
+            new_mounts = merged[:32]
+            env_updates["TASK_GATEWAY_EXTRA_ROOTS"] = cfg.format_extra_mounts(new_mounts)
+
+        if "extra_mounts" in payload and payload["extra_mounts"] is not None:
+            raw_mounts = payload["extra_mounts"]
+            if not isinstance(raw_mounts, list):
+                raise ValueError("'extra_mounts' must be a list")
+            if len(raw_mounts) > 32:
+                raise ValueError("Too many extra mounts (max 32)")
+            parsed_mounts: list[dict[str, Any]] = []
+            seen_aliases: set[str] = set()
+            for idx, item in enumerate(raw_mounts):
+                if not isinstance(item, dict):
+                    raise ValueError(f"extra_mounts[{idx}] must be an object")
+                alias = str(item.get("alias") or "").strip().lower()
+                if not alias or not cfg._EXTRA_ROOT_ALIAS_RE.fullmatch(alias):
+                    raise ValueError(f"Invalid mount alias: {alias!r}")
+                if alias in seen_aliases:
+                    raise ValueError(f"Duplicate mount alias: {alias!r}")
+                seen_aliases.add(alias)
+                mode = str(item.get("mode") or "rw").strip().lower()
+                if mode not in ("rw", "ro"):
+                    raise ValueError(f"Invalid mount mode for @{alias}: {mode!r} (expected 'rw' or 'ro')")
+                m_path = _validate_candidate_root_dir(
+                    ctx, str(item.get("path") or ""), f"mount @{alias}", allow_broad_roots=eff_broad
+                )
+                parsed_mounts.append({"alias": alias, "path": m_path, "mode": mode})
+            new_mounts = parsed_mounts
+            env_updates["TASK_GATEWAY_EXTRA_ROOTS"] = cfg.format_extra_mounts(parsed_mounts)
+
+        # When allow_broad_roots is disabled, reject broad workspace_root and prune any broad extra_mounts.
+        if new_broad is False:
+            cur_ws = new_ws or snap["workspace_root"]
+            if _is_broad_or_disallowed_mount_path(ctx, cur_ws):
+                raise ValueError(
+                    f"Cannot disable allow_broad_roots while workspace_root ({cur_ws}) is a filesystem root, "
+                    "user home, or control-plane ancestor; switch workspace_root to a project folder first."
+                )
+            cur_mounts = new_mounts if new_mounts is not None else list(snap["extra_mounts"])
+            kept_mounts = [m for m in cur_mounts if not _is_broad_or_disallowed_mount_path(ctx, m["path"])]
+            if len(kept_mounts) != len(cur_mounts):
+                new_mounts = kept_mounts
+                env_updates["TASK_GATEWAY_EXTRA_ROOTS"] = cfg.format_extra_mounts(kept_mounts)
+
+        if "security_profile" in payload and payload["security_profile"] is not None:
+            prof = str(payload["security_profile"]).strip().lower()
+            if prof in ("read_only", "read-only"):
+                prof = "readonly"
+            if prof not in ("power", "standard", "readonly"):
+                raise ValueError(f"Invalid security_profile: {prof!r} (expected 'power', 'standard', or 'readonly')")
+            new_profile = prof
+            env_updates["TASK_GATEWAY_SECURITY_PROFILE"] = prof
+            env_updates["TASK_GATEWAY_ALLOW_SHELL"] = "1" if prof == "power" else "0"
+            env_updates["TASK_GATEWAY_READ_ONLY"] = "1" if prof == "readonly" else "0"
+
+        if "public_url" in payload and payload["public_url"] is not None:
+            pub = str(payload["public_url"]).strip().rstrip("/")
+            if any(ch in pub for ch in ("\x00", "\r", "\n")):
+                raise ValueError("public_url must not contain control characters")
+            if pub and not pub.startswith(("https://", "http://")):
+                raise ValueError("public_url must start with https:// or http://")
+            new_public_url = pub
+            env_updates["TASK_GATEWAY_PUBLIC_URL"] = pub
+
+        complete_setup = bool(payload.get("complete_setup", False))
+        if snap["setup_required"] and (complete_setup or new_ws is not None):
+            if new_ws is None:
+                _validate_candidate_root_dir(
+                    ctx, str(snap["workspace_root"]), "workspace_root", allow_broad_roots=eff_broad
+                )
+                env_updates.setdefault("TASK_GATEWAY_WORKSPACE_ROOT", str(snap["workspace_root"]))
+            if not snap["api_token"]:
+                new_token = secrets.token_hex(32)
+                env_updates["TASK_GATEWAY_TOKEN"] = new_token
+            if new_profile is None:
+                env_updates.setdefault("TASK_GATEWAY_SECURITY_PROFILE", snap["security_profile"])
+                env_updates.setdefault("TASK_GATEWAY_ALLOW_SHELL", "1" if snap["allow_shell"] else "0")
+                env_updates.setdefault("TASK_GATEWAY_READ_ONLY", "1" if snap["read_only"] else "0")
+            new_setup_req = False
+
+        if env_updates:
+            ctx.home_dir.mkdir(parents=True, exist_ok=True)
+            cfg.tighten_file_acl(ctx.home_dir, is_dir=True)
+            cfg.upsert_env_values(ctx.env_file, env_updates)
+
+        if new_token is not None:
+            ctx.oauth_store.set_api_token(new_token)
+
+        updated_snap, changed_tools = ctx.runtime.apply_update(
+            workspace_root=new_ws,
+            extra_mounts=new_mounts,
+            security_profile=new_profile,
+            allow_broad_roots=new_broad,
+            allow_desktop_handoff=new_desktop_handoff,
+            allow_clipboard_read=new_clipboard_read,
+            public_url=new_public_url,
+            setup_required=new_setup_req,
+            api_token=new_token,
+        )
+        if changed_tools:
+            ctx.notify_hub.notify_tools_changed()
+
+        return {
+            "ok": True,
+            "setup_required": updated_snap["setup_required"],
+            "security_profile": updated_snap["security_profile"],
+            "allow_shell": updated_snap["allow_shell"],
+            "read_only": updated_snap["read_only"],
+            "allow_broad_roots": updated_snap["allow_broad_roots"],
+            "allow_desktop_handoff": updated_snap["allow_desktop_handoff"],
+            "allow_clipboard_read": updated_snap["allow_clipboard_read"],
+            "workspace_root": str(updated_snap["workspace_root"]),
+            "extra_mounts": [
+                {"alias": m["alias"], "path": str(m["path"]), "mode": m["mode"]}
+                for m in updated_snap["extra_mounts"]
+            ],
+        }
+
+
+def _ui_browse_fs(ctx: GatewayContext, raw_path: str) -> dict[str, Any]:
+    try:
+        return cfg.browse_local_directories(
+            raw_path,
+            forbidden_dirs=(ctx.home_dir,),
+            denied_names=DENIED_DIR_NAMES,
+        )
+    except PermissionError as exc:
+        return {"ok": False, "error": str(exc), "status_code": 403}
+
+
+def _ui_write_proc(ctx: GatewayContext, proc_id: str, text: str, send_ctrl_c: bool) -> dict[str, Any]:
+    try:
+        return ctx.procs.write(proc_id, text, send_ctrl_c=send_ctrl_c)
+    except KeyError as exc:
+        return {"ok": False, "error": str(exc), "status_code": 404}
+    except RuntimeError as exc:
+        return {"ok": False, "error": str(exc), "status_code": 409}
+
+
+def _ui_stop_proc(ctx: GatewayContext, proc_id: str) -> dict[str, Any]:
+    try:
+        return ctx.procs.stop(proc_id)
+    except KeyError as exc:
+        return {"ok": False, "error": str(exc), "status_code": 404}
+
+
+def _ui_diff_checkpoint(ctx: GatewayContext, cp_id: str) -> dict[str, Any]:
+    try:
+        return ctx.checkpoints.diff_checkpoint(cp_id)
+    except FileNotFoundError as exc:
+        return {"ok": False, "error": str(exc), "status_code": 404}
+    except PermissionError as exc:
+        return {"ok": False, "error": str(exc), "status_code": 403}
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc), "status_code": 400}
+
+
+def _ui_restore_checkpoint(ctx: GatewayContext, cp_id: str) -> dict[str, Any]:
+    try:
+        return ctx.checkpoints.restore_checkpoint(cp_id)
+    except FileNotFoundError as exc:
+        return {"ok": False, "error": str(exc), "status_code": 404}
+    except PermissionError as exc:
+        return {"ok": False, "error": str(exc), "status_code": 403}
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc), "status_code": 400}
+
+
+def _ui_hub_discover(ctx: GatewayContext) -> list[dict[str, Any]]:
+    return ctx.mcp_hub.discover_local_configs()
+
+
+async def _ui_hub_import(ctx: GatewayContext, payload: dict[str, Any]) -> dict[str, Any]:
+    source_path = str(payload.get("source_path") or "").strip()
+    if not source_path:
+        raise ValueError("'source_path' is required")
+    names_raw = payload.get("names")
+    names = [str(n) for n in names_raw] if isinstance(names_raw, list) else None
+    mode = str(payload.get("mode") or "auto").strip().lower()
+    read_only = bool(payload.get("read_only", False))
+    keep_alive = bool(payload.get("keep_alive", False))
+    import_async = getattr(ctx.mcp_hub, "import_from_source_async", None)
+    if callable(import_async):
+        res = await import_async(
+            source_path,
+            names,
+            default_mode=mode,
+            default_read_only=read_only,
+            keep_alive=keep_alive,
+        )
+    else:
+        res = ctx.mcp_hub.import_from_source(
+            source_path,
+            names,
+            default_mode=mode,
+            default_read_only=read_only,
+            keep_alive=keep_alive,
+        )
+    imported_names = res.get("imported_names") or []
+    if imported_names:
+        asyncio.create_task(
+            ctx.mcp_hub.probe_servers(
+                imported_names,
+                concurrency=4,
+                auto_catalog=(mode == "auto"),
+            )
+        )
+    return res
+
+
+async def _ui_hub_batch(ctx: GatewayContext, payload: dict[str, Any]) -> dict[str, Any]:
+    action = str(payload.get("action") or "optimize_smart").strip().lower()
+    threshold = int(payload.get("threshold", 10))
+    if action == "optimize_smart":
+        return ctx.mcp_hub.optimize_modes(strategy="smart", threshold=threshold)
+    if action == "all_catalog":
+        return ctx.mcp_hub.optimize_modes(strategy="all_catalog", threshold=threshold)
+    if action == "all_direct":
+        return ctx.mcp_hub.optimize_modes(strategy="all_direct", threshold=threshold)
+    if action == "refresh_all":
+        auto_cat = bool(payload.get("auto_catalog", False))
+        return await ctx.mcp_hub.probe_servers(concurrency=4, auto_catalog=auto_cat, auto_catalog_threshold=threshold)
+    raise ValueError(f"Unsupported hub batch action: {action}")
+
+
+async def _ui_hub_upsert(ctx: GatewayContext, payload: dict[str, Any]) -> dict[str, Any]:
+    upsert_async = getattr(ctx.mcp_hub, "upsert_from_json_async", None)
+    if callable(upsert_async):
+        return await upsert_async(payload)
+    return ctx.mcp_hub.upsert_from_json(payload)
+
+
+async def _ui_hub_toggle(ctx: GatewayContext, name: str, payload: dict[str, Any]) -> dict[str, Any]:
+    try:
+        toggle_async = getattr(ctx.mcp_hub, "toggle_server_async", None)
+        if callable(toggle_async):
+            return await toggle_async(
+                name,
+                enabled=payload["enabled"] if "enabled" in payload else None,
+                mode=payload["mode"] if "mode" in payload else None,
+                read_only=payload["read_only"] if "read_only" in payload else None,
+                keep_alive=payload["keep_alive"] if "keep_alive" in payload else None,
+            )
+        return ctx.mcp_hub.toggle_server(
+            name,
+            enabled=payload["enabled"] if "enabled" in payload else None,
+            mode=payload["mode"] if "mode" in payload else None,
+            read_only=payload["read_only"] if "read_only" in payload else None,
+            keep_alive=payload["keep_alive"] if "keep_alive" in payload else None,
+        )
+    except KeyError as exc:
+        return {"ok": False, "error": str(exc), "status_code": 404}
+
+
+async def _ui_hub_refresh(ctx: GatewayContext, name: str) -> dict[str, Any]:
+    res = await ctx.mcp_hub.probe_server(name)
+    if not res.get("ok"):
+        out = dict(res)
+        err_l = str(out.get("error", "")).lower()
+        out["status_code"] = 404 if "unknown mcp server" in err_l else 502
+        return out
+    return res
+
+
+async def _ui_hub_delete(ctx: GatewayContext, name: str) -> dict[str, Any]:
+    try:
+        return await ctx.mcp_hub.delete_server(name)
+    except KeyError as exc:
+        return {"ok": False, "error": str(exc), "status_code": 404}
+
+
+def _build_local_ui_overview(ctx: GatewayContext) -> dict[str, Any]:
+    snap = ctx.runtime.snapshot()
+    eff_ro = bool(snap["read_only"])
+    eff_shell = bool(snap["allow_shell"]) and not eff_ro
+    active_search_engine = "python" if (ctx.search_engine_pref == "python" or not _find_rg_exec(ctx)) else "rg"
+    jobs = (
+        _db_exec(
+            ctx,
+            "SELECT job_id, tool, cwd, status, exit_code, stdout, stderr, created_at, started_at, finished_at, error FROM jobs ORDER BY created_at DESC LIMIT 15",
+            (),
+            fetchall=True,
+        )
+        or []
+    )
+    for j in jobs:
+        if j.get("stdout"):
+            j["stdout"] = ctx.redact(str(j["stdout"]))[-1200:]
+        if j.get("stderr"):
+            j["stderr"] = ctx.redact(str(j["stderr"]))[-800:]
+        if j.get("error"):
+            j["error"] = ctx.redact(str(j["error"]))
+    pub = str(snap["public_url"]).rstrip("/")
+    mcp_url = (
+        f"{pub}/mcp"
+        if pub.startswith(("https://", "http://")) and "YOUR-HOST" not in pub
+        else f"http://127.0.0.1:{ctx.bind_port}/mcp"
+    )
+
+    hub_raw = ctx.mcp_hub.get_ui_summary()
+    hub_servers: list[dict[str, Any]] = []
+    for srv in hub_raw.get("servers", []):
+        s_copy = dict(srv)
+        s_copy.setdefault("cached_tools", s_copy.get("tools", []))
+        hub_servers.append(s_copy)
+    hub_ui = {**hub_raw, "servers": hub_servers}
+
+    cps_ui: list[dict[str, Any]] = []
+    for cp in ctx.checkpoints.list_checkpoints(limit=30):
+        c_copy = dict(cp)
+        c_copy["restored"] = bool(c_copy.get("restored_at"))
+        cps_ui.append(c_copy)
+
+    eff_desktop = bool(snap.get("allow_desktop_handoff", False)) and not eff_ro
+    eff_clip_read = bool(snap.get("allow_clipboard_read", False)) and eff_desktop
+    try:
+        native_cnt = len(
+            mcp_server.list_effective_tool_names(
+                allow_shell=eff_shell,
+                read_only=eff_ro,
+                allow_desktop_handoff=eff_desktop,
+            )
+        )
+    except TypeError:
+        native_cnt = len(mcp_server.list_effective_tool_names(allow_shell=eff_shell, read_only=eff_ro))
+    bridged_cnt = len(ctx.mcp_hub.list_exposed_tools(read_only=eff_ro))
+
+    return {
+        "ok": True,
+        "version": mcp_server.MCP_SERVER_VERSION,
+        "port": ctx.bind_port,
+        "mcp_url": mcp_url,
+        "setup_required": bool(snap["setup_required"]),
+        "security_profile": snap["security_profile"],
+        "workspace_root": str(snap["workspace_root"]),
+        "extra_roots": {m["alias"]: str(m["path"]) for m in snap["extra_mounts"]},
+        "extra_mounts": [{"alias": m["alias"], "path": str(m["path"]), "mode": m["mode"]} for m in snap["extra_mounts"]],
+        "search_engine": active_search_engine,
+        "read_only": eff_ro,
+        "writes_paused": ctx.is_writes_paused(),
+        "allow_shell": eff_shell,
+        "allow_broad_roots": bool(snap.get("allow_broad_roots", False)),
+        "allow_desktop_handoff": bool(snap.get("allow_desktop_handoff", False)),
+        "allow_clipboard_read": bool(snap.get("allow_clipboard_read", False)),
+        "desktop_handoff_enabled": eff_desktop,
+        "clipboard_read_enabled": eff_clip_read,
+        "mcp_tools_count": native_cnt + bridged_cnt,
+        "mcp_hub": hub_ui,
+        "procs": ctx.procs.list_procs(),
+        "checkpoints": cps_ui,
+        "oauth": ctx.oauth_store.list_clients_summary(),
+        "jobs": jobs,
+        "audit": _read_recent_audit_events(ctx, 40),
+    }
+
+
+_DESKTOP_CLIS_TTL_SEC = 60.0
+_DESKTOP_CLIS_LOCK = threading.Lock()
+_DESKTOP_CLIS_CACHE: dict[str, tuple[float, list[str]]] = {}
+
+
+def _detect_desktop_clis_cached() -> list[str]:
+    path_env = os.environ.get("PATH", "")
+    now = time.monotonic()
+    with _DESKTOP_CLIS_LOCK:
+        hit = _DESKTOP_CLIS_CACHE.get(path_env)
+        if hit is not None and (now - hit[0]) < _DESKTOP_CLIS_TTL_SEC:
+            return list(hit[1])
+    found = [cli for cli in ("agent-desktop",) if shutil.which(cli)]
+    with _DESKTOP_CLIS_LOCK:
+        if len(_DESKTOP_CLIS_CACHE) >= 16:
+            _DESKTOP_CLIS_CACHE.clear()
+        _DESKTOP_CLIS_CACHE[path_env] = (time.monotonic(), list(found))
+    return found
+
+
+def _get_mcp_runtime_state(ctx: GatewayContext) -> dict[str, Any]:
+    snap = ctx.runtime.snapshot()
+    eff_ro = bool(snap["read_only"])
+    eff_shell = bool(snap["allow_shell"]) and not eff_ro
+    eff_desktop = bool(snap.get("allow_desktop_handoff", False)) and not eff_ro
+    eff_clip_read = bool(snap.get("allow_clipboard_read", False)) and eff_desktop
+    allowed = (
+        ["git", "rg", "session_sync", "wt"]
+        if eff_ro
+        else [
+            "git", "rg", "pytest", "python_check", "npm_test", "bun_test",
+            "go_test", "cargo_check", "session_sync", "wt",
+        ] + (["shell"] if eff_shell else [])
+    )
+    mount_aliases = [{"alias": m["alias"], "mode": m["mode"]} for m in snap["extra_mounts"]]
+    hub_summary = _spec_collect_hub(ctx)
+    desktop_clis = _detect_desktop_clis_cached() if eff_shell else []
+    return {
+        "workspace_root": snap["workspace_root"],
+        "public_url": snap["public_url"],
+        "allow_shell": eff_shell,
+        "read_only": eff_ro,
+        "writes_paused": ctx.is_writes_paused(),
+        "allow_desktop_handoff": eff_desktop,
+        "allow_clipboard_read": eff_clip_read,
+        "desktop_clis": desktop_clis,
+        "is_broad_workspace": cfg.is_broad_root_dir(snap["workspace_root"]),
+        "mount_aliases": mount_aliases,
+        "hub_summary": hub_summary,
+        "shell_dialect": _get_shell_dialect(ctx),
+        "os": sys.platform,
+        "allowed_tools": allowed,
+        "setup_required": bool(snap["setup_required"]),
+    }
+
+
+def _compute_live_mcp_url(ctx: GatewayContext) -> str:
+    pub = str(ctx.runtime.get_public_url() or "").strip().rstrip("/")
+    if pub.startswith(("https://", "http://")) and "YOUR-HOST" not in pub:
+        return f"{pub}/mcp"
+    return f"http://127.0.0.1:{ctx.bind_port}/mcp"
+
+
+def _guard_local_control(
+    ctx: GatewayContext,
+    request: Request,
+    *,
+    allow_bearer: bool = True,
+    allow_csrf: bool = True,
+) -> Response | None:
+    if not local_ui.is_strict_local_request(request, ctx.bind_port):
+        return Response(status_code=404)
+    if allow_bearer:
+        tok = _extract_bearer_token(request.headers.get("authorization", ""))
+        cur_tok = ctx.runtime.get_api_token()
+        if tok and cur_tok and hmac.compare_digest(tok, cur_tok):
+            return None
+    if allow_csrf and ctx.local_ui_csrf:
+        if local_ui._is_valid_local_origin(request, ctx.bind_port):
+            got = (
+                request.headers.get("x-gembridge-ui-csrf")
+                or request.headers.get("x-gembridge-csrf")
+                or ""
+            ).strip()
+            if got and hmac.compare_digest(got, ctx.local_ui_csrf):
+                return None
+    return JSONResponse(
+        {"ok": False, "error": "Unauthorized local control request (requires valid UI CSRF or Bearer token)"},
+        status_code=403,
+        headers=_LOCAL_NO_STORE,
+    )
+
+
+def _extract_local_ui_csrf(ui_routes: list[Route]) -> str:
+    """Extract the per-instance UI CSRF token from `ui_routes` closures first for multi-app isolation."""
+    for r in ui_routes:
+        ep = getattr(r, "endpoint", None)
+        if ep is None:
+            continue
+        try:
+            cv = inspect.getclosurevars(ep).nonlocals
+            if isinstance(cv.get("ui_csrf"), str) and cv["ui_csrf"]:
+                return cv["ui_csrf"]
+            guard = cv.get("_guard_local")
+            if callable(guard):
+                gcv = inspect.getclosurevars(guard).nonlocals
+                if isinstance(gcv.get("ui_csrf"), str) and gcv["ui_csrf"]:
+                    return gcv["ui_csrf"]
+        except Exception:
+            continue
+    getter = getattr(local_ui, "get_active_ui_csrf", None) or getattr(local_ui, "get_last_ui_csrf", None)
+    if callable(getter):
+        tok = str(getter() or "").strip()
+        if tok:
+            return tok
+    return ""
+
+
+def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
+    """Build `/ui` and `/_local/api/*` Starlette routes bound to `ctx`."""
+
+    local_ui_routes = local_ui.build_local_ui_routes(
+        bind_port=ctx.bind_port,
+        api_token=ctx.runtime.get_api_token,
+        get_overview=lambda: _build_local_ui_overview(ctx),
+        set_writes_paused=ctx.set_writes_paused,
+        cancel_job=lambda jid: _cancel_job_by_id(ctx, jid, "127.0.0.1"),
+        get_job_output=lambda jid: _ui_get_job_output(ctx, jid),
+        revoke_all_oauth=ctx.oauth_store.revoke_all_tokens,
+        audit_event=lambda ip, method, path, status, detail=None: audit_event(ctx, ip, method, path, status, detail),
+        update_config=lambda payload: _ui_update_config(ctx, payload),
+        browse_fs=lambda raw_path: _ui_browse_fs(ctx, raw_path),
+        write_proc=lambda pid, text, ctrl_c: _ui_write_proc(ctx, pid, text, ctrl_c),
+        stop_proc=lambda pid: _ui_stop_proc(ctx, pid),
+        diff_checkpoint=lambda cp_id: _ui_diff_checkpoint(ctx, cp_id),
+        restore_checkpoint=lambda cp_id: _ui_restore_checkpoint(ctx, cp_id),
+        hub_discover=lambda: _ui_hub_discover(ctx),
+        hub_upsert=lambda payload: _ui_hub_upsert(ctx, payload),
+        hub_import=lambda payload: _ui_hub_import(ctx, payload),
+        hub_toggle=lambda name, payload: _ui_hub_toggle(ctx, name, payload),
+        hub_refresh=lambda name: _ui_hub_refresh(ctx, name),
+        hub_delete=lambda name: _ui_hub_delete(ctx, name),
+        hub_batch=lambda payload: _ui_hub_batch(ctx, payload),
+    )
+    ctx.local_ui_csrf = _extract_local_ui_csrf(local_ui_routes)
+
+    async def handle_local_runtime_url(request: Request) -> Response:
+        blocked = _guard_local_control(ctx, request, allow_bearer=True, allow_csrf=True)
+        if blocked is not None:
+            return blocked
+        try:
+            body = await _read_json_body(request, max_bytes=16 * 1024)
+        except Exception:
+            return JSONResponse({"ok": False, "error": "Invalid JSON body"}, status_code=400, headers=_LOCAL_NO_STORE)
+        if "public_url" not in body or body["public_url"] is None:
+            return JSONResponse({"ok": False, "error": "'public_url' is required"}, status_code=400, headers=_LOCAL_NO_STORE)
+        pub = str(body.get("public_url", "")).strip().rstrip("/")
+        if any(ch in pub for ch in ("\x00", "\r", "\n")):
+            return JSONResponse({"ok": False, "error": "public_url must not contain control characters"}, status_code=400, headers=_LOCAL_NO_STORE)
+        if pub and not pub.startswith(("https://", "http://")):
+            return JSONResponse({"ok": False, "error": "public_url must start with https:// or http://"}, status_code=400, headers=_LOCAL_NO_STORE)
+        persist = bool(body.get("persist", False))
+
+        def _apply() -> None:
+            with ctx.ui_config_lock:
+                if persist:
+                    ctx.home_dir.mkdir(parents=True, exist_ok=True)
+                    cfg.tighten_file_acl(ctx.home_dir, is_dir=True)
+                    cfg.upsert_env_values(ctx.env_file, {"TASK_GATEWAY_PUBLIC_URL": pub})
+                ctx.runtime.apply_update(public_url=pub)
+
+        try:
+            await asyncio.to_thread(_apply)
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=400, headers=_LOCAL_NO_STORE)
+
+        mcp_url = _compute_live_mcp_url(ctx)
+        audit_event(ctx, "127.0.0.1", "POST", "/_local/api/runtime-url", 200, {"persist": persist, "has_url": bool(pub)})
+        return JSONResponse(
+            {"ok": True, "public_url": pub, "mcp_url": mcp_url, "persisted": persist},
+            status_code=200,
+            headers=_LOCAL_NO_STORE,
+        )
+
+    async def handle_local_pairing_code(request: Request) -> Response:
+        blocked = _guard_local_control(ctx, request, allow_bearer=True, allow_csrf=True)
+        if blocked is not None:
+            return blocked
+        ttl_sec = 120
+        raw_body = await request.body()
+        if raw_body and raw_body.strip():
+            try:
+                body = json.loads(raw_body.decode("utf-8"))
+                if isinstance(body, dict) and "ttl_sec" in body and body["ttl_sec"] is not None:
+                    ttl_sec = max(30, min(300, int(body["ttl_sec"])))
+            except Exception:
+                return JSONResponse({"ok": False, "error": "Invalid JSON body"}, status_code=400, headers=_LOCAL_NO_STORE)
+        try:
+            res = await asyncio.to_thread(ctx.oauth_store.create_pairing_code, ttl_sec=ttl_sec)
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=500, headers=_LOCAL_NO_STORE)
+        mcp_url = _compute_live_mcp_url(ctx)
+        audit_event(ctx, "127.0.0.1", "POST", "/_local/api/oauth/pairing-code", 200, {"ttl_sec": int(res.get("ttl_sec", ttl_sec))})
+        return JSONResponse(
+            {
+                "ok": True,
+                "code": res["code"],
+                "expires_at": res["expires_at"],
+                "ttl_sec": res["ttl_sec"],
+                "mcp_url": mcp_url,
+            },
+            status_code=200,
+            headers=_LOCAL_NO_STORE,
+        )
+
+    async def handle_local_hub_presets(request: Request) -> Response:
+        if not local_ui.is_strict_local_request(request, ctx.bind_port):
+            return Response(status_code=404)
+        try:
+            presets = await asyncio.to_thread(ctx.mcp_hub.list_presets)
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=500, headers=_LOCAL_NO_STORE)
+        return JSONResponse({"ok": True, "presets": presets}, status_code=200, headers=_LOCAL_NO_STORE)
+
+    async def handle_local_hub_preset(request: Request) -> Response:
+        blocked = _guard_local_control(ctx, request, allow_bearer=True, allow_csrf=True)
+        if blocked is not None:
+            return blocked
+        try:
+            body = await _read_json_body(request, max_bytes=64 * 1024)
+        except Exception:
+            return JSONResponse({"ok": False, "error": "Invalid JSON body"}, status_code=400, headers=_LOCAL_NO_STORE)
+        preset_id = str(body.get("preset_id") or body.get("id") or "").strip()
+        if not preset_id:
+            return JSONResponse({"ok": False, "error": "'preset_id' is required"}, status_code=400, headers=_LOCAL_NO_STORE)
+        overrides = body.get("overrides")
+        if overrides is not None and not isinstance(overrides, dict):
+            return JSONResponse({"ok": False, "error": "'overrides' must be an object"}, status_code=400, headers=_LOCAL_NO_STORE)
+        try:
+            cfg_obj = await asyncio.to_thread(ctx.mcp_hub.build_preset_config, preset_id, overrides=overrides)
+            res = await _ui_hub_upsert(ctx, cfg_obj)
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=400, headers=_LOCAL_NO_STORE)
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=500, headers=_LOCAL_NO_STORE)
+        if bool(body.get("probe", False)):
+            srv_name = str((res.get("server") or {}).get("name") or cfg_obj.get("name") or "").strip()
+            if srv_name:
+                asyncio.create_task(ctx.mcp_hub.probe_server(srv_name))
+        audit_event(ctx, "127.0.0.1", "POST", "/_local/api/hub/preset", 200, {"preset_id": preset_id[:64]})
+        return JSONResponse({"ok": True, "preset_id": preset_id, **res}, status_code=200, headers=_LOCAL_NO_STORE)
+
+    extra_local_routes = [
+        Route("/_local/api/runtime-url", handle_local_runtime_url, methods=["POST"]),
+        Route("/_local/api/oauth/pairing-code", handle_local_pairing_code, methods=["POST"]),
+        Route("/_local/api/hub/presets", handle_local_hub_presets, methods=["GET"]),
+        Route("/_local/api/hub/preset", handle_local_hub_preset, methods=["POST"]),
+    ]
+
+    return [*extra_local_routes, *local_ui_routes]

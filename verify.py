@@ -48,11 +48,9 @@ if hasattr(sys.stdout, "reconfigure"):
 
 REPO_ROOT = Path(__file__).resolve().parent
 GATEWAY_DIR = REPO_ROOT / "gateway"
-if str(GATEWAY_DIR) not in sys.path:
-    sys.path.insert(0, str(GATEWAY_DIR))
 
-import config as cfg  # noqa: E402
-import mcp_server  # noqa: E402
+from gateway import config as cfg
+from gateway import mcp_server
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _LOOPBACK_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))

@@ -35,24 +35,21 @@ if hasattr(sys.stderr, "reconfigure"):
 
 GATEWAY_DIR = Path(__file__).resolve().parent
 REPO_ROOT = GATEWAY_DIR.parent
-if str(GATEWAY_DIR) not in sys.path:
-    sys.path.insert(0, str(GATEWAY_DIR))
-
-try:
+if __package__ in (None, ""):
+    _repo_root_str = str(REPO_ROOT)
+    if _repo_root_str not in sys.path:
+        sys.path.insert(0, _repo_root_str)
+    from gateway import __version__ as _PKG_VERSION
+    from gateway import config as cfg
+    from gateway import doctor
+    from gateway import mcp_server
+    from gateway import service as svc
+else:
     from . import __version__ as _PKG_VERSION
     from . import config as cfg
     from . import doctor
     from . import mcp_server
     from . import service as svc
-except ImportError:
-    try:
-        from gateway import __version__ as _PKG_VERSION
-    except ImportError:
-        _PKG_VERSION = "0.7.0"
-    import config as cfg  # noqa: E402
-    import doctor  # noqa: E402
-    import mcp_server  # noqa: E402
-    import service as svc  # noqa: E402
 
 IS_WIN = sys.platform == "win32"
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)

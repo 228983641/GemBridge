@@ -36,10 +36,13 @@ if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 SCRIPT_DIR = Path(__file__).resolve().parent
-if str(SCRIPT_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPT_DIR))
-
-import config as cfg  # noqa: E402
+if __package__ in (None, ""):
+    _repo_root = str(SCRIPT_DIR.parent)
+    if _repo_root not in sys.path:
+        sys.path.insert(0, _repo_root)
+    from gateway import config as cfg
+else:
+    from . import config as cfg
 
 HOME_DIR = cfg.resolve_home()
 STATE_DIR = HOME_DIR / "state"

@@ -37,11 +37,8 @@ NATIVE_DIR = REPO_ROOT / "native"
 IS_WIN = sys.platform == "win32"
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
-if str(GATEWAY_DIR) not in sys.path:
-    sys.path.insert(0, str(GATEWAY_DIR))
-
-import config as cfg  # noqa: E402
-import service as svc  # noqa: E402
+from gateway import config as cfg
+from gateway import service as svc
 
 TASK_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 PLACEHOLDER_TOKENS = (

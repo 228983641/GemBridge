@@ -1,0 +1,382 @@
+#!/usr/bin/env python3
+"""
+SQLite WAL async jobs store (`task_jobs.db`), event-driven completion signaling,
+background job runner, and job cancellation helpers.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import threading
+import time
+from typing import Any
+
+from starlette.requests import Request
+
+from .context import GatewayContext
+from .exec_policy import _format_proc_output, _kill_proc_tree, _safe_subprocess_env
+from .security import audit_event
+
+
+def _init_jobs_db(ctx: GatewayContext) -> None:
+    conn = sqlite3.connect(str(ctx.jobs_db), timeout=5.0)
+    try:
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA busy_timeout=5000;")
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS jobs (
+                job_id TEXT PRIMARY KEY,
+                tool TEXT NOT NULL,
+                args_json TEXT NOT NULL,
+                cwd TEXT NOT NULL,
+                status TEXT NOT NULL,
+                pid INTEGER DEFAULT 0,
+                exit_code INTEGER,
+                stdout TEXT DEFAULT '',
+                stderr TEXT DEFAULT '',
+                truncated INTEGER DEFAULT 0,
+                created_at REAL NOT NULL,
+                started_at REAL,
+                finished_at REAL,
+                timeout_sec INTEGER NOT NULL,
+                error TEXT DEFAULT ''
+            )
+            """
+        )
+        conn.execute(
+            "UPDATE jobs SET status='failed', error='gateway restarted', finished_at=? WHERE status IN ('queued','running')",
+            (time.time(),),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _get_or_create_job_event(ctx: GatewayContext, job_id: str) -> threading.Event:
+    with ctx.jobs_lock:
+        ev = ctx.job_events.get(job_id)
+        if ev is None:
+            ev = threading.Event()
+            ctx.job_events[job_id] = ev
+        if len(ctx.job_events) > 256:
+            # Prune completed events that are no longer running
+            stale = [
+                jid
+                for jid, e in ctx.job_events.items()
+                if e.is_set() and jid not in ctx.running_procs and jid != job_id
+            ]
+            for jid in stale[:128]:
+                ctx.job_events.pop(jid, None)
+        return ev
+
+
+def _signal_job_event(ctx: GatewayContext, job_id: str) -> None:
+    with ctx.jobs_lock:
+        ev = ctx.job_events.get(job_id)
+    if ev is not None:
+        ev.set()
+
+
+async def _wait_for_job_done(
+    ctx: GatewayContext,
+    job_id: str,
+    wait_sec: float,
+    disc_req: Request,
+) -> None:
+    """Wait event-driven on a job's completion threading.Event (wakes <1ms on finish/cancel)."""
+    if wait_sec <= 0.0:
+        return
+    deadline = time.monotonic() + wait_sec
+    ev = _get_or_create_job_event(ctx, job_id)
+    while not ctx.shutdown_event.is_set():
+        if ev.is_set():
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            return
+        try:
+            if await disc_req.is_disconnected():
+                return
+        except Exception:
+            pass
+        signaled = await asyncio.to_thread(ev.wait, min(0.5, remaining))
+        if signaled:
+            return
+
+
+def _db_exec(
+    ctx: GatewayContext,
+    sql: str,
+    params: tuple = (),
+    *,
+    fetchone: bool = False,
+    fetchall: bool = False,
+):
+    conn = sqlite3.connect(str(ctx.jobs_db), timeout=5.0)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA busy_timeout=5000;")
+        cur = conn.execute(sql, params)
+        if fetchone:
+            row = cur.fetchone()
+            return dict(row) if row else None
+        if fetchall:
+            return [dict(r) for r in cur.fetchall()]
+        conn.commit()
+        return None
+    finally:
+        conn.close()
+
+
+def _prune_old_jobs(ctx: GatewayContext) -> None:
+    cutoff = time.time() - ctx.job_retention_days * 86400
+    conn = sqlite3.connect(str(ctx.jobs_db), timeout=5.0)
+    try:
+        conn.execute("PRAGMA busy_timeout=5000;")
+        conn.execute(
+            "DELETE FROM jobs WHERE status NOT IN ('queued','running') AND finished_at IS NOT NULL AND finished_at < ?",
+            (cutoff,),
+        )
+        conn.execute(
+            """
+            DELETE FROM jobs
+            WHERE status NOT IN ('queued','running')
+              AND job_id NOT IN (
+                  SELECT job_id FROM jobs
+                  WHERE status NOT IN ('queued','running')
+                  ORDER BY COALESCE(finished_at, created_at) DESC
+                  LIMIT ?
+              )
+            """,
+            (ctx.job_max_finished_rows,),
+        )
+        conn.commit()
+    except Exception:
+        pass
+    finally:
+        conn.close()
+
+
+def _run_job_worker(
+    ctx: GatewayContext,
+    job_id: str,
+    tool: str,
+    argv: list[str],
+    cwd_resolved: Path,
+    timeout_sec: int,
+    base_root: Path | None = None,
+) -> None:
+    if not ctx.job_semaphore.acquire(timeout=30.0):
+        _db_exec(
+            ctx,
+            "UPDATE jobs SET status='failed', error='concurrency queue timeout', finished_at=? WHERE job_id=?",
+            (time.time(), job_id),
+        )
+        _signal_job_event(ctx, job_id)
+        return
+    try:
+        row = _db_exec(ctx, "SELECT status FROM jobs WHERE job_id=?", (job_id,), fetchone=True)
+        if not row or row["status"] == "cancelled":
+            return
+        kwargs: dict[str, Any] = {
+            "cwd": str(cwd_resolved),
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "bufsize": 0,
+            "env": _safe_subprocess_env(ctx, for_internal_tool=tool in ("session_sync", "wt"), base_root=base_root),
+        }
+        if os.name == "nt":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        else:
+            kwargs["start_new_session"] = True
+        proc = subprocess.Popen(argv, **kwargs)
+        with ctx.jobs_lock:
+            ctx.running_procs[job_id] = proc
+        started_at = time.time()
+        _db_exec(
+            ctx,
+            "UPDATE jobs SET status='running', pid=?, started_at=? WHERE job_id=?",
+            (proc.pid, started_at, job_id),
+        )
+
+        buf_lock = threading.Lock()
+        out_buf = bytearray()
+        err_buf = bytearray()
+        buf_state = {"dirty": False, "overflow": False}
+        max_live_buf = ctx.max_live_job_buf_bytes
+
+        def _append_bounded(buf: bytearray, chunk: bytes) -> None:
+            buf.extend(chunk)
+            if len(buf) > max_live_buf:
+                buf_state["overflow"] = True
+                keep_head = max_live_buf // 3
+                keep_tail = max_live_buf - keep_head
+                trimmed = bytes(buf[:keep_head]) + b"\n... [live buffer truncated] ...\n" + bytes(buf[-keep_tail:])
+                buf[:] = trimmed
+
+        def _drain_stream(stream: Any, target_buf: bytearray) -> None:
+            if stream is None:
+                return
+            read_fn = getattr(stream, "read1", stream.read)
+            try:
+                while True:
+                    chunk = read_fn(4096)
+                    if not chunk:
+                        break
+                    with buf_lock:
+                        _append_bounded(target_buf, chunk)
+                        buf_state["dirty"] = True
+            except Exception:
+                pass
+            finally:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+
+        t_out = threading.Thread(target=_drain_stream, args=(proc.stdout, out_buf), daemon=True)
+        t_err = threading.Thread(target=_drain_stream, args=(proc.stderr, err_buf), daemon=True)
+        t_out.start()
+        t_err.start()
+
+        timed_out = False
+        deadline = time.monotonic() + timeout_sec
+        last_flush = 0.0
+
+        while proc.poll() is None:
+            now_m = time.monotonic()
+            if now_m >= deadline:
+                timed_out = True
+                _kill_proc_tree(proc.pid)
+                break
+            if now_m - last_flush >= 0.5:
+                with buf_lock:
+                    dirty = buf_state["dirty"]
+                    if dirty:
+                        snap_out = bytes(out_buf)
+                        snap_err = bytes(err_buf)
+                        overflow = buf_state["overflow"]
+                        buf_state["dirty"] = False
+                if dirty:
+                    s_out, t1 = _format_proc_output(ctx, snap_out)
+                    s_err, t2 = _format_proc_output(ctx, snap_err)
+                    _db_exec(
+                        ctx,
+                        "UPDATE jobs SET stdout=?, stderr=?, truncated=? WHERE job_id=? AND status='running'",
+                        (s_out, s_err, int(t1 or t2 or overflow), job_id),
+                    )
+                    last_flush = now_m
+            time.sleep(0.15)
+
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            _kill_proc_tree(proc.pid)
+            try:
+                proc.wait(timeout=2)
+            except Exception:
+                pass
+        t_out.join(timeout=2.0)
+        t_err.join(timeout=2.0)
+
+        with buf_lock:
+            final_out_b = bytes(out_buf)
+            final_err_b = bytes(err_buf)
+            overflow_any = buf_state["overflow"]
+
+        out_s, tr1 = _format_proc_output(ctx, final_out_b)
+        err_s, tr2 = _format_proc_output(ctx, final_err_b)
+        trunc_flag = int(tr1 or tr2 or overflow_any)
+        row_after = _db_exec(ctx, "SELECT status FROM jobs WHERE job_id=?", (job_id,), fetchone=True)
+        if row_after and row_after["status"] == "cancelled":
+            _db_exec(
+                ctx,
+                "UPDATE jobs SET stdout=?, stderr=?, truncated=?, exit_code=?, finished_at=? WHERE job_id=?",
+                (out_s, err_s, trunc_flag, proc.returncode, time.time(), job_id),
+            )
+            return
+
+        final_status = "timed_out" if timed_out else ("succeeded" if proc.returncode == 0 else "failed")
+        err_msg = f"Timed out after {timeout_sec}s" if timed_out else ""
+        _db_exec(
+            ctx,
+            "UPDATE jobs SET status=?, exit_code=?, stdout=?, stderr=?, truncated=?, error=?, finished_at=? WHERE job_id=?",
+            (final_status, proc.returncode, out_s, err_s, trunc_flag, ctx.redact(err_msg), time.time(), job_id),
+        )
+    except Exception as exc:
+        ctx.log.exception("Job %s error", job_id)
+        _db_exec(
+            ctx,
+            "UPDATE jobs SET status='failed', error=?, finished_at=? WHERE job_id=?",
+            (ctx.redact(str(exc)), time.time(), job_id),
+        )
+    finally:
+        with ctx.jobs_lock:
+            ctx.running_procs.pop(job_id, None)
+        _signal_job_event(ctx, job_id)
+        ctx.job_semaphore.release()
+
+
+async def _ui_get_job_output(ctx: GatewayContext, job_id: str) -> dict[str, Any]:
+    row = await asyncio.to_thread(_db_exec, ctx, "SELECT * FROM jobs WHERE job_id=?", (job_id,), fetchone=True)
+    if not row:
+        return {"ok": False, "error": f"Unknown job_id: {job_id}"}
+    raw_args = json.loads(row.pop("args_json", "[]"))
+    row["args"] = [ctx.redact(str(a)) for a in raw_args] if isinstance(raw_args, list) else []
+    if row.get("stdout"):
+        row["stdout"] = ctx.redact(str(row["stdout"]))[-16000:]
+    if row.get("stderr"):
+        row["stderr"] = ctx.redact(str(row["stderr"]))[-8000:]
+    if row.get("error"):
+        row["error"] = ctx.redact(str(row["error"]))
+    row["truncated"] = bool(row.get("truncated"))
+    row["running_live"] = row["status"] in ("queued", "running")
+    if row.get("started_at"):
+        row["elapsed_sec"] = round((row["finished_at"] or time.time()) - row["started_at"], 2)
+    return {"ok": True, "job": row}
+
+
+async def _cancel_job_by_id(ctx: GatewayContext, job_id: str, ip: str) -> dict[str, Any]:
+    row = await asyncio.to_thread(_db_exec, ctx, "SELECT status, pid FROM jobs WHERE job_id=?", (job_id,), fetchone=True)
+    if not row:
+        return {"ok": False, "error": f"Unknown job_id: {job_id}"}
+    if row["status"] not in ("queued", "running"):
+        return {"ok": True, "job_id": job_id, "status": row["status"], "note": "already finished"}
+    await asyncio.to_thread(
+        _db_exec,
+        ctx,
+        "UPDATE jobs SET status='cancelled', error='cancelled by client', finished_at=? WHERE job_id=?",
+        (time.time(), job_id),
+    )
+    with ctx.jobs_lock:
+        proc = ctx.running_procs.get(job_id)
+    if proc and proc.poll() is None:
+        await asyncio.to_thread(_kill_proc_tree, proc.pid)
+    _signal_job_event(ctx, job_id)
+    audit_event(ctx, ip, "POST", f"/jobs/{job_id}/cancel", 200, {})
+    return {"ok": True, "job_id": job_id, "status": "cancelled"}
+
+
+def _get_active_wait_targets(ctx: GatewayContext) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    active_jobs = (
+        _db_exec(
+            ctx,
+            "SELECT job_id, tool, cwd, status FROM jobs WHERE status IN ('queued','running') ORDER BY created_at DESC LIMIT 10",
+            (),
+            fetchall=True,
+        )
+        or []
+    )
+    active_procs = [
+        {"proc_id": p.get("proc_id"), "label": p.get("label"), "cwd": p.get("cwd"), "status": p.get("status")}
+        for p in ctx.procs.list_procs()
+        if p.get("status") == "running"
+    ]
+    return active_jobs, active_procs
