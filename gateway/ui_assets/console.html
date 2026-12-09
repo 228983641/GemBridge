@@ -190,7 +190,7 @@ __CONSOLE_CSS__
               </div>
             </div>
             <div class="endpoint-btns pairing-controls">
-              <input type="text" class="input mono pairing-alias-input" id="pairing-alias-input" maxlength="48" placeholder="可选别名如 gemini-pro1" aria-label="客户端别名">
+              <input type="text" class="input mono pairing-alias-input" id="pairing-alias-input" maxlength="48" placeholder="可选别名如 web-architect" aria-label="客户端别名">
               <button type="button" class="btn btn-primary btn-sm" id="btn-copy-pair" data-action="copy-pairing-code" hidden>复制配对码</button>
               <button type="button" class="btn btn-sm" id="btn-gen-pair" data-action="gen-pairing-code">生成 2 分钟配对码</button>
             </div>
@@ -430,7 +430,7 @@ __CONSOLE_CSS__
           </div>
         </div>
 
-        <!-- Sub-view 2: Multi-Account Collab Board -->
+        <!-- Sub-view 2: Multi-Client Collab Board -->
         <div class="stack" id="mem-panel-board" hidden>
           <div class="panel lease-panel" id="collab-leases-panel" hidden>
             <div class="lease-head">
@@ -483,7 +483,7 @@ __CONSOLE_CSS__
                   <option value="finding" id="collab-fkind-finding">发现</option>
                   <option value="question" id="collab-fkind-question">提问</option>
                 </select>
-                <button type="button" class="btn btn-xs" id="btn-copy-handoff" data-action="copy-handoff-prompt">复制接力提示词</button>
+                <button type="button" class="btn btn-xs" id="btn-copy-handoff" data-action="copy-handoff-prompt">复制交接提示词</button>
               </div>
             </div>
             <div id="collab-posts-wrap"></div>
@@ -765,11 +765,11 @@ __CONSOLE_CSS__
 <!-- Dialog 9: OAuth Grant Alias -->
 <dialog id="grant-alias-dialog" closedby="any" aria-labelledby="ga-title">
   <h2 id="ga-title">设置客户端别名</h2>
-  <p class="dlg-sub" id="ga-sub">为 OAuth 授权客户端指定易读别名，便于在协作板与记忆中识别账号。</p>
+  <p class="dlg-sub" id="ga-sub">为 OAuth 授权客户端指定易读别名，便于在协作板与记忆中识别客户端身份。</p>
   <div class="dlg-err" id="ga-err"></div>
   <div class="field">
     <label for="ga-alias-input" id="ga-alias-lbl">客户端别名</label>
-    <input type="text" class="input mono full" id="ga-alias-input" maxlength="48" placeholder="例如 gemini-pro1（留空清除别名）">
+    <input type="text" class="input mono full" id="ga-alias-input" maxlength="48" placeholder="例如 web-architect / laptop-ide（留空清除别名）">
   </div>
   <div class="dlg-actions">
     <button type="button" class="btn" id="ga-cancel" data-action="close-dialog" data-dialog="grant-alias-dialog" autofocus>取消</button>

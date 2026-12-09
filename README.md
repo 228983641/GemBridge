@@ -18,7 +18,7 @@ It requires no custom domain, runs with two Python dependencies (`starlette`, `u
 
 - **Native Remote MCP (`/mcp`)**: Streamable HTTP (`2025-11-25`, including `notifications/progress` SSE keepalive streaming when `progressToken` is supplied) with built-in OAuth 2.1 (PKCE S256, Dynamic Client Registration, 2-minute one-time pairing codes, refresh token family revocation) and Bearer auth.
 - **Built for Cloud-Web Speed**: Atomic edit + inline verify + optional auto-rollback (`files_patch(..., verify="pytest ...", rollback_on_fail=true)` with `.venv` auto-detection and `sha256` concurrent-edit guard), framework-aware test/build log compaction (`compact=true`), batched search/glob/outline (`files_search_batch`, up to 8 concurrent queries per turn), 1-shot session orientation (`workspace_spec(include=["tree", "git", "runtime", "ports", "hub", "memory"])`), event-driven smart waits (`wait_sec` up to 25s), and pure-sleep fast-fail guardrails.
-- **Persistent Local Memory & Multi-Account Handoff**: Zero-dependency SQLite WAL + FTS5 shared memory (`memory_manage`, 3-layer progressive disclosure, human-pinned rules, automatic conflict detection & 1-click yield if you already run an external memory MCP like `magpie-memory` or `mem0`), plus a multi-account coordination board (`collab_board`), advisory file leases, OAuth grant aliases, and a silent Auto Flight Recorder (`activity_trail`) for 1-turn handoffs across accounts and IDEs.
+- **Persistent Local Memory & Multi-Client Coordination**: Zero-dependency SQLite WAL + FTS5 shared memory (`memory_manage`, 3-layer progressive disclosure, human-pinned rules, automatic conflict detection & 1-click yield if you already run an external memory MCP like `magpie-memory` or `mem0`), plus a multi-client / multi-agent coordination board (`collab_board`), advisory file leases, OAuth client aliases, and a silent Auto Flight Recorder (`activity_trail`) for 1-turn handoffs across web clients, CLIs, and IDEs.
 - **Local Control Center (`/ui`)**: Loopback-only web console (`http://127.0.0.1:8787/ui`, returns `404` on any proxied request) to change folders, switch permission profiles live, manage OAuth grant aliases and 2-minute pairing codes, post human overseer directives, inspect background processes, and roll back file edits.
 - **Local MCP Hub with 40s Auto-Async Promotion**: Imports existing local `stdio` MCP servers from Claude Desktop, Claude Code, Cursor, Antigravity, Gemini CLI, VS Code, Windsurf, and Codex CLI, supports MCP `roots/list`, curated 1-click presets, `direct`/`catalog` routing, and automatically promotes slow bridged calls (>40s) into background `hub_*` jobs polled via `job_status` without hitting cloud 60s HTTP timeouts.
 - **Automatic Snapshots & Guardrails**: Saves pre-mutation file snapshots with diff/rollback, keeps `.env`, `.ssh`, private keys, OS core directories, protected local control ports (CDP/proxy/GUI), and `~/.local-agent-gateway` isolated, and redacts secrets and `Set-Cookie`/`Authorization` headers from tool output.
@@ -159,3 +159,7 @@ python verify.py --public-url https://YOUR-PUBLIC-URL
 ## License
 
 [MIT](https://github.com/mingzi206-gh/GemBridge/blob/main/LICENSE)
+
+---
+
+*GemBridge is an independent open-source project and is not affiliated with, sponsored by, or endorsed by Google, Anthropic, or any AI provider.*

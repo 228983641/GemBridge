@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Multi-account collaboration board and advisory file-lease store (`state/collab.db`)
+Multi-client / multi-agent collaboration board and advisory file-lease store (`state/collab.db`)
 for GemBridge v0.9.0.
 
 Zero third-party dependencies (pure Python 3.11+ stdlib + sqlite3).
@@ -1069,7 +1069,7 @@ class CollabStore:
                 conn.close()
 
     def get_resume_bundle(self, *, scope: str = "", thread_id: str = "") -> dict[str, Any]:
-        """Assemble a quota-failover resume bundle: latest handoff + recent 5 posts + active leases."""
+        """Assemble a cross-client resume bundle: latest handoff + recent 5 posts + active leases."""
         norm_scope = normalize_scope(scope, allow_empty=True)
         clean_thread = self._normalize_thread_id(thread_id, default="") if (thread_id and thread_id.strip()) else ""
         now = time.time()
@@ -1316,7 +1316,7 @@ class CollabStore:
         ok: bool = True,
         checkpoint_id: str = "",
     ) -> None:
-        """Record a lightweight factual breadcrumb for sudden quota-failover recovery."""
+        """Record a lightweight factual breadcrumb for seamless cross-client/session recovery."""
         try:
             norm_scope = normalize_scope(scope, allow_empty=False)
         except Exception:

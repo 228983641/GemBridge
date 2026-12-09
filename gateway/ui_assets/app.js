@@ -1977,7 +1977,7 @@ async function saveGrantAlias() {
   }
 }
 
-// Memory & Multi-Account Collab Board Controller
+// Memory & Multi-Client Collab Board Controller
 function isBuiltinMemoryEnabled(d) {
   if (!d) return true;
   if (typeof d.builtin_memory_enabled === "boolean") return d.builtin_memory_enabled;

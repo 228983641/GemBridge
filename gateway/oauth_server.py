@@ -1671,8 +1671,8 @@ def _render_consent_html(
       <p class="hint">Need a code? Open <a href="{html.escape(ui_url, quote=True)}" target="_blank" rel="noopener">{html.escape(ui_url)}</a> to generate a 2-minute pairing code (or copy token), or run <code>gembridge pair</code> / <code>gembridge token</code>.</p>
       <input id="gateway_token" name="gateway_token" type="password" autocomplete="off" required autofocus placeholder="One-time Pairing Code (XXXX-XXXX) or Gateway Token">
       <label for="client_alias">Client Label (optional)</label>
-      <p class="hint">Label this browser or account for audit logs and collaboration (1-32 chars). Leave blank to inherit a pairing label or auto-name.</p>
-      <input id="client_alias" name="client_alias" type="text" maxlength="32" autocomplete="off" value="{html.escape(client_alias, quote=True)}" placeholder="e.g. gemini-pro1">
+      <p class="hint">Label this browser or client for audit logs and collaboration (1-32 chars). Leave blank to inherit a pairing label or auto-name.</p>
+      <input id="client_alias" name="client_alias" type="text" maxlength="32" autocomplete="off" value="{html.escape(client_alias, quote=True)}" placeholder="e.g. web-architect">
       <div class="row">
         <button type="submit" name="approve" value="1" class="approve">Approve Access</button>
         <button type="submit" name="deny" value="1" class="deny" formnovalidate>Deny</button>

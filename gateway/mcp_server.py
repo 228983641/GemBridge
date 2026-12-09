@@ -739,7 +739,7 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "collab_board",
-        "description": "Multi-account / multi-client coordination board and advisory file leases: read or post handoffs/findings/questions/claims, resume a thread with recent checkpoints and pinned rules, list threads, and claim/release advisory file leases. Stay quiet during routine solo work; post a concise handoff or finding before switching accounts/clients or after multi-model reviews.",
+        "description": "Multi-client / multi-agent coordination board and advisory file leases: read or post handoffs/findings/questions/claims, resume a thread with recent checkpoints and pinned rules, list threads, and claim/release advisory file leases. Stay quiet during routine solo work; post a concise handoff or finding before handing off between clients/sessions or after multi-agent reviews.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1735,22 +1735,22 @@ def build_mcp_and_oauth_routes(
             if ext_mem:
                 parts.append(
                     f"External memory server(s) detected in MCP Hub ({ext_mem_label}): avoid split-brain dual writes (keep personal/cross-project memory there and use memory_manage only for repo-shared rules, or disable built-in memory in /ui). "
-                    "For collab_board, stay quiet during routine solo work, and post a concise finding/handoff before switching accounts/clients or after multi-model reviews."
+                    "For collab_board, stay quiet during routine solo work, and post a concise finding/handoff before handing off between clients/sessions or after multi-agent reviews."
                 )
             else:
                 parts.append(
-                    "Use memory_manage to persist durable, user-approved project rules, architecture decisions, and pitfalls across sessions/accounts (not casual chat). "
-                    "For collab_board, stay quiet during routine solo work, and post a concise finding/handoff before switching accounts/clients or after multi-model reviews; use advisory leases when editing concurrently."
+                    "Use memory_manage to persist durable, user-approved project rules, architecture decisions, and pitfalls across sessions and clients (not casual chat). "
+                    "For collab_board, stay quiet during routine solo work, and post a concise finding/handoff before handing off between clients/sessions or after multi-agent reviews; use advisory leases when editing concurrently."
                 )
         else:
             if ext_mem:
                 parts.append(
                     f"Built-in memory_manage is disabled (delegated to external memory MCP: {ext_mem_label}). "
-                    "Use collab_board for cross-account handoff, multi-model findings, and advisory file leases (stay quiet during routine solo work; post a concise finding/handoff at handoff or review milestones)."
+                    "Use collab_board for cross-client handoffs, multi-agent findings, and advisory file leases (stay quiet during routine solo work; post a concise finding/handoff at handoff or review milestones)."
                 )
             else:
                 parts.append(
-                    "Use collab_board for cross-account handoff, multi-model findings, and advisory file leases (stay quiet during routine solo work; post a concise finding/handoff at handoff or review milestones)."
+                    "Use collab_board for cross-client handoffs, multi-agent findings, and advisory file leases (stay quiet during routine solo work; post a concise finding/handoff at handoff or review milestones)."
                 )
         beacon = st.get("handoff_beacon")
         if isinstance(beacon, dict):

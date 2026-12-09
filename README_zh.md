@@ -18,8 +18,8 @@ GemBridge 是一个本地远程 MCP 服务器（`/mcp`，支持 OAuth 2.1 与 Be
 
 - **原生远程 MCP（`/mcp`）**：内置 MCP Streamable HTTP（`2025-11-25`，支持带 `progressToken` 的 `notifications/progress` SSE 进度保活流）、OAuth 2.1（PKCE S256、动态客户端注册、2 分钟一次性配对码、Refresh Token 家族吊销）以及静态 Bearer 鉴权。
 - **面向云端网页的交互提速**：支持单轮改代码 + 内联测试验证 + 失败自动回滚（`files_patch(..., verify="pytest ...", rollback_on_fail=true)`，自动探测项目 `.venv` 并带 `sha256` 并发守卫）、框架感知测试/构建日志智能压缩（`compact=true`）、批量检索（`files_search_batch`，单次并发 1 到 8 个查询）、单轮环境定向（`workspace_spec(include=["tree", "git", "runtime", "ports", "hub", "memory"])`）、事件驱动智能长等待（最长 25 秒）并拦截纯 `sleep` 空等。
-- **内置零依赖长期记忆与多账号秒切接力**：内置纯标准库 SQLite WAL + FTS5 共享记忆（`memory_manage`，3 层渐进读取、人类置顶铁律、防密钥写入；检测到本机已有 `magpie-memory`/`mem0` 等外置记忆 MCP 时自动提示一键让位防分裂），并提供多账号协作板（`collab_board`）、建议性文件租约、OAuth 多账号别名及后台自动黑匣子轨迹（`activity_trail`）。
-- **本机控制面板（`/ui`）**：仅限本机回环访问（`http://127.0.0.1:8787/ui`，任何公网代理请求一律返回 `404`），支持可视化切换工作区、热切权限档位、管理 OAuth 账号别名与 2 分钟配对码、发布人类监工置顶指令、查看后台进程和回滚文件改动。
+- **内置零依赖长期记忆与多客户端跨端协同**：内置纯标准库 SQLite WAL + FTS5 共享记忆（`memory_manage`，3 层渐进读取、人类置顶铁律、防密钥写入；检测到本机已有 `magpie-memory`/`mem0` 等外置记忆 MCP 时自动提示一键让位防分裂），并提供多客户端 / 多 Agent 协作板（`collab_board`）、建议性文件租约、OAuth 客户端别名及后台自动黑匣子轨迹（`activity_trail`），支持 Web 端架构评审与本地 CLI / IDE 落地之间 1 轮无损交接。
+- **本机控制面板（`/ui`）**：仅限本机回环访问（`http://127.0.0.1:8787/ui`，任何公网代理请求一律返回 `404`），支持可视化切换工作区、热切权限档位、管理 OAuth 客户端别名与 2 分钟配对码、发布人类监工置顶指令、查看后台进程和回滚文件改动。
 - **本地 MCP 聚合与 40 秒无感升格后台**：支持扫描并导入主流编辑器中的 `stdio` MCP 服务，补齐子 MCP `roots/list` 能力，提供一键预设与 `直出`/`目录` 分流；超过 40 秒的慢调用自动无感升格为 `hub_*` 后台任务并通过统一 `job_status` 单份去重取回，彻底告别 60 秒网页超时。
 - **自动快照与边界隔离**：每次文件修改前自动留存快照并支持查看 Diff 与回滚；默认隔离 `.env`、`.ssh`、私钥证书、系统核心目录、本机高危控制端口（CDP/代理/GUI）与 `~/.local-agent-gateway`，并对工具输出与 `Set-Cookie`/`Authorization` 响应头强制脱敏。
 
@@ -159,3 +159,7 @@ python verify.py --public-url https://YOUR-PUBLIC-URL
 ## 开源协议
 
 [MIT](https://github.com/mingzi206-gh/GemBridge/blob/main/LICENSE)
+
+---
+
+*GemBridge 为独立开源项目，与 Google、Anthropic 或任何 AI 服务提供商均无隶属、赞助或背书关系。*
