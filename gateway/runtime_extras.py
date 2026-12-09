@@ -727,26 +727,62 @@ class _ManagedProcess:
         self.stdin_lock = threading.Lock()
         self.buf = ""
         self.base_offset = 0
+        self.pending_tail = ""
+        self.pending_updated_at = 0.0
         self.active_readers = 2
 
-    def append_output_locked(self, chunk: str, redact_fn: Callable[[str], str] | None = None) -> None:
+    def append_output_locked(self, chunk: str) -> None:
+        """Strictly append-only ring buffer write so cursor offsets stay monotonic and never drop chars."""
         if not chunk:
             return
         self.buf += chunk
-        if redact_fn is not None:
-            # Re-redact an overlapping tail window so secrets split across flush/read1 boundaries
-            # never remain in plaintext inside the ring buffer.
-            win_len = max(2048, len(chunk) + 512)
-            win_start = max(0, len(self.buf) - win_len)
-            tail_raw = self.buf[win_start:]
-            tail_redacted = redact_fn(tail_raw)
-            if tail_redacted != tail_raw:
-                self.buf = self.buf[:win_start] + tail_redacted
         if len(self.buf) > self.max_buf_bytes:
             drop = len(self.buf) - self.max_buf_bytes
             self.buf = self.buf[drop:]
             self.base_offset += drop
         self.cond.notify_all()
+
+    def stage_raw_output_locked(self, raw_text: str, redact_fn: Callable[[str], str]) -> None:
+        """Buffer incomplete trailing lines until newline/whitespace boundary before redacting & committing."""
+        if not raw_text:
+            return
+        self.pending_tail += raw_text
+        self.pending_updated_at = time.monotonic()
+        last_nl = self.pending_tail.rfind("\n")
+        if last_nl >= 0:
+            head = self.pending_tail[: last_nl + 1]
+            self.pending_tail = self.pending_tail[last_nl + 1 :]
+            self.append_output_locked(redact_fn(head))
+            return
+        if len(self.pending_tail) > 4096:
+            last_ws = max(self.pending_tail.rfind(" "), self.pending_tail.rfind("\t"))
+            cut = (last_ws + 1) if last_ws > 0 else (len(self.pending_tail) - 512)
+            head = self.pending_tail[:cut]
+            self.pending_tail = self.pending_tail[cut:]
+            self.append_output_locked(redact_fn(head))
+            return
+        self.cond.notify_all()
+
+    def flush_pending_locked(
+        self,
+        redact_fn: Callable[[str], str],
+        *,
+        force: bool = False,
+        idle_sec: float = 0.15,
+    ) -> None:
+        """Commit pending_tail on EOF/exit or after interactive idle timeout without leaking mid-token secrets."""
+        if not self.pending_tail:
+            return
+        if not force:
+            eff_idle = idle_sec
+            # Hold open token-like assignments slightly longer so split flushes can complete before commit.
+            if not self.pending_tail.endswith((" ", "\t", ">", "?", "$", "#")):
+                eff_idle = max(eff_idle, 0.28)
+            if (time.monotonic() - self.pending_updated_at) < eff_idle:
+                return
+        raw_tail = self.pending_tail
+        self.pending_tail = ""
+        self.append_output_locked(redact_fn(raw_tail))
 
     def refresh_status_locked(self) -> None:
         if self.status != "running":
@@ -847,16 +883,16 @@ class PersistentProcessManager:
                     combined = pending + decoded
                     emit, pending = self._split_clixml_pending(combined)
                     if emit:
-                        cleaned = self._redact_fn(self._clean_fn(emit))
+                        cleaned = self._clean_fn(emit)
                         if cleaned:
                             with mp.lock:
-                                mp.append_output_locked(cleaned, redact_fn=self._redact_fn)
+                                mp.stage_raw_output_locked(cleaned, self._redact_fn)
             tail = pending + decoder.decode(b"", final=True)
             if tail:
-                cleaned = self._redact_fn(self._clean_fn(tail))
+                cleaned = self._clean_fn(tail)
                 if cleaned:
                     with mp.lock:
-                        mp.append_output_locked(cleaned, redact_fn=self._redact_fn)
+                        mp.stage_raw_output_locked(cleaned, self._redact_fn)
         except Exception:
             pass
         finally:
@@ -867,6 +903,7 @@ class PersistentProcessManager:
             with mp.lock:
                 mp.active_readers -= 1
                 if mp.active_readers <= 0:
+                    mp.flush_pending_locked(self._redact_fn, force=True)
                     if mp.proc.poll() is None:
                         try:
                             mp.proc.wait(timeout=0.5)
@@ -966,8 +1003,9 @@ class PersistentProcessManager:
             while True:
                 with mp.lock:
                     mp.refresh_status_locked()
-                    buf_snapshot = mp.buf
                     exited = mp.status != "running" and mp.active_readers <= 0
+                    mp.flush_pending_locked(self._redact_fn, force=exited)
+                    buf_snapshot = mp.buf
                 # Run user regex outside mp.lock so reader threads are never blocked.
                 pat_ok = True if ready_re is None else bool(ready_re.search(buf_snapshot))
                 port_ok = True if port_int == 0 else self._probe_loopback_port(port_int)
@@ -985,6 +1023,7 @@ class PersistentProcessManager:
 
         with mp.lock:
             mp.refresh_status_locked()
+            mp.flush_pending_locked(self._redact_fn, force=(mp.status != "running" and mp.active_readers <= 0))
             raw_slice = mp.buf[:16000]
             initial_out = self._redact_fn(raw_slice)
             next_cursor = mp.base_offset + len(raw_slice)
@@ -1031,10 +1070,11 @@ class PersistentProcessManager:
             while True:
                 with mp.lock:
                     mp.refresh_status_locked()
+                    exited = mp.status != "running" and mp.active_readers <= 0
+                    mp.flush_pending_locked(self._redact_fn, force=exited)
                     eff_start = max(cur, mp.base_offset)
                     local_start = eff_start - mp.base_offset
                     avail = mp.buf[local_start:]
-                    exited = mp.status != "running" and mp.active_readers <= 0
                     cur_end = mp.base_offset + len(mp.buf)
                 if wait_re is not None:
                     if wait_re.search(avail):
@@ -1050,10 +1090,11 @@ class PersistentProcessManager:
                     mp.refresh_status_locked()
                     if (mp.base_offset + len(mp.buf)) != cur_end or (mp.status != "running" and mp.active_readers <= 0):
                         continue
-                    mp.cond.wait(timeout=min(0.25, remaining))
+                    mp.cond.wait(timeout=min(0.15, remaining))
 
         with mp.lock:
             mp.refresh_status_locked()
+            mp.flush_pending_locked(self._redact_fn, force=(mp.status != "running" and mp.active_readers <= 0))
             eff_start = max(cur, mp.base_offset)
             dropped = max(0, mp.base_offset - cur)
             local_start = eff_start - mp.base_offset

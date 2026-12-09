@@ -443,6 +443,232 @@ class TestV092SecurityAndReliabilityAudit(unittest.TestCase):
             self.assertIn("collab_board(action='resume')", instr)
             self.assertIn("auto-promote to background hub_* jobs", instr)
 
+    def test_16_git_grep_open_pager_and_rg_fail_closed_bypasses(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="lagk_p0r2_") as tmp:
+            base = Path(tmp)
+            ws = base / "ws"
+            custom_home = ws / "my_gw_home"
+            ws.mkdir()
+            custom_home.mkdir()
+            app = task_gateway.create_app(
+                home_dir=custom_home,
+                env_overrides={
+                    "TASK_GATEWAY_TOKEN": "p0r2-" + secrets.token_hex(16),
+                    "TASK_GATEWAY_WORKSPACE_ROOT": str(ws),
+                    "TASK_GATEWAY_SECURITY_PROFILE": "readonly",
+                },
+            )
+            ctx = app.state.ctx
+            try:
+                # #1: git grep -O / --open-files-in-pager blocked
+                for bad_git in (
+                    ["grep", "-O", "calc", "foo"],
+                    ["grep", "-Ocalc", "foo"],
+                    ["grep", "-nOcalc", "foo"],
+                    ["grep", "--open-files-in-pager", "calc", "foo"],
+                    ["grep", "--open-files-in-pager=calc", "foo"],
+                ):
+                    with self.assertRaises(security.GatewayPermissionError, msg=f"Should block {bad_git}"):
+                        exec_policy._build_git_argv(ctx, bad_git, ws)
+
+                # #2: rg format-breaking flags blocked
+                for bad_rg in (["-I", "foo"], ["--no-filename", "foo"], ["--heading", "foo"], ["--json", "foo"], ["-0", "foo"]):
+                    with self.assertRaises(security.GatewayPermissionError, msg=f"Should block rg {bad_rg}"):
+                        exec_policy._build_rg_argv(ctx, bad_rg, ws)
+
+                # Mandatory format flags placed AFTER user flags and custom home excluded via --iglob
+                rg_cmd = exec_policy._build_rg_argv(ctx, ["-i", "-C", "2", "hello"], ws)
+                idx_user = rg_cmd.index("-i")
+                self.assertGreater(rg_cmd.index("--with-filename"), idx_user)
+                self.assertGreater(rg_cmd.index("--no-heading"), idx_user)
+                self.assertIn("!my_gw_home/**", rg_cmd)
+
+                # #2: Fail-closed filter drops context lines (-C), NUL lines, and custom home_dir lines
+                raw_ctx = (
+                    "app.py:10:hello = 1\n"
+                    "app.py-11-context ok\n"
+                    "--\n"
+                    "my_gw_home/gateway.env-2-TASK_GATEWAY_TOKEN=abc\n"
+                    ".npmrc-2-//registry/:_authToken=secret\n"
+                    "bad\x00path:1:leak\n"
+                    '{"type":"match","data":{"path":{"text":"my_gw_home/gateway.env"}}}\n'
+                )
+                filtered = exec_policy.filter_rg_sensitive_output(ctx, ws, raw_ctx)
+                self.assertIn("app.py:10:hello = 1", filtered)
+                self.assertIn("app.py-11-context ok", filtered)
+                self.assertNotIn("gateway.env", filtered)
+                self.assertNotIn("_authToken", filtered)
+                self.assertNotIn("\x00", filtered)
+            finally:
+                ctx.close_loggers()
+
+    def test_17_runner_write_jails_ro_mounts_and_venv_module_probe(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="lagk_runjail_") as tmp:
+            base = Path(tmp)
+            ws = base / "ws"
+            ro_dir = base / "ro_repo"
+            home = base / "home"
+            ws.mkdir()
+            ro_dir.mkdir()
+            home.mkdir()
+            app = task_gateway.create_app(
+                home_dir=home,
+                env_overrides={
+                    "TASK_GATEWAY_TOKEN": "rj-" + secrets.token_hex(16),
+                    "TASK_GATEWAY_WORKSPACE_ROOT": str(ws),
+                    "TASK_GATEWAY_EXTRA_ROOTS": f"ro_mod:ro={ro_dir}",
+                    "TASK_GATEWAY_SECURITY_PROFILE": "standard",
+                },
+            )
+            ctx = app.state.ctx
+            try:
+                # #3 pytest --debug & --cov-report outside / :ro
+                for bad_pt in (
+                    ["--debug"],
+                    ["--debug=../outside.log"],
+                    ["--cov-report=html:../outside_cov"],
+                    ["--cov-report", "xml:@ro_mod/cov.xml"],
+                ):
+                    with self.assertRaises(security.GatewayPermissionError, msg=f"Should block pytest {bad_pt}"):
+                        exec_policy._build_pytest_argv(ctx, bad_pt, ws, sys.executable)
+                # Benign --cov-report=term-missing remains allowed
+                exec_policy._build_pytest_argv(ctx, ["--cov-report=term-missing", "-q"], ws, sys.executable)
+
+                # #3 ruff format / --fix targeting :ro mount blocked, while format --check allowed
+                with self.assertRaises(security.GatewayPermissionError):
+                    exec_policy._build_python_check_argv(ctx, ["ruff", "format", "@ro_mod"], ws, sys.executable)
+                with self.assertRaises(security.GatewayPermissionError):
+                    exec_policy._build_python_check_argv(ctx, ["ruff", "check", "--fix", "@ro_mod"], ws, sys.executable)
+                exec_policy._build_python_check_argv(ctx, ["ruff", "format", "--check", "@ro_mod"], ws, sys.executable)
+
+                # #3 mypy --custom-typeshed-dir & *-report flags jailed
+                for bad_mp in (
+                    ["mypy", "--custom-typeshed-dir", "../outside", "."],
+                    ["mypy", "--export-types=../outside", "."],
+                    ["mypy", "--linecoverage-report", "@ro_mod/rep", "."],
+                ):
+                    with self.assertRaises(security.GatewayPermissionError, msg=f"Should block {bad_mp}"):
+                        exec_policy._build_python_check_argv(ctx, bad_mp, ws, sys.executable)
+
+                # #3 cargo --target-dir on :ro mount blocked
+                with self.assertRaises(security.GatewayPermissionError):
+                    exec_policy._build_cargo_argv(ctx, ["check", "--target-dir", "@ro_mod/target"], ws)
+
+                # #6 _resolve_project_python skips .venv without pytest, selects .venv with pytest
+                venv_dir = ws / ".venv"
+                py_rel = Path("Scripts/python.exe") if os.name == "nt" else Path("bin/python3")
+                py_bin = venv_dir / py_rel
+                py_bin.parent.mkdir(parents=True, exist_ok=True)
+                py_bin.write_bytes(b"#!/usr/bin/env python3\n")
+                if os.name != "nt":
+                    os.chmod(py_bin, 0o755)
+                # Without pytest installed -> falls back to sys.executable
+                self.assertEqual(exec_policy._resolve_project_python(ws, ws, required_module="pytest"), sys.executable)
+                # Once pytest exists inside .venv -> picks project .venv interpreter
+                pt_rel = Path("Scripts/pytest.exe") if os.name == "nt" else Path("bin/pytest")
+                (venv_dir / pt_rel).write_bytes(b"stub")
+                self.assertEqual(Path(exec_policy._resolve_project_python(ws, ws, required_module="pytest")).resolve(), py_bin.resolve())
+            finally:
+                ctx.close_loggers()
+
+    def test_18_proc_monotonic_cursor_http_no_replay_cli_broad_and_scoped_resume(self) -> None:
+        # #4: Early poll never leaks split token AND subsequent cursor never drops trailing normal logs
+        fake_pat = "ghp_" + "9876543210zyxwvutsrqponmlkjihgfedcba4321"
+        mgr = runtime_extras.PersistentProcessManager(
+            kill_tree_fn=exec_policy._kill_proc_tree,
+            env_fn=lambda: dict(os.environ),
+            redact_fn=lambda s: cfg.redact_secrets(s),
+            clean_fn=lambda s: s,
+        )
+        script = (
+            "import sys, time; "
+            "sys.stdout.write('TOKEN=" + fake_pat[:16] + "'); sys.stdout.flush(); "
+            "time.sleep(0.10); "
+            "sys.stdout.write('" + fake_pat[16:] + "\\nIMPORTANT_AFTER_LOG_999\\n'); sys.stdout.flush()"
+        )
+        with tempfile.TemporaryDirectory(prefix="lagk_mono_") as tmp:
+            st = mgr.start(
+                command_argv=[sys.executable, "-u", "-c", script],
+                cwd=Path(tmp),
+                display_cwd=".",
+                label="mono-test",
+                wait_timeout_sec=0.0,
+            )
+            pid_key = st["proc_id"]
+            try:
+                cur = st["next_cursor"]
+                collected = st["output"]
+                for _ in range(30):
+                    r = mgr.read(pid_key, cursor=cur, max_chars=4096, wait_sec=0.1)
+                    self.assertNotIn(fake_pat[:16], r["output"])
+                    self.assertNotIn(fake_pat[16:], r["output"])
+                    collected += r["output"]
+                    cur = r["next_cursor"]
+                    if "IMPORTANT_AFTER_LOG_999" in collected:
+                        break
+                self.assertIn("[REDACTED_SECRET]", collected)
+                self.assertIn("IMPORTANT_AFTER_LOG_999", collected)
+            finally:
+                mgr.stop(pid_key)
+
+        # #7: CLI parser keeps --allow-broad-workspace separate from --allow-self-workspace
+        from gateway import cli as gb_cli
+        p = gb_cli._build_parser()
+        ns_broad = p.parse_args(["up", "--workspace", "D:\\", "--allow-broad-workspace"])
+        self.assertTrue(ns_broad.allow_broad_workspace)
+        self.assertFalse(ns_broad.allow_self_workspace)
+
+        # #5: local_http_check does NOT replay POST on TimeoutError/ConnectionResetError, and bare TimeoutError -> 502
+        async def _run_http() -> None:
+            from unittest.mock import patch
+            import urllib.error
+
+            with tempfile.TemporaryDirectory(prefix="lagk_h5_") as tmp:
+                base = Path(tmp)
+                ws = base / "ws"
+                home = base / "home"
+                ws.mkdir()
+                home.mkdir()
+                tok = "h5-" + secrets.token_hex(16)
+                port = 18995
+                app = task_gateway.create_app(
+                    home_dir=home,
+                    env_overrides={
+                        "TASK_GATEWAY_TOKEN": tok,
+                        "TASK_GATEWAY_WORKSPACE_ROOT": str(ws),
+                        "TASK_GATEWAY_PORT": str(port),
+                    },
+                )
+                hdrs = {"Authorization": f"Bearer {tok}"}
+                try:
+                    calls_reset: list[str] = []
+
+                    class _ResetOpener:
+                        def open(self, req, timeout=5):
+                            calls_reset.append(req.full_url)
+                            raise urllib.error.URLError(ConnectionResetError("peer reset"))
+
+                    with patch("gateway.rest_routes.urllib.request.build_opener", return_value=_ResetOpener()):
+                        st1, _, _ = await _asgi_json(
+                            app, "POST", "/v1/net/local_http", {"port": 5173, "method": "POST", "path": "/seed"}, headers=hdrs, port=port
+                        )
+                    self.assertEqual(st1, 502)
+                    self.assertEqual(len(calls_reset), 1, f"Must NOT replay POST to [::1] on reset: {calls_reset}")
+
+                    class _TimeoutOpener:
+                        def open(self, req, timeout=5):
+                            raise TimeoutError("read timed out")
+
+                    with patch("gateway.rest_routes.urllib.request.build_opener", return_value=_TimeoutOpener()):
+                        st2, _, _ = await _asgi_json(
+                            app, "POST", "/v1/net/local_http", {"port": 5173, "method": "GET", "path": "/slow"}, headers=hdrs, port=port
+                        )
+                    self.assertEqual(st2, 502)
+                finally:
+                    app.state.ctx.close_loggers()
+
+        asyncio.run(_run_http())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -6,9 +6,9 @@ Security fixes are backported to the current minor release line only:
 
 | Version | Supported |
 | :--- | :--- |
-| `0.7.x` | Yes |
-| `0.6.x` | Security fixes only |
-| `< 0.6.0` | No |
+| `0.9.x` | Yes |
+| `0.8.x` | Security fixes only |
+| `< 0.8.0` | No |
 
 ## Reporting a Vulnerability
 
@@ -26,16 +26,16 @@ Treat `TASK_GATEWAY_TOKEN` as local developer access inside the configured works
 
 Profiles can be switched live in `http://127.0.0.1:8787/ui` or via `TASK_GATEWAY_SECURITY_PROFILE`:
 
-- **`power` *(default since v0.6.0)***: Full workspace file operations, 10 allowlisted dev tools, workspace-jailed `shell_exec`, persistent background processes (`proc_manage`), guarded `git push` (protected branches, force-push, `--mirror`, and remote branch deletions are blocked), and automatic pre-mutation file checkpoints (21 native MCP tools).
-- **`standard`** (`--standard` / `TASK_GATEWAY_ALLOW_SHELL=0`): Workspace file edits and 10 allowlisted dev tools (`git`, `rg`, `pytest`, `python_check`, `npm_test`, `bun_test`, `go_test`, `cargo_check`, `session_sync`, `wt`) with no arbitrary shell, no `git push`, and write-protected root governance files (`AGENTS.md`, `CLAUDE.md`, `ACTIVE_SESSIONS.md`) (19 native MCP tools).
-- **`readonly`** (`--read-only` / `TASK_GATEWAY_READ_ONLY=1`): Strictly read, glob, search, batch search, outline, image inspection, `workspace_spec`, read-only `git`, and loopback `GET`/`HEAD` probes; zero file writes and zero shell (13 native MCP tools).
+- **`power` *(default since v0.6.0)***: Full workspace file operations, 10 allowlisted dev tools, persistent local memory (`memory_manage`), cross-client collaboration board (`collab_board`), workspace-jailed `shell_exec`, persistent background processes (`proc_manage`), guarded `git push` (protected branches, force-push, `--mirror`, and remote branch deletions are blocked), and automatic pre-mutation file checkpoints (24 native MCP tools; 23 when built-in memory is disabled/delegated).
+- **`standard`** (`--standard` / `TASK_GATEWAY_ALLOW_SHELL=0`): Workspace file edits, `memory_manage`, `collab_board`, and 10 allowlisted dev tools (`git`, `rg`, `pytest`, `python_check`, `npm_test`, `bun_test`, `go_test`, `cargo_check`, `session_sync`, `wt`) with no arbitrary shell, no `git push`, and write-protected root governance files (`AGENTS.md`, `CLAUDE.md`, `ACTIVE_SESSIONS.md`) (22 native MCP tools; 21 when built-in memory is disabled/delegated).
+- **`readonly`** (`--read-only` / `TASK_GATEWAY_READ_ONLY=1`): Strictly read, glob, search, batch search, outline, image inspection, read-only `memory_manage`/`collab_board`, `workspace_spec`, read-only `git`, and loopback `GET`/`HEAD` probes; zero file writes and zero shell (15 native MCP tools; 14 when built-in memory is disabled/delegated).
 - **Emergency Pause (`423 Locked`)**: Flipping **Pause writes** in `/ui` immediately rejects all remote mutations across REST and MCP without terminating running read sessions.
 
 ### 2. PathJail, Secret Exclusions & Checkpoints
 
 - **Workspace & `@mount` confinement**: All file operations are jailed to `TASK_GATEWAY_WORKSPACE_ROOT` and explicit `@alias` mounts (`ro` or `rw`). Path validation rejects NUL bytes, Windows trailing dots/spaces, NTFS Alternate Data Streams (ADS), pre-resolve symlinks/junctions, hardlinks (`st_nlink > 1`), and `.git` internals.
-- **Denied secret directories & globs**: The control directory (`~/.local-agent-gateway`), `.git`, `.ssh`, `.aws`, `.kube`, `.docker`, `.gnupg`, `.cloudflared`, and sensitive filename globs (`.env`, `.env.*`, `*.env`, `.envrc`, `*.pem`, `*.key`, `*.ppk`, `*.p12`, `*.pfx`, `id_rsa*`, `id_ed25519*`, `id_ecdsa*`, `.npmrc`, `.pypirc`, `.netrc`, `_netrc`, `hosts.yml`, `config.local.json`) are blocked from reading, listing, searching, moving, deleting, and checkpoint capture.
-- **OS system folder protection**: Even when opt-in `TASK_GATEWAY_ALLOW_BROAD_ROOTS=1` is enabled, the gateway control dir, secret globs, and OS core folders (`C:\Windows`, `Program Files`, `/proc`, `/sys`, `/dev`, `/etc`, `/boot`, `/root`, `/sbin`, `/bin`, `/lib`, `/lib64`, `/usr`, `/System`, `/Library`, `/private`) remain protected.
+- **Denied secret directories & globs**: The control directory (`~/.local-agent-gateway`), `.git`, `.ssh`, `.aws`, `.kube`, `.docker`, `.gnupg`, `.cloudflared`, and sensitive filename globs (`.env`, `.env.*`, `*.env`, `.envrc`, `*.pem`, `*.key`, `*.ppk`, `*.p12`, `*.pfx`, `*.jks`, `*.keystore`, `*.kdbx`, `*.cred`, `*.secret`, `*.secrets`, `id_rsa*`, `id_ed25519*`, `id_ecdsa*`, `.npmrc`, `.pypirc`, `.netrc`, `_netrc`, `hosts.yml`, `config.local.json`, plus non-manifest `.txt` files containing `secret`/`credential`/`password`/`token`/`api_key`) are blocked from reading, listing, searching, moving, deleting, and checkpoint capture.
+- **OS system folder & loopback control-port protection**: Even when opt-in `TASK_GATEWAY_ALLOW_BROAD_ROOTS=1` is enabled, the gateway control dir, secret globs, and OS core folders (`C:\Windows`, `Program Files`, `/proc`, `/sys`, `/dev`, `/etc`, `/boot`, `/root`, `/sbin`, `/bin`, `/lib`, `/lib64`, `/usr`, `/System`, `/Library`, `/private`) remain protected; `local_http_check` blocks protected local browser/debugger/proxy/GUI control ports (`2375`, `7890`, `7897`, `8384`, `8765`, `8766`, `9097`, `9222`, `9223`, `9229`, `19222`-`19229`) and redacts `Set-Cookie`/`Authorization` response headers.
 - **Pre-mutation checkpoints & output redaction**: Writes, patches, moves, and deletes automatically create rollback snapshots with symlink/ancestor confinement checks, and tool outputs/logs are redacted for tokens, PEM keys, and common secret formats.
 
 ### 3. Loopback-Only Local Console (`/ui`)

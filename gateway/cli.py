@@ -601,16 +601,20 @@ def _run_up(args: argparse.Namespace) -> int:
             ]
             if args.allow_self_workspace:
                 init_cmd.append("--allow-self-workspace")
-            res = subprocess.run(init_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+            init_env = os.environ.copy()
+            if getattr(args, "allow_broad_workspace", False):
+                init_env["TASK_GATEWAY_ALLOW_BROAD_ROOTS"] = "1"
+            res = subprocess.run(init_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=init_env)
             if res.returncode != 0:
                 sys.stderr.write(res.stderr or res.stdout)
                 return res.returncode
         else:
+            cli_allow_broad = bool(getattr(args, "allow_broad_workspace", False))
             try:
                 ws = _validate_cli_workspace(
                     args.workspace,
                     home_dir,
-                    allow_broad=cfg.get_allow_broad_roots(home_dir),
+                    allow_broad=(cli_allow_broad or cfg.get_allow_broad_roots(home_dir)),
                     allow_self=bool(args.allow_self_workspace),
                 )
             except ValueError as exc:
@@ -622,18 +626,18 @@ def _run_up(args: argparse.Namespace) -> int:
             cfg.tighten_file_acl(home_dir, is_dir=True)
             _ensure_ripgreprc(home_dir)
             init_prof = req_profile or "power"
-            cfg.upsert_env_values(
-                env_file,
-                {
-                    "TASK_GATEWAY_TOKEN": secrets.token_hex(32),
-                    "TASK_GATEWAY_PORT": str(init_port),
-                    "TASK_GATEWAY_WORKSPACE_ROOT": str(ws),
-                    "TASK_GATEWAY_SECURITY_PROFILE": init_prof,
-                    "TASK_GATEWAY_ALLOW_SHELL": "1" if init_prof == "power" else "0",
-                    "TASK_GATEWAY_READ_ONLY": "1" if init_prof == "readonly" else "0",
-                    "LAGK_HOME": str(home_dir),
-                },
-            )
+            init_vals: dict[str, str | None] = {
+                "TASK_GATEWAY_TOKEN": secrets.token_hex(32),
+                "TASK_GATEWAY_PORT": str(init_port),
+                "TASK_GATEWAY_WORKSPACE_ROOT": str(ws),
+                "TASK_GATEWAY_SECURITY_PROFILE": init_prof,
+                "TASK_GATEWAY_ALLOW_SHELL": "1" if init_prof == "power" else "0",
+                "TASK_GATEWAY_READ_ONLY": "1" if init_prof == "readonly" else "0",
+                "LAGK_HOME": str(home_dir),
+            }
+            if cli_allow_broad:
+                init_vals["TASK_GATEWAY_ALLOW_BROAD_ROOTS"] = "1"
+            cfg.upsert_env_values(env_file, init_vals)
 
     home_dir.mkdir(parents=True, exist_ok=True)
     for sub in ("state", "logs"):
@@ -641,13 +645,16 @@ def _run_up(args: argparse.Namespace) -> int:
     _ensure_ripgreprc(home_dir)
 
     env_map = cfg.parse_env_file(env_file)
-    allow_broad = (
+    cli_allow_broad = bool(getattr(args, "allow_broad_workspace", False))
+    allow_broad = cli_allow_broad or (
         os.environ.get("TASK_GATEWAY_ALLOW_BROAD_ROOTS", env_map.get("TASK_GATEWAY_ALLOW_BROAD_ROOTS", "0"))
         .strip()
         .lower()
         in ("1", "true", "yes", "on")
     )
     updates: dict[str, str | None] = {}
+    if cli_allow_broad:
+        updates["TASK_GATEWAY_ALLOW_BROAD_ROOTS"] = "1"
     if args.workspace:
         try:
             ws_path = _validate_cli_workspace(
@@ -716,6 +723,8 @@ def _run_up(args: argparse.Namespace) -> int:
         sub_env["TASK_GATEWAY_READ_ONLY"] = "1" if req_profile == "readonly" else "0"
     if args.extra_roots:
         sub_env["TASK_GATEWAY_EXTRA_ROOTS"] = args.extra_roots
+    if cli_allow_broad:
+        sub_env["TASK_GATEWAY_ALLOW_BROAD_ROOTS"] = "1"
 
     gw_kwargs: dict[str, object] = {
         "cwd": str(home_dir),
@@ -882,7 +891,7 @@ def _run_pair(args: argparse.Namespace) -> int:
     return 0
 
 
-def main(argv: list[str] | None = None) -> None:
+def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="gembridge", description="GemBridge unified CLI")
     parser.add_argument("-V", "--version", action="version", version=f"gembridge {_PKG_VERSION}")
     sub = parser.add_subparsers(dest="cmd")
@@ -899,7 +908,8 @@ def main(argv: list[str] | None = None) -> None:
     p_up.add_argument("--extra-roots", default="", help="Extra named mounts, e.g. 'docs:ro=/path/to/docs;libs=/path/to/libs'")
     p_up.add_argument("--copy-token", action="store_true", help="Copy TASK_GATEWAY_TOKEN to clipboard")
     p_up.add_argument("--open", dest="open_browser", action="store_true", help="Open Local Control Center (/ui) in default browser once ready")
-    p_up.add_argument("--allow-self-workspace", "--allow-broad-workspace", dest="allow_self_workspace", action="store_true", help=argparse.SUPPRESS)
+    p_up.add_argument("--allow-self-workspace", dest="allow_self_workspace", action="store_true", help=argparse.SUPPRESS)
+    p_up.add_argument("--allow-broad-workspace", dest="allow_broad_workspace", action="store_true", help=argparse.SUPPRESS)
     p_up.add_argument("--exit-after-ready", action="store_true", help=argparse.SUPPRESS)
 
     p_ui = sub.add_parser("ui", help="Open the Local Control Center (/ui) in your default browser")
@@ -928,6 +938,11 @@ def main(argv: list[str] | None = None) -> None:
     for passthrough in ("init", "verify", "status", "stop", "restart", "rotate-token"):
         p_pt = sub.add_parser(passthrough, help=f"Delegate to GemBridge {passthrough}", add_help=False)
         p_pt.add_argument("rest", nargs=argparse.REMAINDER)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = _build_parser()
 
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     passthrough_cmds = ("init", "verify", "status", "stop", "restart", "rotate-token")

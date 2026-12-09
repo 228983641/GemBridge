@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.9.3] - 2026-12-09
+
+### Security
+- **Block `git grep -O` / `--open-files-in-pager` execution (`exec_policy.py`)**: Added `--open-files-in-pager` to `GIT_FORBIDDEN_LONG_FLAGS` and blocked any short flag containing `O` (`-O`, `-Oprog`, `-nOprog`) on `git grep`, preventing external program invocation in `readonly` and `standard` profiles.
+- **Fail-closed `rg` output filtering & format lock (`exec_policy.py`)**: Removed `-I`, `-0`, `--no-filename`, `--heading`, and `--json` from the `rg` flag allowlist, placed mandatory `--with-filename --no-heading --line-number --color=never` flags AFTER user flags, excluded custom `home_dir` relative to both `cwd` and `workspace_root`, and converted `filter_rg_sensitive_output` to strict fail-closed handling (including `-C`/`-A`/`-B` `path-lineno-text` context lines, NUL bytes, JSON paths, and parse errors).
+- **Runner write & `:ro` mount jails (`exec_policy.py`)**: Blocked `pytest --debug` and write-jailed `--cov-report` `:` target paths; enforced `for_write=True` on mutating `ruff format` (without `--check`/`--diff`) and `--fix`/`--fix-only`/`--unsafe-fixes`; jailed `mypy --custom-typeshed-dir` (read) and 7 `*-report` / `--export-types` flags (write); changed `cargo --target-dir` validation to `for_write=True`.
+
+### Fixed
+- **Append-only monotonic cursor in `PersistentProcessManager` (`runtime_extras.py`)**: Replaced in-place tail re-redaction with an uncommitted `pending_tail` line buffer (`stage_raw_output_locked` / `flush_pending_locked`) so early polls never leak partial split tokens and committed ring-buffer offsets stay strictly monotonic without dropping subsequent log lines.
+- **Safe `local_http_check` IPv6 fallback & bare timeout handling (`rest_routes.py`)**: Restricted `[::1]` fallback strictly to immediate connect-refused/unreachable errors (eliminating duplicate `POST`/`PUT`/`DELETE` replays on timeouts or connection resets) and mapped bare `(TimeoutError, socket.timeout)` to `502` instead of `400`.
+- **Smart `.venv` module probing (`exec_policy.py`)**: Added zero-subprocess `_venv_has_module` checks to `_resolve_project_python` so `pytest` / `ruff` / `mypy` skip project `.venv` directories that lack those tools and cleanly fall back to an interpreter/PATH binary that has them.
+- **CLI `--allow-broad-workspace` flag separation (`cli.py`)**: Split `--allow-broad-workspace` from `--allow-self-workspace` into an independent `dest` and propagated `TASK_GATEWAY_ALLOW_BROAD_ROOTS=1` into init, `gateway.env`, and gateway subprocesses.
+- **Broad-root checkpoint scoping & `SECURITY.md` alignment (`rest_routes.py`, `SECURITY.md`)**: Filtered `collab_board(action="resume", scope="project:<name>")` `recent_checkpoints` by project path segment on broad drive roots, and updated `SECURITY.md` to `0.9.x` support and `24 / 22 / 15` native MCP tool counts.
+- **Expanded regression tests**: Added 3 new regression groups (`test_16`, `test_17`, `test_18`) in `tests/test_v092_security_and_reliability_audit.py` (74 unit tests + 39 E2E checks).
+
 ## [0.9.2] - 2026-12-09
 
 ### Security
@@ -150,7 +165,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 - Initial public release of `local-agent-gateway-kit`: loopback Starlette/Uvicorn REST task gateway (`/v1/*`, `/jobs`), `session_sync.py` SQLite WAL handoff (`ACTIVE_SESSIONS.md`), `wt.py` worktree manager, `init.py` setup script, Windows/Linux CI, SVG architecture diagram, and English/Chinese READMEs.
 
-[Unreleased]: https://github.com/mingzi206-gh/GemBridge/compare/v0.9.2...HEAD
+[Unreleased]: https://github.com/mingzi206-gh/GemBridge/compare/v0.9.3...HEAD
+[0.9.3]: https://github.com/mingzi206-gh/GemBridge/compare/v0.9.2...v0.9.3
 [0.9.2]: https://github.com/mingzi206-gh/GemBridge/compare/v0.9.1...v0.9.2
 [0.9.1]: https://github.com/mingzi206-gh/GemBridge/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/mingzi206-gh/GemBridge/compare/v0.8.0...v0.9.0

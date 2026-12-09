@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 import secrets
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -955,6 +956,18 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
                     out_h[hkl] = "[REDACTED]" if hkl in _SENSITIVE_RESP_HEADERS else ctx.redact(str(hv))
                 return out_h
 
+            def _is_connect_refused(reason: Any) -> bool:
+                if isinstance(reason, ConnectionRefusedError):
+                    return True
+                if isinstance(reason, OSError):
+                    err_no = getattr(reason, "errno", None)
+                    win_err = getattr(reason, "winerror", None)
+                    if err_no in (errno.ECONNREFUSED, errno.EADDRNOTAVAIL, errno.ENETUNREACH):
+                        return True
+                    if win_err in (10061, 10049, 10051):
+                        return True
+                return False
+
             def _probe() -> dict[str, Any]:
                 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectLocal())
                 candidates = [
@@ -976,7 +989,8 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
                         hdrs = _redact_resp_headers(exc.headers)
                     except urllib.error.URLError as exc:
                         last_url_err = exc
-                        if idx_c == 0 and isinstance(exc.reason, (ConnectionRefusedError, TimeoutError, OSError)):
+                        # Only fall back to [::1] on immediate connect-refused/unreachable; never replay on timeout/reset.
+                        if idx_c == 0 and _is_connect_refused(exc.reason):
                             continue
                         raise
                     elapsed = round(time.monotonic() - t0, 3)
@@ -1000,8 +1014,10 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
             return JSONResponse(res)
         except BodyTooLargeError as e:
             return _error_json(ctx, 413, str(e), hint=f"Keep request JSON body under {ctx.max_request_body_bytes // (1024 * 1024)} MiB.")
+        except (TimeoutError, socket.timeout) as e:
+            return _error_json(ctx, 502, f"Local loopback probe timed out: {e}", hint="Increase timeout_sec or check if the local dev server is hanging.")
         except urllib.error.URLError as e:
-            return _error_json(ctx, 502, f"Local loopback probe failed: {e.reason}", hint="Check that your local dev server is listening on 127.0.0.1:<port>.")
+            return _error_json(ctx, 502, f"Local loopback probe failed: {e.reason}", hint="Check that your local dev server is listening on 127.0.0.1 or [::1]:<port>.")
         except Exception as e:
             return _error_json(ctx, 400, str(e))
 
@@ -3005,16 +3021,34 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
         try:
             def _collect_resume() -> dict[str, Any]:
                 bundle = ctx.collab.get_resume_bundle(scope=scope, thread_id=thread_id)
-                recent_cps = ctx.checkpoints.list_checkpoints(limit=5)
+                ws = ctx.runtime.get_workspace_root()
+                is_broad_ws = cfg.is_broad_root_dir(ws)
                 proj = ""
                 if scope.startswith("project:"):
                     proj = scope[len("project:"):]
                 elif scope and scope != "global":
                     proj = scope
+                elif not is_broad_ws:
+                    proj = ws.name
+                if proj and is_broad_ws:
+                    proj_low = proj.strip().lower()
+                    raw_cps = ctx.checkpoints.list_checkpoints(limit=30)
+                    recent_cps: list[dict[str, Any]] = []
+                    for cp in raw_cps:
+                        cp_paths = cp.get("files") or cp.get("paths") or []
+                        matched_proj = False
+                        for cp_p in cp_paths:
+                            p_str = str(cp_p.get("path") if isinstance(cp_p, dict) else cp_p or "").replace("\\", "/").lower()
+                            segs = [s.lstrip("@") for s in p_str.strip("/").split("/") if s]
+                            if proj_low in segs:
+                                matched_proj = True
+                                break
+                        if matched_proj:
+                            recent_cps.append(cp)
+                            if len(recent_cps) >= 5:
+                                break
                 else:
-                    ws = ctx.runtime.get_workspace_root()
-                    if not cfg.is_broad_root_dir(ws):
-                        proj = ws.name
+                    recent_cps = ctx.checkpoints.list_checkpoints(limit=5)
                 pinned_rules: list[dict[str, Any]] = []
                 if ctx.runtime.is_builtin_memory_enabled():
                     mem_dig = ctx.memory.get_spec_digest(project=proj, max_tokens=250)
