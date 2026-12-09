@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.9.4] - 2026-12-09
+
+### Fixed
+- **Fix `git diff` `exit_code=128` on dirty repositories (`exec_policy.py`)**: Removed broken `-c diff.external=` (which caused Git to attempt spawning an empty-string binary whenever files had diffs) and replaced it with native `--no-ext-diff --no-textconv` injected directly on `git diff`, `git show`, and `git log`.
+- **Restore `rg --no-ignore` / `--no-ignore-vcs` for build-artifact debugging (`exec_policy.py`)**: Re-allowed `--no-ignore` and `--no-ignore-vcs` so developers can search gitignored `dist/` / `build/` / `.next/` outputs while `-u`/`--unrestricted`, high-precedence `--iglob !` secret exclusions, dynamic `home_dir`/OS exclusions, and fail-closed `filter_rg_sensitive_output` remain enforced.
+- **Template exemptions & expanded modern source extensions (`security.py`)**: Exempted safe template files (`.env.example`, `.env.sample`, `.env.template`, `.env.dist`, `*.example`/`*.sample`/`*.template`) and expanded `SAFE_SOURCE_CODE_EXTS` with modern languages/templates (`.dart`, `.astro`, `.zig`, `.lua`, `.ex`, `.exs`, `.sol`, `.tf`, `.hcl`, `.prisma`, `.mdx`, `.gd`, `.wgsl`, `.glsl`, etc.) while keeping real secrets and config stores strictly blocked.
+- **Zero-lag interactive REPL prompts & `wait_pattern` matching (`runtime_extras.py`)**: Added `:` to interactive prompt endings and enabled immediate flush when `wait_pattern` / `ready_pattern` matches non-secret `pending_tail` content.
+- **Priority-preserving `initialize.instructions` truncation (`mcp_server.py`)**: When a workspace has many mounts or Hub servers exceeding the `1,400`-char Turn-0 ceiling, low-priority verbose segments are trimmed first so `Power mode`, `NEVER run sleep`, `broad drive root`, handoff beacons, and external memory notices are never dropped.
+
 ## [0.9.3] - 2026-12-09
 
 ### Security
@@ -165,7 +174,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 - Initial public release of `local-agent-gateway-kit`: loopback Starlette/Uvicorn REST task gateway (`/v1/*`, `/jobs`), `session_sync.py` SQLite WAL handoff (`ACTIVE_SESSIONS.md`), `wt.py` worktree manager, `init.py` setup script, Windows/Linux CI, SVG architecture diagram, and English/Chinese READMEs.
 
-[Unreleased]: https://github.com/mingzi206-gh/GemBridge/compare/v0.9.3...HEAD
+[Unreleased]: https://github.com/mingzi206-gh/GemBridge/compare/v0.9.4...HEAD
+[0.9.4]: https://github.com/mingzi206-gh/GemBridge/compare/v0.9.3...v0.9.4
 [0.9.3]: https://github.com/mingzi206-gh/GemBridge/compare/v0.9.2...v0.9.3
 [0.9.2]: https://github.com/mingzi206-gh/GemBridge/compare/v0.9.1...v0.9.2
 [0.9.1]: https://github.com/mingzi206-gh/GemBridge/compare/v0.9.0...v0.9.1

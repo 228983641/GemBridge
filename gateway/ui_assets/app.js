@@ -1525,7 +1525,7 @@ function renderAuditOnly() {
 
 function render(d) {
   latestData = d;
-  const fallbackVer = (typeof DEFAULT_VERSION === "string" && DEFAULT_VERSION) ? DEFAULT_VERSION : "0.9.3";
+  const fallbackVer = (typeof DEFAULT_VERSION === "string" && DEFAULT_VERSION) ? DEFAULT_VERSION : "0.9.4";
   const fullVer = "v" + (d.version || fallbackVer);
   const shortVer = fullVer.split("-")[0];
   const verEl = document.getElementById("rail-ver");

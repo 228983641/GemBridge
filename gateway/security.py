@@ -146,12 +146,16 @@ SAFE_SOURCE_CODE_EXTS = frozenset(
         ".jsx",
         ".mjs",
         ".cjs",
+        ".mts",
+        ".cts",
         ".go",
         ".rs",
         ".java",
         ".kt",
         ".kts",
         ".scala",
+        ".groovy",
+        ".gradle",
         ".c",
         ".cc",
         ".cpp",
@@ -163,9 +167,21 @@ SAFE_SOURCE_CODE_EXTS = frozenset(
         ".rb",
         ".php",
         ".swift",
+        ".dart",
+        ".zig",
+        ".lua",
+        ".nim",
+        ".ex",
+        ".exs",
+        ".erl",
+        ".clj",
+        ".cljs",
+        ".r",
+        ".jl",
         ".m",
         ".mm",
         ".md",
+        ".mdx",
         ".markdown",
         ".rst",
         ".adoc",
@@ -173,18 +189,38 @@ SAFE_SOURCE_CODE_EXTS = frozenset(
         ".htm",
         ".css",
         ".scss",
+        ".sass",
         ".less",
+        ".styl",
         ".vue",
         ".svelte",
+        ".astro",
+        ".pug",
+        ".ejs",
+        ".hbs",
+        ".twig",
+        ".jinja",
+        ".jinja2",
+        ".njk",
         ".sql",
+        ".prisma",
         ".graphql",
         ".proto",
+        ".tf",
+        ".hcl",
+        ".sol",
+        ".move",
+        ".gd",
+        ".wgsl",
+        ".glsl",
+        ".hlsl",
         ".sh",
         ".bash",
         ".zsh",
         ".ps1",
     }
 )
+SAFE_TEMPLATE_SUFFIXES = (".example", ".sample", ".template", ".dist")
 SECRET_CONFIG_GLOBS = tuple(
     f"*{kw}*{ext}"
     for kw in ("secret", "credential")
@@ -825,6 +861,16 @@ def _is_sensitive_path(
     name_low = resolved.name.lower()
     if name_low == ".git":
         return True
+    if any(name_low.endswith(ts) for ts in SAFE_TEMPLATE_SUFFIXES):
+        base_before_tpl = name_low
+        for ts in SAFE_TEMPLATE_SUFFIXES:
+            if base_before_tpl.endswith(ts):
+                base_before_tpl = base_before_tpl[: -len(ts)]
+                break
+        if base_before_tpl.endswith((".pem", ".key", ".ppk", ".p12", ".pfx", ".jks", ".keystore", ".kdbx")):
+            return True
+        # Allow example/sample/template files (e.g. .env.example, secrets.yaml.sample) for developer UX.
+        return False
     if any(fnmatch.fnmatch(name_low, pat) for pat in DENIED_NAME_GLOBS):
         return True
     stem_low = resolved.stem.lower()

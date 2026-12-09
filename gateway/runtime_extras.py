@@ -699,6 +699,16 @@ class CheckpointStore:
             }
 
 
+_PARTIAL_SECRET_TAIL_RE = re.compile(
+    r"(?:gh[pousr]_|sk-[A-Za-z0-9]|AIza|AKIA|xox[baprs]-|tskey-|pypi-|Bearer\s+\S|(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|APIKEY)\s*[=:])",
+    re.IGNORECASE,
+)
+
+
+def _is_partial_secret_tail(text: str) -> bool:
+    return bool(text and _PARTIAL_SECRET_TAIL_RE.search(text))
+
+
 class _ManagedProcess:
     def __init__(
         self,
@@ -769,14 +779,25 @@ class _ManagedProcess:
         *,
         force: bool = False,
         idle_sec: float = 0.15,
+        match_re: re.Pattern[str] | None = None,
+        local_start: int = 0,
     ) -> None:
-        """Commit pending_tail on EOF/exit or after interactive idle timeout without leaking mid-token secrets."""
+        """Commit pending_tail on EOF/exit, safe wait_pattern hit, or idle timeout without leaking split secrets."""
         if not self.pending_tail:
             return
         if not force:
+            if (
+                match_re is not None
+                and not _is_partial_secret_tail(self.pending_tail)
+                and match_re.search(self.buf[local_start:] + self.pending_tail)
+            ):
+                force = True
+        if not force:
             eff_idle = idle_sec
-            # Hold open token-like assignments slightly longer so split flushes can complete before commit.
-            if not self.pending_tail.endswith((" ", "\t", ">", "?", "$", "#")):
+            # Hold open token-like tails slightly longer so split flushes can complete before commit.
+            if _is_partial_secret_tail(self.pending_tail) or not self.pending_tail.endswith(
+                (" ", "\t", ">", "?", "$", "#", ":")
+            ):
                 eff_idle = max(eff_idle, 0.28)
             if (time.monotonic() - self.pending_updated_at) < eff_idle:
                 return
@@ -1004,7 +1025,7 @@ class PersistentProcessManager:
                 with mp.lock:
                     mp.refresh_status_locked()
                     exited = mp.status != "running" and mp.active_readers <= 0
-                    mp.flush_pending_locked(self._redact_fn, force=exited)
+                    mp.flush_pending_locked(self._redact_fn, force=exited, match_re=ready_re, local_start=0)
                     buf_snapshot = mp.buf
                 # Run user regex outside mp.lock so reader threads are never blocked.
                 pat_ok = True if ready_re is None else bool(ready_re.search(buf_snapshot))
@@ -1071,9 +1092,9 @@ class PersistentProcessManager:
                 with mp.lock:
                     mp.refresh_status_locked()
                     exited = mp.status != "running" and mp.active_readers <= 0
-                    mp.flush_pending_locked(self._redact_fn, force=exited)
                     eff_start = max(cur, mp.base_offset)
                     local_start = eff_start - mp.base_offset
+                    mp.flush_pending_locked(self._redact_fn, force=exited, match_re=wait_re, local_start=local_start)
                     avail = mp.buf[local_start:]
                     cur_end = mp.base_offset + len(mp.buf)
                 if wait_re is not None:

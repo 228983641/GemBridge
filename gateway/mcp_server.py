@@ -79,7 +79,7 @@ SUPPORTED_MCP_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"
 DEFAULT_MCP_VERSION = SUPPORTED_MCP_VERSIONS[0]
 MCP_SERVER_NAME = "gembridge"
 log = logging.getLogger("gembridge.mcp")
-MCP_SERVER_VERSION = str(_PKG_VERSION or "0.9.3")
+MCP_SERVER_VERSION = str(_PKG_VERSION or "0.9.4")
 
 SSE_MAX_GLOBAL_STREAMS = 8
 SSE_MAX_SESSION_STREAMS = 2
@@ -1804,14 +1804,31 @@ def build_mcp_and_oauth_routes(
         _MAX_INSTR_CHARS = 1400
         joined = " ".join(parts)
         if len(joined) > _MAX_INSTR_CHARS:
-            kept: list[str] = []
-            cur_len = 0
-            for seg in parts:
-                add = len(seg) + (1 if kept else 0)
-                if cur_len + add <= _MAX_INSTR_CHARS:
-                    kept.append(seg)
-                    cur_len += add
-            joined = " ".join(kept)[:_MAX_INSTR_CHARS]
+            # Drop lower-priority verbose segments first (keeping identity, handoff beacon,
+            # external-memory notice, broad-root guardrail, and Power mode / anti-sleep intact).
+            def _seg_priority(seg: str, idx: int) -> int:
+                if idx == 0:
+                    return 0
+                if seg.startswith(("Power mode:", "NEVER run sleep", "READ-ONLY mode", "Workspace is a broad drive root")):
+                    return 0
+                if seg.startswith(("Active handoff available", "Recent local activity detected")):
+                    return 0
+                if "external memory" in seg.lower() or "auto-promote to background hub_* jobs" in seg:
+                    return 1
+                if seg.startswith(("Edit with files_patch", "Orient in 1 call")):
+                    return 2
+                return 3
+
+            indexed = list(enumerate(parts))
+            # Greedily keep highest-priority segments within budget, then restore original order.
+            selected_idxs: set[int] = set()
+            used = 0
+            for idx_s, seg in sorted(indexed, key=lambda pair: (_seg_priority(pair[1], pair[0]), pair[0])):
+                add = len(seg) + (1 if selected_idxs else 0)
+                if used + add <= _MAX_INSTR_CHARS:
+                    selected_idxs.add(idx_s)
+                    used += add
+            joined = " ".join(seg for idx_s, seg in indexed if idx_s in selected_idxs)[:_MAX_INSTR_CHARS]
         return joined
 
     async def _handle_jsonrpc_message(

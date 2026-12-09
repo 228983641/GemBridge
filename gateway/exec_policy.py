@@ -468,6 +468,8 @@ _RG_BOOL_LONG = frozenset(
         "--invert-match",
         "--only-matching",
         "--hidden",
+        "--no-ignore",
+        "--no-ignore-vcs",
         "--multiline",
         "--multiline-dotall",
         "--pcre2",
@@ -698,8 +700,6 @@ def _build_git_argv(
             "core.pager=cat",
             "-c",
             "protocol.ext.allow=never",
-            "-c",
-            "diff.external=",
             *rest,
         ], effective_cwd, active_root
 
@@ -900,6 +900,9 @@ def _build_git_argv(
             else:
                 rest = [*rest, *GIT_SENSITIVE_ADD_EXCLUDES]
 
+    if subcmd in ("diff", "show", "log"):
+        rest = [subcmd, "--no-ext-diff", "--no-textconv", *rest[1:]]
+
     git_bin = _find_safe_exec(ctx, ("git.exe", "git") if os.name == "nt" else ("git",), "git")
     return [
         git_bin,
@@ -910,8 +913,6 @@ def _build_git_argv(
         "core.pager=cat",
         "-c",
         "protocol.ext.allow=never",
-        "-c",
-        "diff.external=",
         *rest,
     ], effective_cwd, active_root
 
@@ -961,7 +962,7 @@ def _build_rg_argv(ctx: GatewayContext, args: list[str], cwd_resolved: Path) -> 
             else:
                 raise GatewayPermissionError(
                     f"rg flag not allowed: {a}",
-                    hint="Use standard search flags (--ignore-case, --glob, --type, --hidden, -n, -C, -e); --no-ignore/--unrestricted/-u are blocked.",
+                    hint="Use standard search flags (--ignore-case, --glob, --type, --hidden, --no-ignore, -n, -C, -e); -u/--unrestricted/--pre/-I/--json are blocked.",
                 )
         elif a.startswith("-") and len(a) > 1:
             chars = a[1:]

@@ -195,12 +195,19 @@ class TestV092SecurityAndReliabilityAudit(unittest.TestCase):
                     ["-u", "foo"],
                     ["-uuu", "foo"],
                     ["--unrestricted", "foo"],
-                    ["--no-ignore", "foo"],
-                    ["--no-ignore-vcs", "foo"],
                     ["--pre=cat", "foo"],
                 ):
                     with self.assertRaises(security.GatewayPermissionError, msg=f"Should block rg {bad}"):
                         exec_policy._build_rg_argv(ctx, bad, ws)
+
+                from unittest.mock import patch
+
+                with patch("gateway.exec_policy._resolve_rg_exec", return_value="rg"):
+                    for ok_args in (["--no-ignore", "foo"], ["--no-ignore-vcs", "foo"]):
+                        argv = exec_policy._build_rg_argv(ctx, ok_args, ws)
+                        self.assertIn(ok_args[0], argv)
+                        self.assertIn("!.env", argv)
+                        self.assertIn("!*.env", argv)
 
                 raw_out = (
                     "app.py:10:hello = 1\n"
@@ -671,6 +678,194 @@ class TestV092SecurityAndReliabilityAudit(unittest.TestCase):
                     app.state.ctx.close_loggers()
 
         asyncio.run(_run_http())
+
+    def test_19_v094_ux_git_diff_templates_rg_no_ignore_repl_and_instr_priority(self) -> None:
+        import subprocess
+        import time
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory(prefix="lagk_v094_") as tmp:
+            base = Path(tmp)
+            ws = base / "ws"
+            home = base / "home"
+            ws.mkdir()
+            home.mkdir()
+            app = task_gateway.create_app(
+                home_dir=home,
+                env_overrides={
+                    "TASK_GATEWAY_TOKEN": "v094-" + secrets.token_hex(16),
+                    "TASK_GATEWAY_WORKSPACE_ROOT": str(ws),
+                    "TASK_GATEWAY_SECURITY_PROFILE": "standard",
+                },
+            )
+            ctx = app.state.ctx
+            try:
+                # 1) Live dirty git repo: git diff must succeed (rc=0, no diff.external= crash)
+                git_env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@e.com", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@e.com"}
+                subprocess.run(["git", "init", "-q"], cwd=str(ws), check=True, env=git_env)
+                sample = ws / "demo.py"
+                sample.write_text("x = 1\n", encoding="utf-8")
+                subprocess.run(["git", "add", "demo.py"], cwd=str(ws), check=True, env=git_env)
+                subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(ws), check=True, env=git_env)
+                sample.write_text("x = 2\n", encoding="utf-8")
+
+                diff_argv, _, _ = exec_policy._build_git_argv(ctx, ["diff"], ws)
+                self.assertNotIn("diff.external=", diff_argv)
+                self.assertIn("--no-ext-diff", diff_argv)
+                self.assertIn("--no-textconv", diff_argv)
+                res_diff = subprocess.run(diff_argv, cwd=str(ws), capture_output=True, text=True, timeout=15)
+                self.assertEqual(res_diff.returncode, 0, f"git diff failed: {res_diff.stderr}")
+                self.assertIn("+x = 2", res_diff.stdout)
+
+                show_argv, _, _ = exec_policy._build_git_argv(ctx, ["show", "--stat", "HEAD"], ws)
+                self.assertIn("--no-ext-diff", show_argv)
+                self.assertIn("--no-textconv", show_argv)
+                res_show = subprocess.run(show_argv, cwd=str(ws), capture_output=True, text=True, timeout=15)
+                self.assertEqual(res_show.returncode, 0, f"git show failed: {res_show.stderr}")
+
+                log_argv, _, _ = exec_policy._build_git_argv(ctx, ["log", "-n", "1"], ws)
+                self.assertIn("--no-ext-diff", log_argv)
+                self.assertIn("--no-textconv", log_argv)
+                res_log = subprocess.run(log_argv, cwd=str(ws), capture_output=True, text=True, timeout=15)
+                self.assertEqual(res_log.returncode, 0, f"git log failed: {res_log.stderr}")
+
+                # 2) Safe .env.example templates & modern source extensions allowed; real secrets stay blocked
+                for allowed_name in (
+                    ".env.example",
+                    ".env.sample",
+                    ".env.template",
+                    ".env.dist",
+                    "secret_config.json.example",
+                    "token_helper.dart",
+                    "reset_password.astro",
+                    "auth_token.sol",
+                    "secret_policy.tf",
+                    "auth_token.lua",
+                    "password_reset.prisma",
+                ):
+                    p = ws / allowed_name
+                    p.write_text("placeholder=1\n", encoding="utf-8")
+                    self.assertFalse(security._is_sensitive_path(ctx, p.resolve(), allowed_name), f"Should allow: {allowed_name}")
+
+                for blocked_name in (
+                    ".env",
+                    ".env.local",
+                    ".env.production",
+                    "passwords.txt",
+                    "secret_config.json",
+                    "private.key.example",
+                    "ca.pem.example",
+                    "vault.kdbx",
+                ):
+                    p = ws / blocked_name
+                    p.write_text("secret=1\n", encoding="utf-8")
+                    self.assertTrue(security._is_sensitive_path(ctx, p.resolve(), blocked_name), f"Should block: {blocked_name}")
+
+                # 3) rg --no-ignore allowed while secret exclusions stay active
+                with patch("gateway.exec_policy._resolve_rg_exec", return_value="rg"):
+                    rg_argv = exec_policy._build_rg_argv(ctx, ["--no-ignore", "NEEDLE"], ws)
+                self.assertIn("--no-ignore", rg_argv)
+                self.assertIn("!.env", rg_argv)
+                self.assertIn("--with-filename", rg_argv)
+
+                # 4) REPL non-secret prompt with ':' flushes immediately on ready_pattern without leaking split secrets
+                mgr = runtime_extras.PersistentProcessManager(
+                    kill_tree_fn=exec_policy._kill_proc_tree,
+                    env_fn=lambda: dict(os.environ),
+                    redact_fn=lambda s: cfg.redact_secrets(s),
+                    clean_fn=lambda s: s,
+                )
+                prompt_code = (
+                    "import sys, time; "
+                    "sys.stdout.write('Enter choice (READY): '); sys.stdout.flush(); "
+                    "time.sleep(3.0)"
+                )
+                t0 = time.monotonic()
+                started = mgr.start(
+                    command_argv=[sys.executable, "-u", "-c", prompt_code],
+                    cwd=ws,
+                    display_cwd=".",
+                    label="repl-prompt",
+                    ready_pattern="READY",
+                    wait_timeout_sec=2.0,
+                )
+                elapsed = time.monotonic() - t0
+                pid_key = started["proc_id"]
+                try:
+                    self.assertTrue(started.get("ready"), f"Prompt without newline should match ready_pattern: {started}")
+                    self.assertLess(elapsed, 1.5, f"Prompt should flush immediately without waiting for timeout ({elapsed:.2f}s)")
+                    self.assertIn("Enter choice (READY):", started.get("output", ""))
+                finally:
+                    mgr.stop(pid_key)
+
+                # 5) Priority-preserving initialize.instructions keeps critical rules <= 1400 chars under heavy bloat
+                tok = "prio-" + secrets.token_hex(16)
+                store = mcp_server.OAuthStore(base / "oauth_prio.db", api_token=tok)
+                routes = mcp_server.build_mcp_and_oauth_routes(
+                    oauth_store=store,
+                    workspace_root=Path("D:/"),
+                    public_url_configured="https://gw.example",
+                    bind_port=8787,
+                    trusted_proxy_hops=1,
+                    api_token=tok,
+                    check_auth=lambda _req: (True, None),
+                    record_auth_failure=lambda _ip: None,
+                    is_ip_rate_limited=lambda _ip: False,
+                    client_ip=lambda _req: "127.0.0.1",
+                    audit_event=lambda *_a, **_kw: None,
+                    max_body_bytes=1024 * 1024,
+                    handlers={},
+                    allow_shell=True,
+                    read_only=False,
+                    get_runtime_state=lambda: {
+                        "workspace_root": Path("D:/"),
+                        "allow_shell": True,
+                        "read_only": False,
+                        "allow_desktop_handoff": True,
+                        "builtin_memory_enabled": False,
+                        "is_broad_workspace": True,
+                        "shell_dialect": "Windows PowerShell 5.1 (chain with ';', NOT '&&')",
+                        "mount_aliases": [{"alias": f"very_long_workspace_mount_alias_{i:02d}", "mode": "ro"} for i in range(10)],
+                        "hub_summary": (
+                            "MCP Hub: very-long-server-alpha(direct, 18t), very-long-server-beta(direct, 14t), "
+                            "very-long-server-gamma(catalog, 26t), very-long-server-delta(catalog, 19t), "
+                            "very-long-server-epsilon(direct, 11t), very-long-server-zeta(catalog, 22t) +4 more. "
+                            "Use mcp_hub_tools to search/call catalog tools. Long-running Hub calls auto-promote to background hub_* jobs."
+                        ),
+                        "external_memory_servers": ["magpie-memory"],
+                        "desktop_clis": ["agent-desktop"],
+                        "handoff_beacon": {
+                            "has_handoff": True,
+                            "handoff_seq": 88,
+                            "handoff_author": "web-architect",
+                            "handoff_scope": "project:local-agent-gateway-kit",
+                            "handoff_age_min": 1,
+                            "recent_activity_count": 25,
+                        },
+                    },
+                )
+                from starlette.applications import Starlette
+
+                mcp_app = Starlette(routes=routes)
+                st_m, _, data_m = asyncio.run(
+                    _asgi_json(
+                        mcp_app,
+                        "POST",
+                        "/mcp",
+                        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}},
+                        headers={"Authorization": f"Bearer {tok}"},
+                    )
+                )
+                self.assertEqual(st_m, 200)
+                instr = (data_m.get("result") or {}).get("instructions") or ""
+                self.assertLessEqual(len(instr), 1400, f"instructions exceeded 1400 ({len(instr)}): {instr}")
+                self.assertIn("Power mode", instr)
+                self.assertIn("NEVER run sleep", instr)
+                self.assertIn("broad drive root", instr)
+                self.assertIn("Active handoff available", instr)
+                self.assertIn("magpie-memory", instr)
+            finally:
+                ctx.close_loggers()
 
 
 if __name__ == "__main__":
