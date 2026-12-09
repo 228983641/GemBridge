@@ -772,8 +772,12 @@ def _run_up(args: argparse.Namespace) -> int:
             else:
                 os.environ["LAGK_HOME"] = prev_home
 
-        allow_desktop_eff = cfg.is_truthy(env_map.get("TASK_GATEWAY_ALLOW_DESKTOP_HANDOFF", "0"))
-        builtin_memory_eff = not cfg.is_falsy(env_map.get("TASK_GATEWAY_BUILTIN_MEMORY", "1"))
+        allow_desktop_eff = str(env_map.get("TASK_GATEWAY_ALLOW_DESKTOP_HANDOFF", "0")).strip().lower() in (
+            "1", "true", "yes", "on",
+        )
+        builtin_memory_eff = str(env_map.get("TASK_GATEWAY_BUILTIN_MEMORY", "1")).strip().lower() not in (
+            "0", "false", "no", "off",
+        )
         tools_cnt = len(
             mcp_server.list_effective_tool_names(
                 allow_shell=allow_shell_eff,
