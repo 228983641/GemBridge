@@ -347,7 +347,7 @@ class TestMcpHubAsyncLifecycle(unittest.TestCase):
                     "        elif tn == 'think_slow':\n"
                     "            delay = float((p.get('arguments') or {}).get('delay', 0.35))\n"
                     "            time.sleep(delay)\n"
-                    "            emit({'jsonrpc': '2.0', 'id': mid, 'result': {'content': [{'type': 'text', 'text': f'carbon_answer_{delay}'}], 'isError': False}})\n",
+                    "            emit({'jsonrpc': '2.0', 'id': mid, 'result': {'content': [{'type': 'text', 'text': f'slow_answer_{delay}'}], 'isError': False}})\n",
                     encoding="utf-8",
                 )
 
@@ -358,7 +358,7 @@ class TestMcpHubAsyncLifecycle(unittest.TestCase):
                     workspace_root=ws_dir,
                     kill_tree_fn=_kill_tree_simple,
                     call_timeout_sec=10.0,
-                    sync_grace_sec=0.12,
+                    sync_grace_sec=0.35,
                     init_timeout_sec=5.0,
                 )
                 hub.bind_loop(asyncio.get_running_loop())
@@ -385,10 +385,11 @@ class TestMcpHubAsyncLifecycle(unittest.TestCase):
                     self.assertTrue(pr2["ok"], pr2)
 
                     # 0. Child server requesting roots/list receives workspace_root file:// URI
-                    roots_res = await hub.call_tool("ask_roots", {}, server_name="slowsrv")
+                    roots_res = await hub.call_tool("ask_roots", {}, server_name="slowsrv", wait_sec=5.0)
                     self.assertFalse(roots_res.get("isError"), roots_res)
                     roots_txt = roots_res["content"][0]["text"]
                     roots_parsed = json.loads(roots_txt)
+                    self.assertIsInstance(roots_parsed, list, roots_parsed)
                     self.assertEqual(len(roots_parsed), 1)
                     self.assertEqual(roots_parsed[0]["uri"], ws_dir.resolve().as_uri())
 
@@ -401,7 +402,7 @@ class TestMcpHubAsyncLifecycle(unittest.TestCase):
                     # 2. Direct-mode exposed tool (>sync_grace_sec) auto-promotes without mcp_hub_call
                     d_handled, d_promo = await hub.handle_meta_or_bridged_call(
                         "directsrv__think_slow",
-                        {"delay": 0.40},
+                        {"delay": 0.75},
                         read_only=True,
                     )
                     self.assertTrue(d_handled)
@@ -419,7 +420,7 @@ class TestMcpHubAsyncLifecycle(unittest.TestCase):
                     self.assertEqual(done_job["status"], "succeeded")
                     self.assertEqual(done_job["exit_code"], 0)
                     self.assertFalse(done_job["is_error"])
-                    self.assertIn("carbon_answer_0.4", done_job["stdout"])
+                    self.assertIn("slow_answer_0.75", done_job["stdout"])
                     self.assertNotIn("result", done_job)
                     self.assertNotIn("structured_content", done_job)
                     self.assertTrue(any(j["job_id"] == d_job_id for j in hub.list_hub_jobs(10)))

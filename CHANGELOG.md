@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-09
+
+### Changed
+- **Multi-client / multi-agent terminology alignment**: Updated MCP tool descriptions (`collab_board`), Turn-0 `initialize.instructions`, OAuth 2.1 consent labels/placeholders, `/ui` strings (`console.html`, `i18n.js`, `app.js`), and English/Chinese READMEs to consistently frame collaboration features around cross-client / multi-agent workflows (e.g. web architecture review to local CLI/IDE implementation) without changing any runtime behavior.
+- **Open-source non-affiliation notice**: Added explicit independent open-source project notices to `README.md` and `README_zh.md`.
+
 ## [0.9.0] - 2026-12-09
 
 ### Added
@@ -126,7 +132,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 - Initial public release of `local-agent-gateway-kit`: loopback Starlette/Uvicorn REST task gateway (`/v1/*`, `/jobs`), `session_sync.py` SQLite WAL handoff (`ACTIVE_SESSIONS.md`), `wt.py` worktree manager, `init.py` setup script, Windows/Linux CI, SVG architecture diagram, and English/Chinese READMEs.
 
-[Unreleased]: https://github.com/mingzi206-gh/GemBridge/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/mingzi206-gh/GemBridge/compare/v0.9.1...HEAD
+[0.9.1]: https://github.com/mingzi206-gh/GemBridge/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/mingzi206-gh/GemBridge/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/mingzi206-gh/GemBridge/compare/v0.7.1...v0.8.0
 [0.7.1]: https://github.com/mingzi206-gh/GemBridge/compare/v0.7.0...v0.7.1
