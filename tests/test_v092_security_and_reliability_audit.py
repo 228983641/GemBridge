@@ -477,7 +477,10 @@ class TestV092SecurityAndReliabilityAudit(unittest.TestCase):
                         exec_policy._build_rg_argv(ctx, bad_rg, ws)
 
                 # Mandatory format flags placed AFTER user flags and custom home excluded via --iglob
-                rg_cmd = exec_policy._build_rg_argv(ctx, ["-i", "-C", "2", "hello"], ws)
+                from unittest.mock import patch
+
+                with patch("gateway.exec_policy._resolve_rg_exec", return_value="rg"):
+                    rg_cmd = exec_policy._build_rg_argv(ctx, ["-i", "-C", "2", "hello"], ws)
                 idx_user = rg_cmd.index("-i")
                 self.assertGreater(rg_cmd.index("--with-filename"), idx_user)
                 self.assertGreater(rg_cmd.index("--no-heading"), idx_user)
