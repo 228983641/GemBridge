@@ -60,7 +60,7 @@ def _resolve_hub_client_version() -> str:
             return ver.strip()
     except Exception:
         pass
-    return "0.9.1"
+    return "0.9.2"
 
 
 HUB_CONFIG_FILENAME = "mcp_hub.json"
@@ -179,10 +179,13 @@ def make_exposed_tool_name(server_name: str, raw_tool_name: str) -> str:
 
 
 def _tighten_file_acl(path: Path) -> None:
-    """Restrict file permissions to owner-only (delegates to `config.tighten_file_acl`)."""
+    """Restrict file permissions to owner-only (reusing cached parent inheritance on Windows)."""
     if callable(getattr(cfg, "tighten_file_acl", None)):
         try:
-            ok, err = cfg.tighten_file_acl(path, is_dir=False)
+            if os.name == "nt" and callable(getattr(cfg, "is_owner_only_dir_cached", None)):
+                if not cfg.is_owner_only_dir_cached(path.parent):
+                    cfg.tighten_file_acl(path.parent, is_dir=True)
+            ok, err = cfg.tighten_file_acl(path, is_dir=False, skip_if_parent_inherited=True)
             if not ok and err:
                 log.warning("Failed to apply owner-only ACL on %s: %s", path.name, err)
             return

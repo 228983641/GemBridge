@@ -473,11 +473,18 @@ def _terminate_verified_pid(pid: int, *, wait_s: float = 3.5, use_pgid: bool = F
     if pid <= 0 or pid == os.getpid():
         return
     if IS_WIN:
-        subprocess.run(
-            ["taskkill", "/F", "/T", "/PID", str(pid)],
-            capture_output=True,
-            creationflags=CREATE_NO_WINDOW,
-        )
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(pid)],
+                capture_output=True,
+                timeout=5,
+                creationflags=CREATE_NO_WINDOW,
+            )
+        except (subprocess.TimeoutExpired, OSError):
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
         deadline = time.monotonic() + wait_s
         while time.monotonic() < deadline and _pid_alive(pid):
             time.sleep(0.15)
@@ -506,15 +513,25 @@ def _terminate_child(proc: subprocess.Popen, lg: logging.Logger) -> None:
     if proc.poll() is not None:
         return
     if IS_WIN:
-        subprocess.run(
-            ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-            capture_output=True,
-            creationflags=CREATE_NO_WINDOW,
-        )
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                capture_output=True,
+                timeout=5,
+                creationflags=CREATE_NO_WINDOW,
+            )
+        except (subprocess.TimeoutExpired, OSError):
+            try:
+                proc.kill()
+            except OSError:
+                pass
         try:
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
-            pass
+            try:
+                proc.kill()
+            except OSError:
+                pass
         return
     try:
         os.killpg(proc.pid, signal.SIGTERM)

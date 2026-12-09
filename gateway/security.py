@@ -95,6 +95,12 @@ DENIED_NAME_GLOBS = (
     "*.ppk",
     "*.p12",
     "*.pfx",
+    "*.jks",
+    "*.keystore",
+    "*.kdbx",
+    "*.cred",
+    "*.secret",
+    "*.secrets",
     "id_rsa*",
     "id_ed25519*",
     "id_ecdsa*",
@@ -161,7 +167,6 @@ SAFE_SOURCE_CODE_EXTS = frozenset(
         ".mm",
         ".md",
         ".markdown",
-        ".txt",
         ".rst",
         ".adoc",
         ".html",
@@ -185,6 +190,19 @@ SECRET_CONFIG_GLOBS = tuple(
     for kw in ("secret", "credential")
     for ext in (".json", ".yml", ".yaml", ".toml", ".ini", ".cfg", ".conf", ".xml")
 ) + ("secrets", "credentials", ".secrets", ".credentials")
+SAFE_ENGINEERING_TXT_NAMES = frozenset(
+    {
+        "cmakelists.txt",
+        "robots.txt",
+        "llms.txt",
+        "license.txt",
+        "notice.txt",
+        "authors.txt",
+        "contributors.txt",
+        "version.txt",
+    }
+)
+SAFE_ENGINEERING_TXT_PREFIXES = ("requirements", "constraints")
 ALWAYS_WRITE_PROTECTED_ROOT_FILES = {"active_sessions.md"}
 STANDARD_WRITE_PROTECTED_ROOT_FILES = {"agents.md", "claude.md"}
 WRITE_PROTECTED_ROOT_FILES = ALWAYS_WRITE_PROTECTED_ROOT_FILES | STANDARD_WRITE_PROTECTED_ROOT_FILES
@@ -721,11 +739,11 @@ def _validate_raw_path_hygiene(raw_path: str) -> str:
                 hint="Remove trailing dots or spaces from every path segment.",
             )
         if ":" in seg:
-            is_win_drive = idx == 0 and len(seg) == 2 and seg[0].isalpha() and seg[1] == ":"
+            is_win_drive = idx == 0 and len(segs) >= 2 and len(seg) == 2 and seg[0].isalpha() and seg[1] == ":"
             if not is_win_drive:
                 raise GatewayPermissionError(
-                    f"Forbidden colon/ADS in path: {raw_path}",
-                    hint="Colons and NTFS Alternate Data Streams are not allowed in workspace paths.",
+                    f"Forbidden colon/ADS or bare drive in path: {raw_path}",
+                    hint="Use workspace-relative paths or full absolute paths (bare drive like 'D:' and NTFS ADS are blocked).",
                 )
     return cleaned
 
@@ -809,11 +827,21 @@ def _is_sensitive_path(
         return True
     if any(fnmatch.fnmatch(name_low, pat) for pat in DENIED_NAME_GLOBS):
         return True
-    if "secret" in name_low or "credential" in name_low:
-        suffix = resolved.suffix.lower()
+    stem_low = resolved.stem.lower()
+    suffix = resolved.suffix.lower()
+    is_sensitive_name = (
+        any(tok in name_low for tok in ("secret", "credential", "password", "passwd", "apikey", "api_key"))
+        or stem_low in ("token", "tokens")
+    )
+    if is_sensitive_name:
         if suffix in SECRET_CONFIG_EXTS or not suffix:
             return True
-        if suffix not in SAFE_SOURCE_CODE_EXTS:
+        if suffix == ".txt":
+            if name_low not in SAFE_ENGINEERING_TXT_NAMES and not any(
+                name_low.startswith(pref) for pref in SAFE_ENGINEERING_TXT_PREFIXES
+            ):
+                return True
+        elif suffix not in SAFE_SOURCE_CODE_EXTS:
             return True
     return False
 
@@ -878,7 +906,7 @@ def resolve_workspace_path_with_root(
     extra_roots = ctx.runtime.get_extra_roots()
     base_root, root_prefix, inner_raw = _split_mount_prefix(ctx, raw_path)
     cleaned = _validate_raw_path_hygiene(inner_raw)
-    if root_prefix and Path(cleaned).is_absolute():
+    if root_prefix and (Path(cleaned).is_absolute() or cleaned.startswith(("/", "\\"))):
         raise GatewayPermissionError(
             f"Absolute path not allowed after mount prefix {root_prefix}: {raw_path}",
             hint=f"Use a relative path under {root_prefix}, e.g. '{root_prefix}/README.md'.",

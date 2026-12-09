@@ -129,12 +129,16 @@ def _has_bad_win_segments(raw_path: str) -> bool:
         if seg.endswith((".", " ")):
             return True
         if ":" in seg:
-            if not (idx == 0 and len(seg) == 2 and seg[0].isalpha() and seg[1] == ":"):
+            if not (idx == 0 and len(parts) >= 2 and len(seg) == 2 and seg[0].isalpha() and seg[1] == ":"):
                 return True
     return False
 
 
 def _is_sensitive_path(resolved: Path, rel_posix: str) -> bool:
+    if cfg._paths_same_or_inside(resolved, HOME_DIR):
+        return True
+    if cfg.is_os_protected_system_path(resolved):
+        return True
     low_rel = rel_posix.lower().strip("/")
     if not low_rel:
         return False
@@ -146,7 +150,13 @@ def _is_sensitive_path(resolved: Path, rel_posix: str) -> bool:
     name_low = resolved.name.lower()
     if name_low == ".git":
         return True
-    return any(fnmatch.fnmatch(name_low, pat) for pat in DENIED_NAME_GLOBS)
+    if any(fnmatch.fnmatch(name_low, pat) for pat in DENIED_NAME_GLOBS):
+        return True
+    if any(tok in name_low for tok in ("secret", "credential", "password", "passwd", "apikey", "api_key")):
+        suffix = resolved.suffix.lower()
+        if suffix not in {".py", ".ts", ".tsx", ".js", ".jsx", ".go", ".rs", ".java", ".c", ".cpp", ".h", ".cs", ".rb", ".php", ".md", ".rst"}:
+            return True
+    return False
 
 
 def _validate_workspace_path(
@@ -829,10 +839,10 @@ def cmd_render(_args: argparse.Namespace) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Atomic cross-agent session handoff CLI")
+    parser = argparse.ArgumentParser(description="Atomic cross-agent session handoff CLI", allow_abbrev=False)
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_start = sub.add_parser("start", help="Start a new session")
+    p_start = sub.add_parser("start", help="Start a new session", allow_abbrev=False)
     p_start.add_argument("objective", nargs="+")
     p_start.add_argument("--project", default="")
     p_start.add_argument("--branch", default="")
@@ -840,7 +850,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_start.add_argument("--actor", default="agent")
     p_start.set_defaults(func=cmd_start)
 
-    p_resume = sub.add_parser("resume", help="Resume a specific or latest active session")
+    p_resume = sub.add_parser("resume", help="Resume a specific or latest active session", allow_abbrev=False)
     p_resume.add_argument("session_id", nargs="?", default="")
     p_resume.add_argument("--latest", action="store_true")
     p_resume.add_argument("--brief", action="store_true")
@@ -848,7 +858,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_resume.add_argument("--actor", default="")
     p_resume.set_defaults(func=cmd_resume)
 
-    p_report = sub.add_parser("report", help="Report progress")
+    p_report = sub.add_parser("report", help="Report progress", allow_abbrev=False)
     p_report.add_argument("session_id")
     p_report.add_argument("summary", nargs="*")
     p_report.add_argument("--stdin", action="store_true")
@@ -862,7 +872,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_report.add_argument("--actor", default="agent")
     p_report.set_defaults(func=cmd_report)
 
-    p_finish = sub.add_parser("finish", help="Archive a session on the handoff board")
+    p_finish = sub.add_parser("finish", help="Archive a session on the handoff board", allow_abbrev=False)
     p_finish.add_argument("session_id")
     p_finish.add_argument("summary", nargs="*")
     p_finish.add_argument("--stdin", action="store_true")
@@ -870,12 +880,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_finish.add_argument("--actor", default="agent")
     p_finish.set_defaults(func=cmd_finish)
 
-    p_list = sub.add_parser("list", help="List sessions")
+    p_list = sub.add_parser("list", help="List sessions", allow_abbrev=False)
     p_list.add_argument("--status", choices=["active", "completed", "all"], default="all")
     p_list.add_argument("--json", action="store_true")
     p_list.set_defaults(func=cmd_list)
 
-    p_bind = sub.add_parser("bind-worktree", help="Bind git worktree metadata to a session")
+    p_bind = sub.add_parser("bind-worktree", help="Bind git worktree metadata to a session", allow_abbrev=False)
     p_bind.add_argument("session_id")
     p_bind.add_argument("--project", required=True)
     p_bind.add_argument("--branch", required=True)
@@ -883,7 +893,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_bind.add_argument("--actor", default="wt.py")
     p_bind.set_defaults(func=cmd_bind_worktree)
 
-    p_render = sub.add_parser("render", help="Atomically re-render ACTIVE_SESSIONS.md")
+    p_render = sub.add_parser("render", help="Atomically re-render ACTIVE_SESSIONS.md", allow_abbrev=False)
     p_render.set_defaults(func=cmd_render)
     return parser
 

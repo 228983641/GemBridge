@@ -128,6 +128,7 @@ ENV_UPSERT_ALLOWED_KEYS: frozenset[str] = frozenset(
         "TASK_GATEWAY_SEARCH_ENGINE",
         "TASK_GATEWAY_MAX_WRITE_BYTES",
         "TASK_GATEWAY_PROTECT_SUBDIR_GOVERNANCE",
+        "TASK_GATEWAY_BUILTIN_MEMORY",
     }
 )
 
@@ -257,9 +258,26 @@ def _get_windows_user_principal() -> str:
     return principal
 
 
-def tighten_file_acl(path: Path, *, is_dir: bool = False) -> tuple[bool, str]:
+_TIGHTENED_OWNER_DIRS_LOCK = threading.Lock()
+_TIGHTENED_OWNER_DIRS: set[str] = set()
+
+
+def is_owner_only_dir_cached(path: Path) -> bool:
+    key = os.path.normcase(str(path.resolve(strict=False)))
+    with _TIGHTENED_OWNER_DIRS_LOCK:
+        return key in _TIGHTENED_OWNER_DIRS
+
+
+def tighten_file_acl(
+    path: Path,
+    *,
+    is_dir: bool = False,
+    skip_if_parent_inherited: bool = False,
+) -> tuple[bool, str]:
     """Apply owner-only permissions (0o600/0o700 on POSIX, icacls owner+SYSTEM on Windows)."""
     if os.name == "nt":
+        if not is_dir and skip_if_parent_inherited and is_owner_only_dir_cached(path.parent):
+            return True, ""
         principal = _get_windows_user_principal()
         if not principal:
             return False, "unable to determine current Windows user SID"
@@ -280,6 +298,10 @@ def tighten_file_acl(path: Path, *, is_dir: bool = False) -> tuple[bool, str]:
         if proc.returncode != 0:
             msg = (proc.stderr or proc.stdout).strip()[:200]
             return False, f"icacls failed (rc={proc.returncode}): {msg}"
+        if is_dir:
+            key = os.path.normcase(str(path.resolve(strict=False)))
+            with _TIGHTENED_OWNER_DIRS_LOCK:
+                _TIGHTENED_OWNER_DIRS.add(key)
         return True, ""
     try:
         os.chmod(path, 0o700 if is_dir else 0o600)

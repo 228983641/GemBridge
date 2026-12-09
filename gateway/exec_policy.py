@@ -301,6 +301,15 @@ def _is_tool_call_readonly(tool: str, args: list[str]) -> bool:
         sub = args[idx]
         if sub not in ("status", "diff", "log", "show", "rev-parse", "ls-files", "branch", "blame", "grep", "reflog"):
             return False
+        if sub == "reflog":
+            for tok in args[idx + 1 :]:
+                if tok == "--":
+                    break
+                if tok.startswith("-"):
+                    continue
+                if tok.lower() in ("expire", "delete"):
+                    return False
+                break
         if sub == "branch":
             mutating_branch_flags = {
                 "-d", "-D", "-m", "-M", "-c", "-C", "--delete", "--move", "--copy",
@@ -408,7 +417,28 @@ def _build_rg_deny_iglobs() -> list[str]:
     flags: list[str] = []
     for d in sorted(DENIED_DIR_NAMES | {"node_modules"}):
         flags.extend(["--iglob", f"!**/{d}/**", "--iglob", f"!{d}/**", "--iglob", f"!**/{d}"])
-    for pat in (*DENIED_NAME_GLOBS, *SECRET_CONFIG_GLOBS, "mcp_config.json", ".git-credentials"):
+    extra_secret_globs = (
+        "*.properties",
+        "*.jks",
+        "*.keystore",
+        "*.kdbx",
+        "*.cred",
+        "*.secret",
+        "*.secrets",
+        "*secret*.txt",
+        "*secret*.bak",
+        "*secret*.csv",
+        "*credential*.txt",
+        "*credential*.bak",
+        "*credential*.csv",
+        "*password*.txt",
+        "*password*.bak",
+        "*password*.csv",
+        "passwords.*",
+        "tokens.txt",
+        "api_keys.txt",
+    )
+    for pat in (*DENIED_NAME_GLOBS, *SECRET_CONFIG_GLOBS, *extra_secret_globs, "mcp_config.json", ".git-credentials"):
         if pat == ".git":
             continue
         flags.extend(["--iglob", f"!{pat}"])
@@ -417,7 +447,7 @@ def _build_rg_deny_iglobs() -> list[str]:
 
 _RG_DENY_IGLOBS = _build_rg_deny_iglobs()
 
-_RG_BOOL_SHORT = frozenset("incvlsSwFoHIuUPaq0xbN")
+_RG_BOOL_SHORT = frozenset("incvlsSwFoHIUPaq0xbN")
 _RG_VAL_SHORT = frozenset("CABgtTemM")
 _RG_BOOL_LONG = frozenset(
     {
@@ -437,9 +467,6 @@ _RG_BOOL_LONG = frozenset(
         "--invert-match",
         "--only-matching",
         "--hidden",
-        "--no-ignore",
-        "--no-ignore-vcs",
-        "--unrestricted",
         "--multiline",
         "--multiline-dotall",
         "--pcre2",
@@ -931,7 +958,7 @@ def _build_rg_argv(ctx: GatewayContext, args: list[str], cwd_resolved: Path) -> 
             else:
                 raise GatewayPermissionError(
                     f"rg flag not allowed: {a}",
-                    hint="Use standard search flags (--ignore-case, --glob, --type, --hidden, --no-ignore, -n, -C, -e).",
+                    hint="Use standard search flags (--ignore-case, --glob, --type, --hidden, -n, -C, -e); --no-ignore/--unrestricted/-u are blocked.",
                 )
         elif a.startswith("-") and len(a) > 1:
             chars = a[1:]
@@ -976,6 +1003,19 @@ def _build_rg_argv(ctx: GatewayContext, args: list[str], cwd_resolved: Path) -> 
         resolved_p, _ = _resolve_relative_to_cwd(ctx, p, cwd_resolved, for_write=False, must_exist=True)
         validated_paths.append(str(resolved_p))
 
+    dynamic_deny: list[str] = []
+    try:
+        rel_home = ctx.home_dir.resolve(strict=False).relative_to(cwd_resolved.resolve(strict=False))
+        rel_home_p = rel_home.as_posix().strip("/")
+        if rel_home_p and rel_home_p != ".":
+            dynamic_deny.extend(["--iglob", f"!{rel_home_p}/**", "--iglob", f"!{rel_home_p}"])
+    except ValueError:
+        pass
+    if cfg.is_broad_root_dir(cwd_resolved) or cwd_resolved == cwd_resolved.parent:
+        sys_dirs = cfg._OS_TOP_SYSTEM_DIRS_WIN if os.name == "nt" else cfg._OS_TOP_SYSTEM_DIRS_POSIX
+        for sd in sorted(sys_dirs):
+            dynamic_deny.extend(["--iglob", f"!{sd}/**", "--iglob", f"!{sd}"])
+
     cmd = [
         _resolve_rg_exec(ctx),
         "--no-heading",
@@ -984,12 +1024,53 @@ def _build_rg_argv(ctx: GatewayContext, args: list[str], cwd_resolved: Path) -> 
         "--max-columns-preview",
         *validated_flags,
         *_RG_DENY_IGLOBS,
+        *dynamic_deny,
         "--",
     ]
     if pattern_arg is not None:
         cmd.append(pattern_arg)
     cmd.extend(validated_paths)
     return cmd
+
+
+def filter_rg_sensitive_output(ctx: GatewayContext, cwd_resolved: Path, stdout_text: str) -> str:
+    """Post-filter exec_tool/job_submit rg output lines against _is_sensitive_path for parity with files_search."""
+    if not stdout_text:
+        return stdout_text
+    kept: list[str] = []
+    base_ws = ctx.get_workspace_root()
+    for line in stdout_text.splitlines(keepends=True):
+        stripped = line.rstrip("\r\n")
+        if not stripped:
+            kept.append(line)
+            continue
+        raw_path = ""
+        if stripped.startswith("{") and '"path"' in stripped:
+            try:
+                obj = json.loads(stripped)
+                raw_path = str(((obj.get("data") or {}).get("path") or {}).get("text") or "")
+            except Exception:
+                raw_path = ""
+        else:
+            # Handle Windows drive prefixes like C:\foo:12:bar as well as relative paths foo/bar.txt:12:baz
+            colon_idx = stripped.find(":", 2 if (len(stripped) > 2 and stripped[1] == ":" and stripped[0].isalpha()) else 0)
+            raw_path = stripped[:colon_idx] if colon_idx > 0 else stripped
+        if raw_path:
+            try:
+                cand = Path(raw_path)
+                if not cand.is_absolute():
+                    cand = cwd_resolved / cand
+                resolved = cand.resolve(strict=False)
+                try:
+                    rel_p = resolved.relative_to(base_ws).as_posix()
+                except ValueError:
+                    rel_p = raw_path.replace("\\", "/")
+                if _is_sensitive_path(ctx, resolved, rel_p):
+                    continue
+            except Exception:
+                pass
+        kept.append(line)
+    return "".join(kept)
 
 
 def _build_pytest_argv(ctx: GatewayContext, args: list[str], cwd_resolved: Path, py_exe: str) -> list[str]:
@@ -1541,34 +1622,72 @@ def _build_session_sync_argv(ctx: GatewayContext, args: list[str], cwd_resolved:
             "session_sync subcommand not allowed",
             hint="Allowed session_sync subcommands: list, resume, report, start, finish, render.",
         )
+    subcmd = args[0]
+    _ss_bool_flags: dict[str, set[str]] = {
+        "start": set(),
+        "resume": {"--latest", "--brief", "--json"},
+        "report": {"--stdin"},
+        "finish": {"--stdin"},
+        "list": {"--json"},
+        "render": set(),
+    }
+    _ss_val_flags: dict[str, set[str]] = {
+        "start": {"--project", "--branch", "--worktree", "--actor"},
+        "resume": {"--actor"},
+        "report": {"--file", "--next", "--blockers", "--findings", "--project", "--branch", "--worktree", "--actor"},
+        "finish": {"--file", "--actor"},
+        "list": {"--status"},
+        "render": set(),
+    }
+    allowed_bool = _ss_bool_flags[subcmd]
+    allowed_val = _ss_val_flags[subcmd]
+
     idx = 1
+    after_dashdash = False
     while idx < len(args):
         a = args[idx]
-        for fl in ("--file", "--project", "--worktree"):
-            val: str | None = None
-            step = 1
-            if a == fl:
+        if after_dashdash:
+            idx += 1
+            continue
+        if a == "--":
+            after_dashdash = True
+            idx += 1
+            continue
+        if a.startswith("-"):
+            if "=" in a:
+                fl, val = a.split("=", 1)
+                if fl not in allowed_val:
+                    raise GatewayPermissionError(
+                        f"session_sync flag not allowed for '{subcmd}': {fl}",
+                        hint="Use exact full flag names (abbreviated flags like --fi/--proj are blocked).",
+                    )
+                step = 1
+            elif a in allowed_bool:
+                idx += 1
+                continue
+            elif a in allowed_val:
+                fl = a
                 if idx + 1 >= len(args):
                     raise ValueError(f"session_sync flag {fl} requires a value")
                 val = args[idx + 1]
                 step = 2
-            elif a.startswith(fl + "="):
-                val = a.split("=", 1)[1]
-                step = 1
-            if val is not None:
-                if fl == "--file":
-                    p_res, _ = _resolve_relative_to_cwd(ctx, val, cwd_resolved, for_write=False, must_exist=True)
-                    if not p_res.is_file():
-                        raise ValueError(f"session_sync --file is not a regular file: {val}")
-                    if p_res.stat().st_size > ctx.max_session_file_bytes:
-                        raise GatewayPermissionError(
-                            f"session_sync --file exceeds 32 KiB limit: {val}",
-                            hint="Pass summaries directly in args (up to 8192 chars) or use a file <= 32 KiB inside WORKSPACE_ROOT.",
-                        )
-                elif val.strip():
-                    _resolve_relative_to_cwd(ctx, val, cwd_resolved, for_write=False, must_exist=False)
-                idx += step
-                break
+            else:
+                raise GatewayPermissionError(
+                    f"session_sync flag not allowed for '{subcmd}': {a}",
+                    hint="Use exact full flag names (abbreviated flags like --fi/--proj are blocked).",
+                )
+            if fl == "--file":
+                p_res, _ = _resolve_relative_to_cwd(ctx, val, cwd_resolved, for_write=False, must_exist=True)
+                if not p_res.is_file():
+                    raise ValueError(f"session_sync --file is not a regular file: {val}")
+                if p_res.stat().st_size > ctx.max_session_file_bytes:
+                    raise GatewayPermissionError(
+                        f"session_sync --file exceeds 32 KiB limit: {val}",
+                        hint="Pass summaries directly in args (up to 8192 chars) or use a file <= 32 KiB inside WORKSPACE_ROOT.",
+                    )
+            elif fl in ("--project", "--worktree") and val.strip():
+                _resolve_relative_to_cwd(ctx, val, cwd_resolved, for_write=False, must_exist=False)
+            idx += step
         else:
             idx += 1
     return [py_exe, str(ctx.script_dir / "session_sync.py"), *args]
@@ -1808,11 +1927,20 @@ def _kill_proc_tree(pid: int) -> None:
     if pid <= 0:
         return
     if os.name == "nt":
-        subprocess.run(
-            ["taskkill", "/F", "/T", "/PID", str(pid)],
-            capture_output=True,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(pid)],
+                capture_output=True,
+                timeout=5,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            return
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
     else:
         try:
             os.killpg(os.getpgid(pid), signal.SIGKILL)

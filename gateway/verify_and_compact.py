@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from pathlib import Path
 import re
 import shlex
@@ -302,6 +303,21 @@ def compact_command_output(
 # ---------------------------------------------------------------------------
 
 
+def _split_verify_tokens(cmd: str) -> list[str]:
+    """Split a verify command string while preserving Windows backslash paths like tests\\test_foo.py."""
+    use_non_posix = (os.name == "nt") or ("\\" in cmd)
+    raw_tokens = shlex.split(cmd, posix=(not use_non_posix))
+    if not use_non_posix:
+        return raw_tokens
+    cleaned: list[str] = []
+    for tok in raw_tokens:
+        if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ("'", '"'):
+            cleaned.append(tok[1:-1])
+        else:
+            cleaned.append(tok)
+    return cleaned
+
+
 def _try_parse_standard_verify_string(cmd: str) -> tuple[str, list[str]] | None:
     """
     In Standard (non-shell) mode, safely map common single-command verification strings
@@ -310,7 +326,7 @@ def _try_parse_standard_verify_string(cmd: str) -> tuple[str, list[str]] | None:
     if _SHELL_META_RE.search(cmd):
         return None
     try:
-        tokens = shlex.split(cmd, posix=(True))
+        tokens = _split_verify_tokens(cmd)
     except ValueError:
         return None
     if not tokens:
@@ -333,10 +349,10 @@ def _try_parse_standard_verify_string(cmd: str) -> tuple[str, list[str]] | None:
         if mod in ("py_compile", "unittest", "ruff", "mypy"):
             return "python_check", [mod, *rest[2:]]
         return None
-    if head in ("go", "go.exe") and rest and rest[0] == "test":
-        return "go_test", rest[1:]
-    if head in ("cargo", "cargo.exe") and rest and rest[0] == "check":
-        return "cargo_check", rest[1:]
+    if head in ("go", "go.exe") and rest and rest[0] in ("test", "vet", "build"):
+        return "go_test", rest
+    if head in ("cargo", "cargo.exe") and rest and rest[0] in ("check", "test", "clippy", "build"):
+        return "cargo_check", rest
     if head in ("npm", "npm.cmd", "npm.exe") and rest:
         if rest[0] == "test":
             return "npm_test", ["test", *rest[1:]]

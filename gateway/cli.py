@@ -61,12 +61,21 @@ def _kill_tree(proc: subprocess.Popen | None) -> None:
     if proc is None or proc.poll() is not None:
         return
     if IS_WIN:
-        subprocess.run(
-            ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            creationflags=CREATE_NO_WINDOW,
-        )
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                creationflags=CREATE_NO_WINDOW,
+            )
+            return
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+        try:
+            proc.kill()
+        except OSError:
+            pass
     else:
         try:
             os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
@@ -763,7 +772,16 @@ def _run_up(args: argparse.Namespace) -> int:
             else:
                 os.environ["LAGK_HOME"] = prev_home
 
-        tools_cnt = len(mcp_server.list_effective_tool_names(allow_shell=allow_shell_eff, read_only=read_only_eff))
+        allow_desktop_eff = cfg.is_truthy(env_map.get("TASK_GATEWAY_ALLOW_DESKTOP_HANDOFF", "0"))
+        builtin_memory_eff = not cfg.is_falsy(env_map.get("TASK_GATEWAY_BUILTIN_MEMORY", "1"))
+        tools_cnt = len(
+            mcp_server.list_effective_tool_names(
+                allow_shell=allow_shell_eff,
+                read_only=read_only_eff,
+                allow_desktop_handoff=allow_desktop_eff,
+                builtin_memory=builtin_memory_eff,
+            )
+        )
         mode_label = (
             f"READ-ONLY AUDIT ({tools_cnt} MCP tools)"
             if read_only_eff

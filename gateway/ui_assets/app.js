@@ -1525,7 +1525,7 @@ function renderAuditOnly() {
 
 function render(d) {
   latestData = d;
-  const fallbackVer = (typeof DEFAULT_VERSION === "string" && DEFAULT_VERSION) ? DEFAULT_VERSION : "0.9.1";
+  const fallbackVer = (typeof DEFAULT_VERSION === "string" && DEFAULT_VERSION) ? DEFAULT_VERSION : "0.9.2";
   const fullVer = "v" + (d.version || fallbackVer);
   const shortVer = fullVer.split("-")[0];
   const verEl = document.getElementById("rail-ver");
@@ -2667,14 +2667,31 @@ function buildHandoffPrompt() {
   if (scope && scope !== "global") args.push('scope="' + scope + '"');
   if (tid) args.push('thread_id="' + tid + '"');
   const resumeCall = "collab_board(" + args.join(", ") + ")";
-  const memCall = (scope && scope !== "global")
-    ? ('memory_manage(action="search", scope="' + scope + '", pinned=true)')
-    : 'memory_manage(action="search", pinned=true)';
+  const builtinOn = isBuiltinMemoryEnabled(latestData);
+  const extSrvs = getExternalMemoryServers(latestData);
+
+  if (builtinOn) {
+    const memCall = (scope && scope !== "global")
+      ? ('memory_manage(action="search", scope="' + scope + '", pinned=true)')
+      : 'memory_manage(action="search", pinned=true)';
+    if (currentLang === "zh") {
+      return "请先调用 " + resumeCall + " 拉取最新协作板指令与交接状态，并调用 " + memCall + " 同步项目置顶记忆，然后再继续当前任务。";
+    }
+    return "First call " + resumeCall + " to read the latest directives and handoff context, and call " + memCall + " to sync pinned project memory before continuing.";
+  }
+
+  if (extSrvs.length > 0) {
+    const extLabel = extSrvs.slice(0, 2).join(", ");
+    if (currentLang === "zh") {
+      return "请先调用 " + resumeCall + " 拉取最新协作板指令与交接状态，并按需通过外置记忆服务（" + extLabel + "）同步项目规则，然后再继续当前任务。";
+    }
+    return "First call " + resumeCall + " to read the latest directives and handoff context, and sync project rules from external memory (" + extLabel + ") as needed before continuing.";
+  }
 
   if (currentLang === "zh") {
-    return "请先调用 " + resumeCall + " 拉取最新协作板指令与交接状态，并调用 " + memCall + " 同步项目置顶记忆，然后再继续当前任务。";
+    return "请先调用 " + resumeCall + " 拉取最新协作板指令、最近轨迹与交接状态，然后再继续当前任务。";
   }
-  return "First call " + resumeCall + " to read the latest directives and handoff context, and call " + memCall + " to sync pinned project memory before continuing.";
+  return "First call " + resumeCall + " to read the latest directives, recent activity, and handoff context before continuing.";
 }
 
 // Central Event Delegation

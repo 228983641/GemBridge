@@ -1218,13 +1218,15 @@ _KNOWN_DEV_PORTS: dict[int, str] = {
     8081: "metro-dev",
     8888: "jupyter",
     9000: "dev-server",
-    9222: "chrome-cdp",
-    9229: "node-inspect",
     11434: "ollama",
 }
 
+_PROTECTED_LOCAL_CONTROL_PORTS = frozenset(
+    {2375, 7890, 7897, 8384, 8765, 8766, 9097, 9222, 9223, 9229, 19222, 19223, 19224, 19225, 19226, 19227, 19228, 19229}
+)
+
 _FALLBACK_PROBE_PORTS: tuple[int, ...] = (
-    3000, 3001, 4173, 5000, 5173, 5174, 5432, 6379, 8000, 8080, 8888, 9222, 11434
+    3000, 3001, 4173, 5000, 5173, 5174, 5432, 6379, 8000, 8080, 8888, 11434
 )
 
 
@@ -1691,6 +1693,8 @@ def _spec_collect_ports(ctx: GatewayContext, eff_shell: bool) -> dict[str, Any]:
     running_procs = ctx.procs.list_procs() if eff_shell else []
     candidates: list[tuple[tuple[int, int], dict[str, Any]]] = []
     for p in sorted(found_ports):
+        if p in _PROTECTED_LOCAL_CONTROL_PORTS:
+            continue
         proc_name = port_procs.get(p, "")
         proc_low = proc_name.strip().lower()
         proc_stem = proc_low[:-4] if proc_low.endswith(".exe") else proc_low

@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.9.2] - 2026-12-09
+
+### Security
+- **Cross-chunk secret redaction & live cursor stability (`runtime_extras.py`, `jobs_store.py`)**: Re-redacts an overlapping tail window (`max(2048, len(chunk)+512)`) in place inside `PersistentProcessManager` ring buffers and applies 256-char lookbehind redaction on `read(cursor)` so credentials split across flush boundaries never remain in plaintext or leak via mid-buffer cursors; aligns live `jobs_store` flushes to newline/whitespace boundaries to eliminate mid-token leaks and `stdout_next_offset` shrinkage.
+- **Strict `session_sync` flag allowlist & `allow_abbrev=False` (`exec_policy.py`, `session_sync.py`)**: Disables `argparse` prefix abbreviation on root and all subparsers, enforces per-subcommand flag whitelists rejecting `--fi`/`--proj`/`--work` bypasses, and aligns `session_sync` sensitive-path isolation with `HOME_DIR` and OS protected directories.
+- **Read-only guard for `git reflog expire/delete` (`exec_policy.py`)**: Classifies `git reflog expire` and `git reflog delete` as mutating operations so they are blocked in `readonly` mode, `writes_paused` (`423`), and `:ro` mounts.
+- **Full `exec_tool(tool="rg")` parity with `files_search` (`exec_policy.py`, `rest_routes.py`, `jobs_store.py`)**: Removes `-u`, `--unrestricted`, `--no-ignore`, and `--no-ignore-vcs` from the `rg` flag allowlist, expands `_RG_DENY_IGLOBS` with dynamic `home_dir`/OS-dir exclusions, and post-filters `rg` output lines through `_is_sensitive_path`.
+- **Tighter sensitive file filtering (`security.py`)**: Removes `.txt` from `SAFE_SOURCE_CODE_EXTS` (keeping explicit exemptions for safe engineering manifests like `requirements*.txt` and `CMakeLists.txt`) and unconditionally blocks `*.jks`, `*.keystore`, `*.kdbx`, `*.cred`, `*.secret`, and `*.secrets` so `passwords.txt`, `my_secret_notes.txt`, `tokens.txt`, and `api_keys.txt` cannot bypass sensitive-file isolation.
+- **Expanded loopback control-port protection (`rest_routes.py`, `file_ops.py`)**: Blocks Node.js Inspector `9229`, `8765`, `8766`, and `19222`-`19229` in `local_http_check`, and removes `9222`/`9229` and all protected control ports from `workspace_spec(ports)` recommendations.
+
+### Fixed
+- **Broad-root activity scope & missing audit trails (`rest_routes.py`)**: Imported `memory_store` to fix silent `NameError` in `_derive_activity_scope`, resolved nested `.git` repo ancestors to `project:<repo>`, and wired `_record_auto_activity` into `files_move`, `files_delete`, and `checkpoints_restore`.
+- **Inline `files_patch(verify=...)` parsing (`verify_and_compact.py`)**: Preserved `go test/vet/build` and `cargo check/test/clippy/build` subcommands and stopped swallowing Windows backslash paths (e.g. `pytest tests\test_foo.py`).
+- **Windows process cleanup & ACL lock performance (`exec_policy.py`, `cli.py`, `task_gateway_ctl.py`, `config.py`, `mcp_discovery.py`)**: Added 5s timeout + fallback termination on all `taskkill` invocations and cached parent `(OI)(CI)(F)` owner-only directory inheritance to eliminate 10s+ `icacls` stalls under `McpHub._config_lock`.
+- **MCP Turn-0 instructions budget & Schema alignment (`mcp_server.py`)**: Compressed `_build_initialize_instructions` under a hard `1,400`-char ceiling so clients with a 1,500-char limit never truncate Power mode or anti-sleep guidance; added `max_symbols` to `files_search_batch` and aligned `collab_board` `ttl_hours` (`>=1`) / `ttl_sec` (`>=60`) minimums.
+- **Path hygiene, IPv6 loopback fallback & UI/CLI consistency (`security.py`, `rest_routes.py`, `runtime_extras.py`, `app.js`, `cli.py`)**: Blocked bare Windows drive `"D:"` and `@mount//foo`; enforced `reject_links=True` consistently on `files_read` and `files_read_batch`; added `TASK_GATEWAY_BUILTIN_MEMORY` to `ENV_UPSERT_ALLOWED_KEYS`; added automatic IPv6 `[::1]` fallback to `local_http_check` and `proc_manage(wait_port=...)`; updated `/ui` `buildHandoffPrompt()` when built-in memory is disabled and aligned CLI startup banner tool counts.
+- **New regression suite**: Added `tests/test_v092_security_and_reliability_audit.py` (expanding automated unit coverage to 71 tests + 39 E2E checks).
+
 ## [0.9.1] - 2026-12-09
 
 ### Changed
@@ -132,7 +150,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 - Initial public release of `local-agent-gateway-kit`: loopback Starlette/Uvicorn REST task gateway (`/v1/*`, `/jobs`), `session_sync.py` SQLite WAL handoff (`ACTIVE_SESSIONS.md`), `wt.py` worktree manager, `init.py` setup script, Windows/Linux CI, SVG architecture diagram, and English/Chinese READMEs.
 
-[Unreleased]: https://github.com/mingzi206-gh/GemBridge/compare/v0.9.1...HEAD
+[Unreleased]: https://github.com/mingzi206-gh/GemBridge/compare/v0.9.2...HEAD
+[0.9.2]: https://github.com/mingzi206-gh/GemBridge/compare/v0.9.1...v0.9.2
 [0.9.1]: https://github.com/mingzi206-gh/GemBridge/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/mingzi206-gh/GemBridge/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/mingzi206-gh/GemBridge/compare/v0.7.1...v0.8.0

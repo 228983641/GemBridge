@@ -256,6 +256,20 @@ def _run_job_worker(
         deadline = time.monotonic() + timeout_sec
         last_flush = 0.0
 
+        def _safe_live_prefix(raw_bytes: bytes) -> bytes:
+            # Flush only up to the last newline (or safe whitespace for huge single lines) while running
+            # so split secret tokens never leak mid-line or shrink stdout_next_offset upon full redaction.
+            if not raw_bytes:
+                return b""
+            last_nl = raw_bytes.rfind(b"\n")
+            if last_nl >= 0:
+                return raw_bytes[: last_nl + 1]
+            if len(raw_bytes) > 4096:
+                last_ws = max(raw_bytes.rfind(b" "), raw_bytes.rfind(b"\t"))
+                if last_ws > 0:
+                    return raw_bytes[: last_ws + 1]
+            return b""
+
         while proc.poll() is None:
             now_m = time.monotonic()
             if now_m >= deadline:
@@ -266,13 +280,16 @@ def _run_job_worker(
                 with buf_lock:
                     dirty = buf_state["dirty"]
                     if dirty:
-                        snap_out = bytes(out_buf)
-                        snap_err = bytes(err_buf)
+                        snap_out = _safe_live_prefix(bytes(out_buf))
+                        snap_err = _safe_live_prefix(bytes(err_buf))
                         overflow = buf_state["overflow"]
                         buf_state["dirty"] = False
-                if dirty:
+                if dirty and (snap_out or snap_err):
                     s_out, t1 = _format_proc_output(ctx, snap_out)
                     s_err, t2 = _format_proc_output(ctx, snap_err)
+                    if tool == "rg" and s_out:
+                        from .exec_policy import filter_rg_sensitive_output
+                        s_out = filter_rg_sensitive_output(ctx, cwd_resolved, s_out)
                     _db_exec(
                         ctx,
                         "UPDATE jobs SET stdout=?, stderr=?, truncated=? WHERE job_id=? AND status='running'",
@@ -298,6 +315,9 @@ def _run_job_worker(
             overflow_any = buf_state["overflow"]
 
         out_s, tr1 = _format_proc_output(ctx, final_out_b)
+        if tool == "rg" and out_s:
+            from .exec_policy import filter_rg_sensitive_output
+            out_s = filter_rg_sensitive_output(ctx, cwd_resolved, out_s)
         err_s, tr2 = _format_proc_output(ctx, final_err_b)
         trunc_flag = int(tr1 or tr2 or overflow_any)
         row_after = _db_exec(ctx, "SELECT status FROM jobs WHERE job_id=?", (job_id,), fetchone=True)

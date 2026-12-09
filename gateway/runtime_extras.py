@@ -729,10 +729,19 @@ class _ManagedProcess:
         self.base_offset = 0
         self.active_readers = 2
 
-    def append_output_locked(self, chunk: str) -> None:
+    def append_output_locked(self, chunk: str, redact_fn: Callable[[str], str] | None = None) -> None:
         if not chunk:
             return
         self.buf += chunk
+        if redact_fn is not None:
+            # Re-redact an overlapping tail window so secrets split across flush/read1 boundaries
+            # never remain in plaintext inside the ring buffer.
+            win_len = max(2048, len(chunk) + 512)
+            win_start = max(0, len(self.buf) - win_len)
+            tail_raw = self.buf[win_start:]
+            tail_redacted = redact_fn(tail_raw)
+            if tail_redacted != tail_raw:
+                self.buf = self.buf[:win_start] + tail_redacted
         if len(self.buf) > self.max_buf_bytes:
             drop = len(self.buf) - self.max_buf_bytes
             self.buf = self.buf[drop:]
@@ -841,13 +850,13 @@ class PersistentProcessManager:
                         cleaned = self._redact_fn(self._clean_fn(emit))
                         if cleaned:
                             with mp.lock:
-                                mp.append_output_locked(cleaned)
+                                mp.append_output_locked(cleaned, redact_fn=self._redact_fn)
             tail = pending + decoder.decode(b"", final=True)
             if tail:
                 cleaned = self._redact_fn(self._clean_fn(tail))
                 if cleaned:
                     with mp.lock:
-                        mp.append_output_locked(cleaned)
+                        mp.append_output_locked(cleaned, redact_fn=self._redact_fn)
         except Exception:
             pass
         finally:
@@ -868,11 +877,13 @@ class PersistentProcessManager:
 
     @staticmethod
     def _probe_loopback_port(port: int) -> bool:
-        try:
-            with socket.create_connection(("127.0.0.1", port), timeout=0.2):
-                return True
-        except OSError:
-            return False
+        for host in ("127.0.0.1", "::1"):
+            try:
+                with socket.create_connection((host, port), timeout=0.2):
+                    return True
+            except OSError:
+                continue
+        return False
 
     def start(
         self,
@@ -1048,10 +1059,22 @@ class PersistentProcessManager:
             local_start = eff_start - mp.base_offset
             avail_all = mp.buf[local_start:]
             chunk = avail_all[:limit]
+            ctx_start = max(0, local_start - 256)
+            ctx_prefix = mp.buf[ctx_start:local_start]
             next_cursor = eff_start + len(chunk)
             has_more = next_cursor < (mp.base_offset + len(mp.buf))
             status = mp.status
             exit_code = mp.exit_code
+
+        if ctx_prefix:
+            combined_redacted = self._redact_fn(ctx_prefix + chunk)
+            prefix_redacted = self._redact_fn(ctx_prefix)
+            if combined_redacted.startswith(prefix_redacted):
+                safe_chunk = combined_redacted[len(prefix_redacted):]
+            else:
+                safe_chunk = self._redact_fn(chunk)
+        else:
+            safe_chunk = self._redact_fn(chunk)
 
         matched_pattern = bool(wait_re.search(avail_all)) if wait_re is not None else False
         return {
@@ -1062,7 +1085,7 @@ class PersistentProcessManager:
             "cwd": mp.display_cwd,
             "status": status,
             "exit_code": exit_code,
-            "output": self._redact_fn(chunk),
+            "output": safe_chunk,
             "cursor": eff_start,
             "next_cursor": next_cursor,
             "has_more": has_more,

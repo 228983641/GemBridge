@@ -34,6 +34,7 @@ from . import code_tools
 from . import config as cfg
 from . import desktop_bridge
 from . import mcp_server
+from . import memory_store
 from .context import PY_SEARCH_SKIP_DIRS, GatewayContext
 from .exec_policy import (
     NPM_BUN_ALLOWED_SCRIPTS,
@@ -48,6 +49,7 @@ from .exec_policy import (
     _run_sync_proc,
     _safe_subprocess_env,
     _timeout_partial_json,
+    filter_rg_sensitive_output,
     extract_wt_merge_repo_from_argv,
     get_repo_merge_lock,
 )
@@ -786,7 +788,7 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
                         item_line_numbers = bool(it.get("line_numbers", default_line_numbers))
                         cap_span = min(ctx.max_read_lines, remaining_lines)
                         end_line = max(start_line, min(start_line + cap_span - 1, req_end))
-                        resolved, rel = resolve_workspace_path(ctx, raw_p, must_exist=True)
+                        resolved, rel = resolve_workspace_path(ctx, raw_p, must_exist=True, reject_links=True)
                         if not resolved.is_file():
                             results.append({"ok": False, "path": rel, "error": "Not a file"})
                             continue
@@ -856,7 +858,10 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
                     f"Refusing to probe the gateway's own control port ({ctx.bind_port})",
                     hint="local_http_check is strictly for probing your local dev servers (e.g. 3000, 5173, 8000).",
                 )
-            _PROTECTED_LOCAL_CONTROL_PORTS = {2375, 7890, 7897, 8384, 9097, 9222, 9223, 19222, 19223, 19224}
+            _PROTECTED_LOCAL_CONTROL_PORTS = {
+                2375, 7890, 7897, 8384, 8765, 8766, 9097, 9222, 9223, 9229,
+                19222, 19223, 19224, 19225, 19226, 19227, 19228, 19229,
+            }
             allow_override_raw = os.environ.get("TASK_GATEWAY_LOCAL_HTTP_ALLOW_PORTS", "")
             allow_override: set[int] = set()
             for tok in allow_override_raw.split(","):
@@ -952,30 +957,43 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
 
             def _probe() -> dict[str, Any]:
                 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectLocal())
-                req = urllib.request.Request(target_url, data=payload_bytes, headers=req_headers, method=method)
-                t0 = time.monotonic()
-                try:
-                    with opener.open(req, timeout=timeout_sec) as resp:
-                        raw = resp.read(max_body_bytes + 1)
-                        st = resp.status
-                        hdrs = _redact_resp_headers(resp.headers)
-                except urllib.error.HTTPError as exc:
-                    raw = exc.read(max_body_bytes + 1)
-                    st = exc.code
-                    hdrs = _redact_resp_headers(exc.headers)
-                elapsed = round(time.monotonic() - t0, 3)
-                trunc = len(raw) > max_body_bytes
-                text_body = ctx.redact(_decode_bytes(raw[:max_body_bytes]))
-                return {
-                    "ok": True,
-                    "url": target_url,
-                    "method": method,
-                    "status_code": st,
-                    "elapsed_sec": elapsed,
-                    "truncated": trunc,
-                    "headers": hdrs,
-                    "body": text_body,
-                }
+                candidates = [
+                    (f"http://127.0.0.1:{raw_port}{raw_path}", dict(req_headers)),
+                    (f"http://[::1]:{raw_port}{raw_path}", {**req_headers, "Host": f"localhost:{raw_port}"}),
+                ]
+                last_url_err: urllib.error.URLError | None = None
+                for idx_c, (cand_url, cand_hdrs) in enumerate(candidates):
+                    req = urllib.request.Request(cand_url, data=payload_bytes, headers=cand_hdrs, method=method)
+                    t0 = time.monotonic()
+                    try:
+                        with opener.open(req, timeout=timeout_sec) as resp:
+                            raw = resp.read(max_body_bytes + 1)
+                            st = resp.status
+                            hdrs = _redact_resp_headers(resp.headers)
+                    except urllib.error.HTTPError as exc:
+                        raw = exc.read(max_body_bytes + 1)
+                        st = exc.code
+                        hdrs = _redact_resp_headers(exc.headers)
+                    except urllib.error.URLError as exc:
+                        last_url_err = exc
+                        if idx_c == 0 and isinstance(exc.reason, (ConnectionRefusedError, TimeoutError, OSError)):
+                            continue
+                        raise
+                    elapsed = round(time.monotonic() - t0, 3)
+                    trunc = len(raw) > max_body_bytes
+                    text_body = ctx.redact(_decode_bytes(raw[:max_body_bytes]))
+                    return {
+                        "ok": True,
+                        "url": cand_url,
+                        "method": method,
+                        "status_code": st,
+                        "elapsed_sec": elapsed,
+                        "truncated": trunc,
+                        "headers": hdrs,
+                        "body": text_body,
+                    }
+                assert last_url_err is not None
+                raise last_url_err
 
             res = await asyncio.to_thread(_probe)
             audit_event(ctx, ip, "POST", "/v1/net/local_http", 200, {"port": raw_port, "method": method, "path": raw_path[:80], "status": res["status_code"]})
@@ -998,7 +1016,7 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
             start_line = max(1, int(body.get("start_line", 1)))
             end_line = max(start_line, min(start_line + ctx.max_read_lines - 1, int(body.get("end_line", start_line + 199))))
             line_numbers = bool(body.get("line_numbers", False))
-            resolved, rel = resolve_workspace_path(ctx, str(body.get("path", "")), must_exist=True)
+            resolved, rel = resolve_workspace_path(ctx, str(body.get("path", "")), must_exist=True, reject_links=True)
             if not resolved.is_file():
                 return _error_json(ctx, 400, "Not a file")
             st_size = resolved.stat().st_size
@@ -1067,13 +1085,39 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
         ws = ctx.get_workspace_root()
         if not cfg.is_broad_root_dir(ws):
             return f"project:{ws.name}"
+        ws_res = ws.resolve(strict=False)
         for rp in rel_paths or ():
-            s = str(rp or "").strip()
-            if s and s != ".":
-                try:
-                    return memory_store.normalize_scope(s, allow_empty=False)
-                except Exception:
-                    continue
+            s = str(rp or "").strip().replace("\\", "/")
+            if not s or s == ".":
+                continue
+            try:
+                if s.startswith("@"):
+                    parts_m = s.split("/", 1)
+                    alias_key = parts_m[0][1:]
+                    eroot = ctx.runtime.get_extra_roots().get(alias_key)
+                    cand_p = (eroot / parts_m[1]) if (eroot is not None and len(parts_m) > 1) else eroot
+                    stop_root = eroot.resolve(strict=False) if eroot is not None else ws_res
+                else:
+                    cand_p = ws_res / s
+                    stop_root = ws_res
+                if cand_p is not None:
+                    cur = cand_p.resolve(strict=False)
+                    if cur.is_file() or not cur.exists():
+                        cur = cur.parent
+                    while cur != stop_root and cur != cur.parent:
+                        if (cur / ".git").exists():
+                            return memory_store.normalize_scope(f"project:{cur.name}", allow_empty=False)
+                        cur = cur.parent
+            except Exception:
+                pass
+            segs = [seg for seg in s.strip("/").split("/") if seg and seg not in (".", "..")]
+            if segs:
+                first_seg = segs[1] if (segs[0].startswith("@") and len(segs) > 1) else segs[0].lstrip("@")
+                if first_seg:
+                    try:
+                        return memory_store.normalize_scope(f"project:{first_seg}", allow_empty=False)
+                    except Exception:
+                        continue
         return "global"
 
     def _record_auto_activity(
@@ -1581,6 +1625,15 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
             if err_status is not None:
                 return _error_json(ctx, err_status, err_msg)
             audit_event(ctx, ip, "POST", "/v1/files/move", 200, {"src": src_rel, "dst": dst_rel, "overwrite": overwrite})
+            await asyncio.to_thread(
+                _record_auto_activity,
+                caller,
+                "files_move",
+                rel_paths=[src_rel, dst_rel],
+                summary=f"moved {src_rel} -> {dst_rel}",
+                ok=True,
+                checkpoint_id=cp_id or "",
+            )
             resp_payload: dict[str, Any] = {"ok": True, "src": src_rel, "dst": dst_rel, "checkpoint_id": cp_id}
             resp_payload.update(advisories)
             return JSONResponse(resp_payload)
@@ -1671,6 +1724,15 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
             if err_status is not None:
                 return _error_json(ctx, err_status, err_msg, hint=err_hint)
             audit_event(ctx, ip, "POST", "/v1/files/delete", 200, {"path": rel, "deleted_type": deleted_type})
+            await asyncio.to_thread(
+                _record_auto_activity,
+                caller,
+                "files_delete",
+                rel_paths=[rel],
+                summary=f"deleted {deleted_type}: {rel}",
+                ok=True,
+                checkpoint_id=cp_id or "",
+            )
             resp_payload: dict[str, Any] = {"ok": True, "path": rel, "deleted_type": deleted_type, "checkpoint_id": cp_id}
             resp_payload.update(advisories)
             return JSONResponse(resp_payload)
@@ -1925,6 +1987,8 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
                 rc, out_b, err_b = await asyncio.to_thread(_run_exec_sync)
             elapsed = round(time.monotonic() - t0, 2)
             out_s, tr1 = _format_proc_output(ctx, out_b)
+            if tool == "rg" and out_s:
+                out_s = filter_rg_sensitive_output(ctx, effective_cwd, out_s)
             err_s, tr2 = _format_proc_output(ctx, err_b)
             compact_flag = _parse_bool_flag(body.get("compact"), False)
             exec_resp: dict[str, Any] = {
@@ -2587,6 +2651,7 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
         w_err = _check_write_allowed(ctx, ip, "POST", f"/v1/checkpoints/{cp_id}/restore")
         if w_err is not None:
             return w_err
+        caller = get_caller_identity(request)
         try:
             def _locked_restore() -> dict[str, Any]:
                 targets = _checkpoint_target_paths(ctx, cp_id)
@@ -2597,6 +2662,18 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
 
             res = await asyncio.to_thread(_locked_restore)
             audit_event(ctx, ip, "POST", f"/v1/checkpoints/{cp_id}/restore", 200, {"cp_id": cp_id})
+            restored_paths = [
+                str(p) for p in (res.get("restored") or res.get("paths") or []) if str(p or "").strip()
+            ][:10]
+            await asyncio.to_thread(
+                _record_auto_activity,
+                caller,
+                "checkpoints_restore",
+                rel_paths=restored_paths,
+                summary=f"restored checkpoint {cp_id}",
+                ok=True,
+                checkpoint_id=cp_id,
+            )
             return JSONResponse(res)
         except FileNotFoundError as e:
             return _error_json(ctx, 404, str(e))
