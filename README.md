@@ -106,6 +106,17 @@ GemBridge can aggregate your existing local `stdio` MCP servers behind the same 
   <img alt="GemBridge Local MCP Hub" src="https://raw.githubusercontent.com/mingzi206-gh/GemBridge/main/assets/console-hub-light.png">
 </picture>
 
+### Gemini Web multimodal image note & built-in vision fallback
+
+`files_read_image` and bridged MCP Hub screenshot tools (such as `chrome-devtools` and `playwright`) return standard MCP `ImageContent` blocks, which work natively in Claude Web, Cursor, Claude Code, and Antigravity.
+
+**Gemini Web (`gemini.google.com`) currently strips non-text `ImageContent` blocks from custom MCP tool results before passing them to the model.** GemBridge keeps standard `ImageContent` intact (so it works automatically once Google enables image forwarding) and gives you four practical options right now — all with zero extra Python dependencies:
+
+1. **Built-in zero-dependency vision fallback (recommended for automated UI vision)**: Default **OFF** (`TASK_GATEWAY_VISION_PROVIDER=off`, zero outbound calls). Open `http://127.0.0.1:8787/ui` -> **Workspace** -> **Image vision fallback** -> **Configure...** (or set `TASK_GATEWAY_VISION_*` in `gateway.env`) to attach either a local **Ollama / LM Studio** vision model (`openai` compatible) or **Gemini REST API** (`gemini-2.5-flash`). Once enabled, `files_read_image` automatically appends a structured `vision_description` (and supports custom `question=...`) inside the text block so Gemini Web can inspect UI layouts, shapes, colors, and text directly; API keys stay strictly in local `gateway.env` and are redacted from all logs/outputs.
+2. **Built-in zero-API-key offline OS OCR**: Pass `ocr=true` to `files_read_image` (or set vision backend to **Built-in OS offline OCR** in `/ui`) to extract visible text locally using `Windows.Media.Ocr` (Windows 10/11), Apple `Vision` (macOS), or `tesseract` (Linux) with no API key and no outbound network traffic.
+3. **Interactive debugging (zero setup)**: Paste or drag local screenshots directly into the Gemini Web chat input (native multimodal attachment), while letting GemBridge handle repository search, edits, and tests.
+4. **External vision MCP via Local MCP Hub**: Alternatively attach a standalone vision bridge such as [`mcp-vision-bridge`](https://github.com/KuaaMU/mcp-vision-bridge) in `/ui` -> **MCP Hub** -> **+ Add manually** -> **Paste JSON / JSONC** (`VISION_NO_SYNC: "1"`).
+
 ## Architecture
 
 <picture>

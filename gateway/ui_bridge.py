@@ -29,6 +29,7 @@ from starlette.routing import Route
 from . import config as cfg
 from . import local_ui
 from . import mcp_server
+from . import vision_bridge
 from .context import GatewayContext
 from .exec_policy import _find_rg_exec
 from .file_ops import _checkpoint_target_paths, _get_shell_dialect, _spec_collect_hub
@@ -107,6 +108,11 @@ def _ui_update_config(ctx: GatewayContext, payload: dict[str, Any]) -> dict[str,
         new_desktop_handoff: bool | None = None
         new_clipboard_read: bool | None = None
         new_builtin_memory: bool | None = None
+        new_vision_provider: str | None = None
+        new_vision_base_url: str | None = None
+        new_vision_model: str | None = None
+        new_vision_api_key: str | None = None
+        new_vision_auto: bool | None = None
         new_public_url: str | None = None
         new_token: str | None = None
         new_setup_req: bool | None = None
@@ -126,6 +132,31 @@ def _ui_update_config(ctx: GatewayContext, payload: dict[str, Any]) -> dict[str,
         if "builtin_memory_enabled" in payload and payload["builtin_memory_enabled"] is not None:
             new_builtin_memory = bool(payload["builtin_memory_enabled"])
             env_updates["TASK_GATEWAY_BUILTIN_MEMORY"] = "1" if new_builtin_memory else "0"
+
+        if "vision_provider" in payload and payload["vision_provider"] is not None:
+            new_vision_provider = vision_bridge.normalize_vision_provider(payload["vision_provider"], strict=True)
+            env_updates["TASK_GATEWAY_VISION_PROVIDER"] = new_vision_provider
+
+        if "vision_base_url" in payload and payload["vision_base_url"] is not None:
+            new_vision_base_url = vision_bridge.validate_vision_base_url(payload["vision_base_url"], strict=True)
+            env_updates["TASK_GATEWAY_VISION_BASE_URL"] = new_vision_base_url if new_vision_base_url else None
+
+        if "vision_model" in payload and payload["vision_model"] is not None:
+            new_vision_model = vision_bridge.validate_vision_model(payload["vision_model"], strict=True)
+            env_updates["TASK_GATEWAY_VISION_MODEL"] = new_vision_model if new_vision_model else None
+
+        if bool(payload.get("vision_clear_api_key", False)):
+            new_vision_api_key = ""
+            env_updates["TASK_GATEWAY_VISION_API_KEY"] = None
+        elif "vision_api_key" in payload and payload["vision_api_key"] is not None:
+            raw_vk = str(payload["vision_api_key"]).strip()
+            if raw_vk:
+                new_vision_api_key = vision_bridge.validate_vision_api_key(raw_vk, strict=True)
+                env_updates["TASK_GATEWAY_VISION_API_KEY"] = new_vision_api_key
+
+        if "vision_auto" in payload and payload["vision_auto"] is not None:
+            new_vision_auto = bool(payload["vision_auto"])
+            env_updates["TASK_GATEWAY_VISION_AUTO"] = "1" if new_vision_auto else "0"
 
         eff_broad = bool(snap.get("allow_broad_roots", False)) if new_broad is None else new_broad
 
@@ -249,6 +280,11 @@ def _ui_update_config(ctx: GatewayContext, payload: dict[str, Any]) -> dict[str,
             allow_desktop_handoff=new_desktop_handoff,
             allow_clipboard_read=new_clipboard_read,
             builtin_memory_enabled=new_builtin_memory,
+            vision_provider=new_vision_provider,
+            vision_base_url=new_vision_base_url,
+            vision_model=new_vision_model,
+            vision_api_key=new_vision_api_key,
+            vision_auto=new_vision_auto,
             public_url=new_public_url,
             setup_required=new_setup_req,
             api_token=new_token,
@@ -266,6 +302,11 @@ def _ui_update_config(ctx: GatewayContext, payload: dict[str, Any]) -> dict[str,
             "allow_desktop_handoff": updated_snap["allow_desktop_handoff"],
             "allow_clipboard_read": updated_snap["allow_clipboard_read"],
             "builtin_memory_enabled": updated_snap["builtin_memory_enabled"],
+            "vision_provider": updated_snap["vision_provider"],
+            "vision_base_url": updated_snap["vision_base_url"],
+            "vision_model": updated_snap["vision_model"],
+            "vision_has_api_key": updated_snap["vision_has_api_key"],
+            "vision_auto": updated_snap["vision_auto"],
             "workspace_root": str(updated_snap["workspace_root"]),
             "extra_mounts": [
                 {"alias": m["alias"], "path": str(m["path"]), "mode": m["mode"]}
@@ -522,6 +563,11 @@ def _build_local_ui_overview(ctx: GatewayContext) -> dict[str, Any]:
         "desktop_handoff_enabled": eff_desktop,
         "clipboard_read_enabled": eff_clip_read,
         "builtin_memory_enabled": eff_builtin_memory,
+        "vision_provider": str(snap.get("vision_provider") or "off"),
+        "vision_base_url": str(snap.get("vision_base_url") or ""),
+        "vision_model": str(snap.get("vision_model") or ""),
+        "vision_has_api_key": bool(snap.get("vision_has_api_key", False)),
+        "vision_auto": bool(snap.get("vision_auto", True)),
         "memory_summary": memory_summary,
         "mcp_tools_count": native_cnt + bridged_cnt,
         "mcp_hub": hub_ui,

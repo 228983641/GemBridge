@@ -344,6 +344,32 @@ function applyStaticLabels() {
   setText("ws-clip-title", L.wsClipTitle);
   setText("ws-clip-badge", L.wsClipBadge);
   setText("ws-clip-desc", L.wsClipDesc);
+  setText("ws-vision-sec", L.wsVisionSec);
+  setText("ws-vision-sub", L.wsVisionSub);
+  setText("ws-vision-title", L.wsVisionTitle);
+  setText("ws-vision-desc", L.wsVisionDesc);
+  setText("ws-vision-config-btn", L.wsVisionConfigBtn);
+
+  // Vision dialog
+  setText("vdlg-title", L.vdlgTitle);
+  setText("vdlg-sub", L.vdlgSub);
+  setText("vdlg-presets-lbl", L.vdlgPresetsLbl);
+  setText("vdlg-preset-ollama", L.vdlgPresetOllama);
+  setText("vdlg-preset-lmstudio", L.vdlgPresetLmStudio);
+  setText("vdlg-preset-gemini", L.vdlgPresetGemini);
+  setText("vdlg-preset-ocr", L.vdlgPresetOcr);
+  setText("vdlg-provider-lbl", L.vdlgProviderLbl);
+  setText("vdlg-opt-off", L.vdlgOptOff);
+  setText("vdlg-opt-gemini", L.vdlgOptGemini);
+  setText("vdlg-opt-openai", L.vdlgOptOpenAI);
+  setText("vdlg-opt-ocr", L.vdlgOptOcr);
+  setText("vdlg-url-lbl", L.vdlgUrlLbl);
+  setText("vdlg-model-lbl", L.vdlgModelLbl);
+  setText("vdlg-key-lbl", L.vdlgKeyLbl);
+  setText("vdlg-clear-key-lbl", L.vdlgClearKeyLbl);
+  setText("vdlg-auto-lbl", L.vdlgAutoLbl);
+  setText("vdlg-cancel", L.cancel);
+  setText("vdlg-save", L.vdlgSave);
 
   // Mount dialog
   setText("mdlg-title", L.mdlgTitle);
@@ -1092,6 +1118,41 @@ function renderWorkspace(d) {
   }
   if (clipRow) clipRow.classList.toggle("is-muted-row", !desktopOn);
 
+  // Opt-In Image Vision Fallback
+  const vProv = String(d.vision_provider || "off").toLowerCase();
+  const vBadge = document.getElementById("ws-vision-badge");
+  const vMeta = document.getElementById("ws-vision-meta");
+  if (vBadge) {
+    if (vProv === "gemini") {
+      vBadge.className = "pill ok";
+      vBadge.textContent = L.wsVisionBadgeGemini;
+    } else if (vProv === "openai") {
+      vBadge.className = "pill ok";
+      vBadge.textContent = L.wsVisionBadgeOpenAI;
+    } else if (vProv === "ocr") {
+      vBadge.className = "pill ok";
+      vBadge.textContent = L.wsVisionBadgeOcr;
+    } else {
+      vBadge.className = "pill";
+      vBadge.textContent = L.wsVisionBadgeOff;
+    }
+  }
+  if (vMeta) {
+    if (vProv === "off") {
+      vMeta.hidden = true;
+      vMeta.textContent = "";
+    } else {
+      const parts = [];
+      if (d.vision_model) parts.push(d.vision_model);
+      else if (vProv === "gemini") parts.push("gemini-2.5-flash");
+      if (d.vision_base_url) parts.push(d.vision_base_url);
+      if (d.vision_has_api_key) parts.push(L.wsVisionMetaKeySaved);
+      parts.push(d.vision_auto !== false ? L.wsVisionMetaAuto : L.wsVisionMetaManual);
+      vMeta.textContent = parts.join(" · ");
+      vMeta.hidden = false;
+    }
+  }
+
   const mounts = normalizeMounts(d);
   const bWs = document.getElementById("nav-badge-workspace");
   bWs.hidden = mounts.length === 0;
@@ -1525,7 +1586,7 @@ function renderAuditOnly() {
 
 function render(d) {
   latestData = d;
-  const fallbackVer = (typeof DEFAULT_VERSION === "string" && DEFAULT_VERSION) ? DEFAULT_VERSION : "0.9.4";
+  const fallbackVer = (typeof DEFAULT_VERSION === "string" && DEFAULT_VERSION) ? DEFAULT_VERSION : "0.9.5";
   const fullVer = "v" + (d.version || fallbackVer);
   const shortVer = fullVer.split("-")[0];
   const verEl = document.getElementById("rail-ver");
@@ -2877,6 +2938,88 @@ document.addEventListener("click", async (ev) => {
       refresh(false);
       return;
     }
+    if (act === "open-vision-dialog") {
+      setDlgErr("vdlg-err", "");
+      const d = latestData || {};
+      const provEl = document.getElementById("vdlg-provider");
+      const urlEl = document.getElementById("vdlg-url");
+      const modelEl = document.getElementById("vdlg-model");
+      const keyEl = document.getElementById("vdlg-key");
+      const clearEl = document.getElementById("vdlg-clear-key");
+      const autoEl = document.getElementById("vdlg-auto");
+      if (provEl) provEl.value = String(d.vision_provider || "off");
+      if (urlEl) urlEl.value = String(d.vision_base_url || "");
+      if (modelEl) modelEl.value = String(d.vision_model || "");
+      if (keyEl) {
+        keyEl.value = "";
+        keyEl.placeholder = d.vision_has_api_key ? L.vdlgKeyPhSaved : L.vdlgKeyPhNew;
+      }
+      if (clearEl) clearEl.checked = false;
+      const clearWrap = document.getElementById("vdlg-clear-key-wrap");
+      if (clearWrap) clearWrap.hidden = !d.vision_has_api_key;
+      if (autoEl) autoEl.checked = d.vision_auto !== false;
+      syncVisionDialogFields();
+      openModal("vision-dialog");
+      return;
+    }
+    if (act === "vision-preset") {
+      const vp = actEl.dataset.vp || "";
+      const provEl = document.getElementById("vdlg-provider");
+      const urlEl = document.getElementById("vdlg-url");
+      const modelEl = document.getElementById("vdlg-model");
+      const autoEl = document.getElementById("vdlg-auto");
+      if (vp === "ollama") {
+        if (provEl) provEl.value = "openai";
+        if (urlEl) urlEl.value = "http://127.0.0.1:11434/v1";
+        if (modelEl && !modelEl.value.trim()) modelEl.value = "qwen2.5vl:7b";
+      } else if (vp === "lmstudio") {
+        if (provEl) provEl.value = "openai";
+        if (urlEl) urlEl.value = "http://127.0.0.1:1234/v1";
+        if (modelEl && !modelEl.value.trim()) modelEl.value = "local-vision-model";
+      } else if (vp === "gemini") {
+        if (provEl) provEl.value = "gemini";
+        if (urlEl) urlEl.value = "https://generativelanguage.googleapis.com/v1beta";
+        if (modelEl) modelEl.value = "gemini-2.5-flash";
+      } else if (vp === "ocr") {
+        if (provEl) provEl.value = "ocr";
+      }
+      if (autoEl) autoEl.checked = true;
+      syncVisionDialogFields();
+      return;
+    }
+    if (act === "save-vision-dialog") {
+      setDlgErr("vdlg-err", "");
+      const prov = (document.getElementById("vdlg-provider") || {}).value || "off";
+      const baseUrl = ((document.getElementById("vdlg-url") || {}).value || "").trim();
+      const model = ((document.getElementById("vdlg-model") || {}).value || "").trim();
+      const apiKey = ((document.getElementById("vdlg-key") || {}).value || "").trim();
+      const clearKey = !!((document.getElementById("vdlg-clear-key") || {}).checked);
+      const autoOn = !!((document.getElementById("vdlg-auto") || {}).checked);
+      const hasSaved = !!(latestData && latestData.vision_has_api_key);
+      if (prov === "openai" && !model) {
+        setDlgErr("vdlg-err", L.vdlgNeedModel);
+        return;
+      }
+      if (prov === "gemini" && !apiKey && (!hasSaved || clearKey)) {
+        setDlgErr("vdlg-err", L.vdlgNeedKey);
+        return;
+      }
+      const payload = {
+        vision_provider: prov,
+        vision_base_url: baseUrl,
+        vision_model: model,
+        vision_auto: autoOn,
+      };
+      if (clearKey) payload.vision_clear_api_key = true;
+      else if (apiKey) payload.vision_api_key = apiKey;
+      try {
+        await apiPost("/_local/api/config", payload);
+        closeModal("vision-dialog");
+        showToast(L.toastVisionSaved);
+        refresh(false);
+      } catch (e) { setDlgErr("vdlg-err", e.message); }
+      return;
+    }
 
     if (act === "open-add-mount") {
       setDlgErr("mdlg-err", "");
@@ -3341,6 +3484,30 @@ document.addEventListener("visibilitychange", () => {
     refresh(false);
   }
 });
+
+function syncVisionDialogFields() {
+  const provEl = document.getElementById("vdlg-provider");
+  const prov = provEl ? provEl.value : "off";
+  const apiFields = document.getElementById("vdlg-api-fields");
+  const autoWrap = document.getElementById("vdlg-auto-wrap");
+  const urlEl = document.getElementById("vdlg-url");
+  const modelEl = document.getElementById("vdlg-model");
+  if (apiFields) apiFields.hidden = (prov !== "gemini" && prov !== "openai");
+  if (autoWrap) autoWrap.hidden = (prov === "off");
+  if (urlEl) {
+    urlEl.placeholder = prov === "gemini"
+      ? "https://generativelanguage.googleapis.com/v1beta"
+      : "http://127.0.0.1:11434/v1";
+  }
+  if (modelEl) {
+    modelEl.placeholder = prov === "gemini" ? "gemini-2.5-flash" : "qwen2.5vl:7b";
+  }
+}
+
+const visionProvSelect = document.getElementById("vdlg-provider");
+if (visionProvSelect) {
+  visionProvSelect.addEventListener("change", syncVisionDialogFields);
+}
 
 wireAllDialogs();
 applyTheme(document.documentElement.dataset.theme || "light", false);

@@ -21,6 +21,7 @@ import secrets
 import shutil
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import threading
@@ -697,6 +698,107 @@ def _detect_image_mime(path: Path, raw: bytes) -> str | None:
     if ext == ".webp" and len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
         return "image/webp"
     return None
+
+
+_JPEG_SOF_MARKERS = frozenset(
+    {
+        0xC0,
+        0xC1,
+        0xC2,
+        0xC3,
+        0xC5,
+        0xC6,
+        0xC7,
+        0xC9,
+        0xCA,
+        0xCB,
+        0xCD,
+        0xCE,
+        0xCF,
+    }
+)
+
+
+def _parse_image_dimensions(mime: str, raw: bytes) -> tuple[int | None, int | None]:
+    """Fail-open stdlib parser returning (width, height) in pixels for PNG/GIF/JPEG/WebP."""
+    try:
+        if mime == "image/png":
+            if len(raw) >= 24 and raw.startswith(b"\x89PNG\r\n\x1a\n") and raw[12:16] == b"IHDR":
+                w, h = struct.unpack(">II", raw[16:24])
+                if w > 0 and h > 0:
+                    return w, h
+            return None, None
+
+        if mime == "image/gif":
+            if len(raw) >= 10 and raw.startswith((b"GIF87a", b"GIF89a")):
+                w, h = struct.unpack("<HH", raw[6:10])
+                if w > 0 and h > 0:
+                    return w, h
+            return None, None
+
+        if mime == "image/jpeg":
+            if len(raw) < 4 or raw[:2] != b"\xff\xd8":
+                return None, None
+            pos = 2
+            n = len(raw)
+            while pos < n:
+                while pos < n and raw[pos] != 0xFF:
+                    pos += 1
+                while pos < n and raw[pos] == 0xFF:
+                    pos += 1
+                if pos >= n:
+                    break
+                marker = raw[pos]
+                pos += 1
+                if marker in (0x00, 0x01, 0xD8) or (0xD0 <= marker <= 0xD7):
+                    continue
+                if marker in (0xD9, 0xDA):
+                    break
+                if pos + 2 > n:
+                    break
+                seg_len = struct.unpack(">H", raw[pos : pos + 2])[0]
+                if seg_len < 2 or pos + seg_len > n:
+                    break
+                if marker in _JPEG_SOF_MARKERS:
+                    if seg_len >= 7 and pos + 7 <= n:
+                        h, w = struct.unpack(">HH", raw[pos + 3 : pos + 7])
+                        if w > 0 and h > 0:
+                            return w, h
+                    return None, None
+                pos += seg_len
+            return None, None
+
+        if mime == "image/webp":
+            if len(raw) < 16 or raw[:4] != b"RIFF" or raw[8:12] != b"WEBP":
+                return None, None
+            chunk = raw[12:16]
+            if chunk == b"VP8X":
+                if len(raw) >= 30:
+                    w = 1 + (raw[24] | (raw[25] << 8) | (raw[26] << 16))
+                    h = 1 + (raw[27] | (raw[28] << 8) | (raw[29] << 16))
+                    if w > 0 and h > 0:
+                        return w, h
+                return None, None
+            if chunk == b"VP8 ":
+                if len(raw) >= 30 and (raw[20] & 0x01) == 0 and raw[23:26] == b"\x9d\x01\x2a":
+                    raw_w, raw_h = struct.unpack("<HH", raw[26:30])
+                    w = raw_w & 0x3FFF
+                    h = raw_h & 0x3FFF
+                    if w > 0 and h > 0:
+                        return w, h
+                return None, None
+            if chunk == b"VP8L":
+                if len(raw) >= 25 and raw[20] == 0x2F:
+                    bits = struct.unpack("<I", raw[21:25])[0]
+                    w = (bits & 0x3FFF) + 1
+                    h = ((bits >> 14) & 0x3FFF) + 1
+                    if w > 0 and h > 0:
+                        return w, h
+                return None, None
+            return None, None
+    except Exception:
+        return None, None
+    return None, None
 
 
 def _read_bounded_image(ctx: GatewayContext, path: Path) -> bytes:

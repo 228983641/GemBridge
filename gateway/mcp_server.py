@@ -79,7 +79,7 @@ SUPPORTED_MCP_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"
 DEFAULT_MCP_VERSION = SUPPORTED_MCP_VERSIONS[0]
 MCP_SERVER_NAME = "gembridge"
 log = logging.getLogger("gembridge.mcp")
-MCP_SERVER_VERSION = str(_PKG_VERSION or "0.9.4")
+MCP_SERVER_VERSION = str(_PKG_VERSION or "0.9.5")
 
 SSE_MAX_GLOBAL_STREAMS = 8
 SSE_MAX_SESSION_STREAMS = 2
@@ -436,11 +436,14 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "files_read_image",
-        "description": "Read a PNG, JPEG, WebP, or GIF image inside the workspace (<=4 MiB, magic-byte verified) and return it as native multimodal MCP image content so vision models can inspect UI screenshots, diagrams, and rendered frames.",
+        "description": "Read a PNG, JPEG, WebP, or GIF image inside the workspace or @mount (<=4 MiB, magic-byte verified) and return it as native multimodal MCP image content plus pixel dimensions. Supports optional local offline OS OCR (`ocr=true`, zero API key) and opt-in server-side vision description (`question` / `describe`) when configured in /ui for text-only MCP hosts such as Gemini Web.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "Relative image file path inside workspace (.png, .jpg, .jpeg, .webp, .gif)."},
+                "path": {"type": "string", "description": "Relative image file path inside workspace or '@mount/...' (.png, .jpg, .jpeg, .webp, .gif)."},
+                "question": {"type": "string", "description": "Optional specific visual question for the configured server-side vision fallback backend (e.g. 'Read the error dialog and describe button layout')."},
+                "describe": {"type": "boolean", "description": "Optional override to force (true) or skip (false) the configured server-side vision fallback backend."},
+                "ocr": {"type": "boolean", "default": False, "description": "Set true to extract visible text locally using built-in offline OS OCR (Windows.Media.Ocr / macOS Vision / tesseract) with zero API key."},
             },
             "required": ["path"],
             "additionalProperties": False,
@@ -1291,12 +1294,51 @@ def build_mcp_and_oauth_routes(
             if not is_err and isinstance(data.get("data_base64"), str):
                 b64 = data["data_base64"]
                 mime = str(data.get("mime_type") or "image/png")
-                meta = {
+                meta: dict[str, Any] = {
                     "ok": True,
                     "path": data.get("path"),
                     "mime_type": mime,
                     "bytes": data.get("bytes"),
                 }
+                w = data.get("width")
+                h = data.get("height")
+                if (
+                    isinstance(w, int)
+                    and not isinstance(w, bool)
+                    and w > 0
+                    and isinstance(h, int)
+                    and not isinstance(h, bool)
+                    and h > 0
+                ):
+                    meta["width"] = w
+                    meta["height"] = h
+                for extra_k in (
+                    "vision_provider",
+                    "vision_model",
+                    "vision_description",
+                    "ocr_engine",
+                    "ocr_text",
+                    "vision_error",
+                ):
+                    if extra_k in data and data[extra_k] is not None:
+                        meta[extra_k] = data[extra_k]
+                if isinstance(meta.get("vision_description"), str) and meta["vision_description"]:
+                    meta["note"] = (
+                        "Image attached as MCP ImageContent with server-side vision_description "
+                        "fallback for text-only MCP hosts."
+                    )
+                elif "ocr_text" in meta:
+                    meta["note"] = (
+                        "Image attached as MCP ImageContent with local offline ocr_text "
+                        "(visible text only; colors and layout are not analyzed)."
+                    )
+                else:
+                    meta["note"] = (
+                        "Image attached as MCP ImageContent. If your client drops image blocks "
+                        "(e.g. Gemini Web), do not guess visual details—call again with ocr=true "
+                        "for offline text extraction, configure Vision Fallback in /ui, or ask the "
+                        "user to paste the image directly."
+                    )
                 return {
                     "content": [
                         {"type": "text", "text": _compact_json(meta)},

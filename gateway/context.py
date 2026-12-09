@@ -30,6 +30,7 @@ from . import config as cfg
 from . import mcp_hub
 from . import mcp_server
 from . import runtime_extras
+from . import vision_bridge
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 BIND_HOST = "127.0.0.1"
@@ -108,6 +109,11 @@ class RuntimeConfig:
         allow_desktop_handoff: bool = False,
         allow_clipboard_read: bool = False,
         builtin_memory_enabled: bool = True,
+        vision_provider: str = "off",
+        vision_base_url: str = "",
+        vision_model: str = "",
+        vision_api_key: str = "",
+        vision_auto: bool = True,
         public_url: str,
         setup_required: bool,
         api_token: str,
@@ -125,6 +131,11 @@ class RuntimeConfig:
         self._allow_desktop_handoff = bool(allow_desktop_handoff)
         self._allow_clipboard_read = bool(allow_clipboard_read)
         self._builtin_memory_enabled = bool(builtin_memory_enabled)
+        self._vision_provider = vision_bridge.normalize_vision_provider(vision_provider)
+        self._vision_base_url = vision_bridge.validate_vision_base_url(vision_base_url)
+        self._vision_model = vision_bridge.validate_vision_model(vision_model)
+        self._vision_api_key = vision_bridge.validate_vision_api_key(vision_api_key)
+        self._vision_auto = bool(vision_auto)
         self._public_url = public_url
         self._setup_required = setup_required
         self._api_token = api_token
@@ -144,6 +155,11 @@ class RuntimeConfig:
                 "allow_desktop_handoff": self._allow_desktop_handoff,
                 "allow_clipboard_read": self._allow_clipboard_read,
                 "builtin_memory_enabled": self._builtin_memory_enabled,
+                "vision_provider": self._vision_provider,
+                "vision_base_url": self._vision_base_url,
+                "vision_model": self._vision_model,
+                "vision_has_api_key": bool(self._vision_api_key),
+                "vision_auto": self._vision_auto,
                 "public_url": self._public_url,
                 "setup_required": self._setup_required,
                 "api_token": self._api_token,
@@ -205,6 +221,20 @@ class RuntimeConfig:
         with self._lock:
             return self._builtin_memory_enabled
 
+    def get_vision_api_key(self) -> str:
+        with self._lock:
+            return self._vision_api_key
+
+    def get_vision_config(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "provider": self._vision_provider,
+                "base_url": self._vision_base_url,
+                "model": self._vision_model,
+                "api_key": self._vision_api_key,
+                "auto": self._vision_auto,
+            }
+
     def apply_update(
         self,
         *,
@@ -215,6 +245,11 @@ class RuntimeConfig:
         allow_desktop_handoff: bool | None = None,
         allow_clipboard_read: bool | None = None,
         builtin_memory_enabled: bool | None = None,
+        vision_provider: str | None = None,
+        vision_base_url: str | None = None,
+        vision_model: str | None = None,
+        vision_api_key: str | None = None,
+        vision_auto: bool | None = None,
         public_url: str | None = None,
         setup_required: bool | None = None,
         api_token: str | None = None,
@@ -248,6 +283,16 @@ class RuntimeConfig:
                 self._allow_clipboard_read = bool(allow_clipboard_read)
             if builtin_memory_enabled is not None:
                 self._builtin_memory_enabled = bool(builtin_memory_enabled)
+            if vision_provider is not None:
+                self._vision_provider = vision_bridge.normalize_vision_provider(vision_provider, strict=True)
+            if vision_base_url is not None:
+                self._vision_base_url = vision_bridge.validate_vision_base_url(vision_base_url, strict=True)
+            if vision_model is not None:
+                self._vision_model = vision_bridge.validate_vision_model(vision_model, strict=True)
+            if vision_api_key is not None:
+                self._vision_api_key = vision_bridge.validate_vision_api_key(vision_api_key, strict=True)
+            if vision_auto is not None:
+                self._vision_auto = bool(vision_auto)
             if public_url is not None:
                 self._public_url = public_url.strip()
             if api_token is not None:
@@ -369,7 +414,13 @@ class GatewayContext:
 
     def redact(self, text: str) -> str:
         cur_tok = self.runtime.get_api_token()
-        return cfg.redact_secrets(text, (cur_tok,) if cur_tok else ())
+        cur_vkey = self.runtime.get_vision_api_key()
+        extras: list[str] = []
+        if cur_tok:
+            extras.append(cur_tok)
+        if cur_vkey and len(cur_vkey) >= 8:
+            extras.append(cur_vkey)
+        return cfg.redact_secrets(text, tuple(extras))
 
     def is_writes_paused(self) -> bool:
         with self.write_state_lock:
@@ -676,6 +727,12 @@ def init_context(
     init_allow_clipboard_read = _get_bool("TASK_GATEWAY_ALLOW_CLIPBOARD_READ", False)
     raw_builtin_memory = get_setting("TASK_GATEWAY_BUILTIN_MEMORY", "1").strip().lower()
     init_builtin_memory_enabled = raw_builtin_memory not in ("0", "false", "off", "no")
+    init_vision_provider = vision_bridge.normalize_vision_provider(get_setting("TASK_GATEWAY_VISION_PROVIDER", "off"))
+    init_vision_base_url = vision_bridge.validate_vision_base_url(get_setting("TASK_GATEWAY_VISION_BASE_URL", ""))
+    init_vision_model = vision_bridge.validate_vision_model(get_setting("TASK_GATEWAY_VISION_MODEL", ""))
+    init_vision_api_key = vision_bridge.validate_vision_api_key(get_setting("TASK_GATEWAY_VISION_API_KEY", ""))
+    raw_vision_auto = get_setting("TASK_GATEWAY_VISION_AUTO", "1").strip().lower()
+    init_vision_auto = raw_vision_auto not in ("0", "false", "off", "no")
 
     ws_raw = get_setting("TASK_GATEWAY_WORKSPACE_ROOT", "") or get_setting("LSM_WORKSPACE_ROOT", "")
     init_workspace = Path(ws_raw).expanduser().resolve() if ws_raw else Path.cwd().resolve()
@@ -701,6 +758,11 @@ def init_context(
         allow_desktop_handoff=init_allow_desktop_handoff,
         allow_clipboard_read=init_allow_clipboard_read,
         builtin_memory_enabled=init_builtin_memory_enabled,
+        vision_provider=init_vision_provider,
+        vision_base_url=init_vision_base_url,
+        vision_model=init_vision_model,
+        vision_api_key=init_vision_api_key,
+        vision_auto=init_vision_auto,
         public_url=init_public_url,
         setup_required=init_setup_required,
         api_token=init_token,

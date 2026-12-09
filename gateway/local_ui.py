@@ -35,9 +35,9 @@ except Exception:
     try:
         from . import __version__ as _PKG_VERSION  # type: ignore[no-redef]
     except Exception:
-        _PKG_VERSION = "0.9.4"
+        _PKG_VERSION = "0.9.5"
 
-UI_DEFAULT_VERSION = str(_PKG_VERSION or "0.9.4")
+UI_DEFAULT_VERSION = str(_PKG_VERSION or "0.9.5")
 
 _PROXY_HEADERS = (
     "x-forwarded-for",

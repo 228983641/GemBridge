@@ -121,6 +121,7 @@ from .file_ops import (
     _atomic_write_bytes,
     _decode_file_preserving_meta,
     _detect_image_mime,
+    _parse_image_dimensions,
     _detect_shell_dialect_for_bin,
     _encode_file_preserving_meta,
     _expand_simple_braces,

@@ -36,6 +36,7 @@ from . import config as cfg
 from . import desktop_bridge
 from . import mcp_server
 from . import memory_store
+from . import vision_bridge
 from .context import PY_SEARCH_SKIP_DIRS, GatewayContext
 from .exec_policy import (
     NPM_BUN_ALLOWED_SCRIPTS,
@@ -60,6 +61,7 @@ from .file_ops import (
     _checkpoint_target_paths,
     _collect_write_advisories,
     _detect_image_mime,
+    _parse_image_dimensions,
     _execute_multi_file_patch,
     _execute_single_search,
     _get_shell_dialect,
@@ -1533,16 +1535,55 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
                     hint="Use files_read for text/SVG files, or pass a valid .png/.jpg/.jpeg/.webp/.gif image.",
                 )
             b64 = base64.b64encode(raw).decode("ascii")
-            audit_event(ctx, ip, "POST", "/v1/files/read_image", 200, {"path": rel, "mime_type": mime, "bytes": len(raw)})
-            return JSONResponse(
-                {
-                    "ok": True,
-                    "path": rel,
-                    "mime_type": mime,
-                    "bytes": len(raw),
-                    "data_base64": b64,
-                }
+            width, height = _parse_image_dimensions(mime, raw)
+            audit_meta: dict[str, Any] = {"path": rel, "mime_type": mime, "bytes": len(raw)}
+            resp_payload: dict[str, Any] = {
+                "ok": True,
+                "path": rel,
+                "mime_type": mime,
+                "bytes": len(raw),
+                "data_base64": b64,
+            }
+            if isinstance(width, int) and width > 0 and isinstance(height, int) and height > 0:
+                resp_payload["width"] = width
+                resp_payload["height"] = height
+                audit_meta["width"] = width
+                audit_meta["height"] = height
+            raw_question = body.get("question")
+            question = str(raw_question).strip() if isinstance(raw_question, str) else ""
+            raw_describe = body.get("describe")
+            describe_opt: bool | None = raw_describe if isinstance(raw_describe, bool) else None
+            force_ocr = bool(body.get("ocr", False))
+            vcfg = ctx.runtime.get_vision_config()
+            v_provider = str(vcfg.get("provider") or "off")
+            v_auto = bool(vcfg.get("auto", True))
+            should_run_vision = force_ocr or (
+                v_provider != "off"
+                and (
+                    describe_opt is True
+                    or (describe_opt is None and (v_auto or bool(question)))
+                )
             )
+            if should_run_vision:
+                v_res = await asyncio.to_thread(
+                    vision_bridge.analyze_image_fallback,
+                    image_path=resolved,
+                    mime=mime,
+                    b64=b64,
+                    provider=v_provider,
+                    base_url=str(vcfg.get("base_url") or ""),
+                    model=str(vcfg.get("model") or ""),
+                    api_key=str(vcfg.get("api_key") or ""),
+                    question=question or None,
+                    force_ocr=force_ocr,
+                    redact_fn=ctx.redact,
+                )
+                if isinstance(v_res, dict) and v_res:
+                    resp_payload.update(v_res)
+                    audit_meta["vision_provider"] = v_res.get("vision_provider")
+                    audit_meta["vision_ok"] = "vision_error" not in v_res
+            audit_event(ctx, ip, "POST", "/v1/files/read_image", 200, audit_meta)
+            return JSONResponse(resp_payload)
         except BodyTooLargeError as e:
             return _error_json(ctx, 413, str(e), hint=f"Keep image files under {ctx.max_image_read_bytes // (1024 * 1024)} MiB.")
         except PermissionError as e:

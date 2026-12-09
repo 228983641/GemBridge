@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.9.5] - 2026-12-09
+
+### Added
+- **Zero-dependency opt-in Vision Fallback & local offline OS OCR (`gateway/vision_bridge.py`, `files_read_image`, `/ui`)**: Addresses [#1](https://github.com/mingzi206-gh/GemBridge/issues/1) for text-only MCP hosts (such as Gemini Web) that strip standard MCP `ImageContent` blocks before model inference while keeping GemBridge strictly limited to `starlette` + `uvicorn` and zero API keys by default (`TASK_GATEWAY_VISION_PROVIDER=off`).
+  - **Opt-in Vision API fallback (`gemini` / `openai`)**: Pure Python `stdlib` HTTP client (`urllib.request`, redirects blocked so credentials never cross origins, API keys sent strictly in headers and auto-redacted globally via `GatewayContext.redact`). Supports Gemini REST API (`gemini-2.5-flash`, skipping `thought` parts) and any OpenAI-compatible vision endpoint (local Ollama / LM Studio without an API key, or cloud OpenAI-compatible APIs).
+  - **Zero-API-key offline OS OCR (`ocr=true` or `TASK_GATEWAY_VISION_PROVIDER=ocr`)**: Runs native `Windows.Media.Ocr` (Windows 10/11), Apple `Vision` `VNRecognizeTextRequest` (macOS), or `tesseract` (Linux) with `shell=False` and strict fail-open error handling.
+  - **Local Console `/ui` hot-reload controls**: Added an **Image vision fallback** panel and configuration dialog in `/ui` -> **Workspace** with quick templates (Ollama, LM Studio, Gemini API, OS offline OCR); API keys stay strictly in local `gateway.env` and are never echoed to `/ui`, `/_local/api/overview`, or audit logs.
+- **Stdlib pixel dimensions & anti-hallucination metadata (`file_ops.py`, `rest_routes.py`, `mcp_server.py`)**: Added fail-open `_parse_image_dimensions` for PNG, GIF (87a/89a), JPEG (SOF0–SOF15), and WebP (`VP8 `/`VP8L`/`VP8X`), returning `width`/`height` and a concise compatibility `note` alongside standard MCP `ImageContent` without touching Turn-0 `initialize.instructions`.
+- **Local MCP Hub media-only text summary fallback (`mcp_hub.py`)**: When a bridged `stdio` MCP tool (e.g., `chrome-devtools` or `playwright` screenshots) returns only `image`/`audio` blocks with no `text` block, `_sanitize_tool_result` prepends a compact `[GemBridge Hub]` text summary so text-only hosts never receive an empty result.
+- **Documentation & regression tests (`README.md`, `README_zh.md`, `tests/test_image_and_hub_media.py`)**: Documented Gemini Web's `ImageContent` limitation and all four workflows in English and Chinese; added 7 new unit/ASGI tests covering all image formats, malformed fail-open parsing, vision/OCR protocol behavior, redirect blocking, secret redaction, `/ui` hot-reload isolation, and Hub media fallback (82 unit tests + 39 E2E checks).
+
 ## [0.9.4] - 2026-12-09
 
 ### Fixed
@@ -174,7 +185,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 - Initial public release of `local-agent-gateway-kit`: loopback Starlette/Uvicorn REST task gateway (`/v1/*`, `/jobs`), `session_sync.py` SQLite WAL handoff (`ACTIVE_SESSIONS.md`), `wt.py` worktree manager, `init.py` setup script, Windows/Linux CI, SVG architecture diagram, and English/Chinese READMEs.
 
-[Unreleased]: https://github.com/mingzi206-gh/GemBridge/compare/v0.9.4...HEAD
+[Unreleased]: https://github.com/mingzi206-gh/GemBridge/compare/v0.9.5...HEAD
+[0.9.5]: https://github.com/mingzi206-gh/GemBridge/compare/v0.9.4...v0.9.5
 [0.9.4]: https://github.com/mingzi206-gh/GemBridge/compare/v0.9.3...v0.9.4
 [0.9.3]: https://github.com/mingzi206-gh/GemBridge/compare/v0.9.2...v0.9.3
 [0.9.2]: https://github.com/mingzi206-gh/GemBridge/compare/v0.9.1...v0.9.2

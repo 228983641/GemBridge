@@ -2708,6 +2708,45 @@ class McpHub:
                 }
             )
 
+        media_items = [
+            b
+            for b in sanitized_content
+            if isinstance(b, dict) and str(b.get("type") or "").strip().lower() in ("image", "audio")
+        ]
+        has_text_block = any(
+            isinstance(b, dict) and str(b.get("type") or "").strip().lower() == "text"
+            for b in sanitized_content
+        )
+        if media_items and not has_text_block:
+            media_parts: list[str] = []
+            for m in media_items[:6]:
+                mtype = str(m.get("type") or "media").strip().lower()
+                mmime = str(m.get("mimeType") or m.get("mime_type") or "").strip()
+                mdata = m.get("data")
+                mbytes = _estimate_base64_decoded_bytes(mdata) if isinstance(mdata, str) else 0
+                desc = mtype
+                if mmime:
+                    desc += f" ({mmime}"
+                    if mbytes > 0:
+                        desc += f", ~{mbytes} bytes"
+                    desc += ")"
+                elif mbytes > 0:
+                    desc += f" (~{mbytes} bytes)"
+                media_parts.append(desc)
+            extra_cnt = len(media_items) - len(media_parts)
+            summary = ", ".join(media_parts) + (f", +{extra_cnt} more" if extra_cnt > 0 else "")
+            sanitized_content.insert(
+                0,
+                {
+                    "type": "text",
+                    "text": (
+                        f"[GemBridge Hub] Returned {len(media_items)} non-text media block(s): {summary}. "
+                        "If your MCP client strips image/audio blocks (e.g. Gemini Web), do not guess the content—"
+                        "ask the user to paste it in chat or route through a vision-bridge MCP."
+                    ),
+                },
+            )
+
         out: dict[str, Any] = {
             "content": sanitized_content,
             "isError": is_err,
