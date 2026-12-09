@@ -307,6 +307,142 @@ class TestMcpHubAsyncLifecycle(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_auto_async_promotion_polling_and_cancel(self) -> None:
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory(prefix="gb_hub_promote_") as td:
+                root = Path(td)
+                mock_script = root / "slow_child.py"
+                mock_script.write_text(
+                    "import json, sys, time\n"
+                    "tools = [\n"
+                    "  {'name': 'fast', 'description': 'Fast', 'inputSchema': {'type': 'object', 'properties': {}}, 'annotations': {'readOnlyHint': True}},\n"
+                    "  {'name': 'ask_roots', 'description': 'Request roots/list from hub', 'inputSchema': {'type': 'object', 'properties': {}}, 'annotations': {'readOnlyHint': True}},\n"
+                    "  {'name': 'think_slow', 'description': 'Slow think', 'inputSchema': {'type': 'object', 'properties': {'delay': {'type': 'number'}}}, 'annotations': {'readOnlyHint': True}},\n"
+                    "]\n"
+                    "def emit(obj):\n"
+                    "    sys.stdout.write(json.dumps(obj) + '\\n')\n"
+                    "    sys.stdout.flush()\n"
+                    "for raw in sys.stdin:\n"
+                    "    raw = raw.strip()\n"
+                    "    if not raw:\n"
+                    "        continue\n"
+                    "    msg = json.loads(raw)\n"
+                    "    mid = msg.get('id')\n"
+                    "    m = msg.get('method')\n"
+                    "    if m == 'initialize':\n"
+                    "        emit({'jsonrpc': '2.0', 'id': mid, 'result': {'protocolVersion': '2025-03-26', 'capabilities': {'tools': {}}, 'serverInfo': {'name': 's', 'version': '1'}}})\n"
+                    "    elif m == 'tools/list':\n"
+                    "        emit({'jsonrpc': '2.0', 'id': mid, 'result': {'tools': tools}})\n"
+                    "    elif m == 'tools/call':\n"
+                    "        p = msg.get('params') or {}\n"
+                    "        tn = p.get('name')\n"
+                    "        if tn == 'fast':\n"
+                    "            emit({'jsonrpc': '2.0', 'id': mid, 'result': {'content': [{'type': 'text', 'text': 'fast_ok'}], 'isError': False}})\n"
+                    "        elif tn == 'ask_roots':\n"
+                    "            emit({'jsonrpc': '2.0', 'id': 'r1', 'method': 'roots/list', 'params': {}})\n"
+                    "            rline = sys.stdin.readline().strip()\n"
+                    "            rmsg = json.loads(rline) if rline else {}\n"
+                    "            roots = (rmsg.get('result') or {}).get('roots') or []\n"
+                    "            emit({'jsonrpc': '2.0', 'id': mid, 'result': {'content': [{'type': 'text', 'text': json.dumps(roots)}], 'isError': False}})\n"
+                    "        elif tn == 'think_slow':\n"
+                    "            delay = float((p.get('arguments') or {}).get('delay', 0.35))\n"
+                    "            time.sleep(delay)\n"
+                    "            emit({'jsonrpc': '2.0', 'id': mid, 'result': {'content': [{'type': 'text', 'text': f'carbon_answer_{delay}'}], 'isError': False}})\n",
+                    encoding="utf-8",
+                )
+
+                ws_dir = root / "ws_demo"
+                ws_dir.mkdir(parents=True, exist_ok=True)
+                hub = mcp_hub.McpHub(
+                    home_dir=root / "home",
+                    workspace_root=ws_dir,
+                    kill_tree_fn=_kill_tree_simple,
+                    call_timeout_sec=10.0,
+                    sync_grace_sec=0.12,
+                    init_timeout_sec=5.0,
+                )
+                hub.bind_loop(asyncio.get_running_loop())
+                try:
+                    await hub.upsert_server_async(
+                        "slowsrv",
+                        command=sys.executable,
+                        args=["-u", str(mock_script)],
+                        mode="catalog",
+                        enabled=True,
+                        read_only=True,
+                    )
+                    await hub.upsert_server_async(
+                        "directsrv",
+                        command=sys.executable,
+                        args=["-u", str(mock_script)],
+                        mode="direct",
+                        enabled=True,
+                        read_only=True,
+                    )
+                    pr = await hub.probe_server("slowsrv")
+                    self.assertTrue(pr["ok"], pr)
+                    pr2 = await hub.probe_server("directsrv")
+                    self.assertTrue(pr2["ok"], pr2)
+
+                    # 0. Child server requesting roots/list receives workspace_root file:// URI
+                    roots_res = await hub.call_tool("ask_roots", {}, server_name="slowsrv")
+                    self.assertFalse(roots_res.get("isError"), roots_res)
+                    roots_txt = roots_res["content"][0]["text"]
+                    roots_parsed = json.loads(roots_txt)
+                    self.assertEqual(len(roots_parsed), 1)
+                    self.assertEqual(roots_parsed[0]["uri"], ws_dir.resolve().as_uri())
+
+                    # 1. Fast call completes synchronously without promotion
+                    fast_res = await hub.call_tool("fast", {}, server_name="slowsrv")
+                    self.assertFalse(fast_res.get("isError"))
+                    self.assertIn("fast_ok", json.dumps(fast_res))
+                    self.assertFalse((fast_res.get("structuredContent") or {}).get("promoted_to_async"))
+
+                    # 2. Direct-mode exposed tool (>sync_grace_sec) auto-promotes without mcp_hub_call
+                    d_handled, d_promo = await hub.handle_meta_or_bridged_call(
+                        "directsrv__think_slow",
+                        {"delay": 0.40},
+                        read_only=True,
+                    )
+                    self.assertTrue(d_handled)
+                    assert d_promo is not None
+                    self.assertFalse(d_promo.get("isError"), d_promo)
+                    d_sc = d_promo.get("structuredContent") or {}
+                    self.assertTrue(d_sc.get("promoted_to_async"), d_sc)
+                    d_job_id = str(d_sc.get("job_id") or "")
+                    self.assertTrue(d_job_id.startswith("hub_"), d_job_id)
+
+                    # 3. Event-driven poll retrieves single-copy payload (no 2x result.content duplication)
+                    done_job = await hub.get_hub_job(d_job_id, wait_sec=5.0)
+                    self.assertIsNotNone(done_job)
+                    assert done_job is not None
+                    self.assertEqual(done_job["status"], "succeeded")
+                    self.assertEqual(done_job["exit_code"], 0)
+                    self.assertFalse(done_job["is_error"])
+                    self.assertIn("carbon_answer_0.4", done_job["stdout"])
+                    self.assertNotIn("result", done_job)
+                    self.assertNotIn("structured_content", done_job)
+                    self.assertTrue(any(j["job_id"] == d_job_id for j in hub.list_hub_jobs(10)))
+
+                    # 4. Explicit wait_sec=0 via mcp_hub_call + cancel_hub_job
+                    handled, bg_res = await hub.handle_meta_or_bridged_call(
+                        "mcp_hub_call",
+                        {"server": "slowsrv", "tool": "think_slow", "arguments": {"delay": 3.0}, "wait_sec": 0},
+                        read_only=True,
+                    )
+                    self.assertTrue(handled)
+                    assert bg_res is not None
+                    bg_id = str((bg_res.get("structuredContent") or {}).get("job_id") or "")
+                    self.assertTrue(bg_id.startswith("hub_"))
+                    cres = await hub.cancel_hub_job(bg_id)
+                    self.assertIsNotNone(cres)
+                    assert cres is not None
+                    self.assertEqual(cres["status"], "cancelled")
+                finally:
+                    await hub.close_all()
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

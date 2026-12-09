@@ -265,25 +265,56 @@ class TestOAuthAndMcp(unittest.TestCase):
         pwr = mcp_server.list_effective_tool_names(allow_shell=True, read_only=False, allow_desktop_handoff=False)
         pwr_desk = mcp_server.list_effective_tool_names(allow_shell=True, read_only=False, allow_desktop_handoff=True)
 
-        self.assertEqual(len(ro), 13)
-        self.assertEqual(len(ro_desk), 13)
+        self.assertEqual(len(ro), 15)
+        self.assertEqual(len(ro_desk), 15)
         self.assertNotIn("desktop_handoff", ro_desk)
         self.assertNotIn("checkpoints_manage", ro)
         self.assertIn("files_search_batch", ro)
+        self.assertIn("memory_manage", ro)
+        self.assertIn("collab_board", ro)
 
-        self.assertEqual(len(std), 20)
-        self.assertEqual(len(std_desk), 21)
+        self.assertEqual(len(std), 22)
+        self.assertEqual(len(std_desk), 23)
         self.assertIn("files_search_batch", std)
         self.assertIn("checkpoints_manage", std)
+        self.assertIn("memory_manage", std)
+        self.assertIn("collab_board", std)
         self.assertNotIn("desktop_handoff", std)
         self.assertIn("desktop_handoff", std_desk)
 
-        self.assertEqual(len(pwr), 22)
-        self.assertEqual(len(pwr_desk), 23)
+        self.assertEqual(len(pwr), 24)
+        self.assertEqual(len(pwr_desk), 25)
         self.assertIn("files_search_batch", pwr)
         self.assertIn("checkpoints_manage", pwr)
+        self.assertIn("memory_manage", pwr)
+        self.assertIn("collab_board", pwr)
         self.assertNotIn("desktop_handoff", pwr)
         self.assertIn("desktop_handoff", pwr_desk)
+
+        # builtin_memory=False hides memory_manage (-1) while keeping collab_board active
+        ro_nomem = mcp_server.list_effective_tool_names(
+            allow_shell=False, read_only=True, allow_desktop_handoff=False, builtin_memory=False
+        )
+        std_nomem = mcp_server.list_effective_tool_names(
+            allow_shell=False, read_only=False, allow_desktop_handoff=False, builtin_memory=False
+        )
+        std_desk_nomem = mcp_server.list_effective_tool_names(
+            allow_shell=False, read_only=False, allow_desktop_handoff=True, builtin_memory=False
+        )
+        pwr_nomem = mcp_server.list_effective_tool_names(
+            allow_shell=True, read_only=False, allow_desktop_handoff=False, builtin_memory=False
+        )
+        pwr_desk_nomem = mcp_server.list_effective_tool_names(
+            allow_shell=True, read_only=False, allow_desktop_handoff=True, builtin_memory=False
+        )
+        self.assertEqual(len(ro_nomem), 14)
+        self.assertEqual(len(std_nomem), 21)
+        self.assertEqual(len(std_desk_nomem), 22)
+        self.assertEqual(len(pwr_nomem), 23)
+        self.assertEqual(len(pwr_desk_nomem), 24)
+        for group in (ro_nomem, std_nomem, std_desk_nomem, pwr_nomem, pwr_desk_nomem):
+            self.assertNotIn("memory_manage", group)
+            self.assertIn("collab_board", group)
         self.assertEqual(mcp_server.MCP_SERVER_VERSION, gateway.__version__)
 
     def test_dynamic_turn0_initialize_instructions(self) -> None:

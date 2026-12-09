@@ -11,12 +11,14 @@ from __future__ import annotations
 
 import asyncio
 import collections
+from dataclasses import dataclass
 import fnmatch
 import hmac
 import ipaddress
 import json
 import os
 from pathlib import Path
+import re
 import time
 from typing import Any
 
@@ -24,6 +26,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from . import config as cfg
+from .oauth_server import RESERVED_ALIASES
 from .context import (
     AUTH_GLOBAL_RECOVERY_MAX_PER_SEC,
     AUTH_MAX_FAILS,
@@ -45,6 +48,26 @@ class GatewayPermissionError(PermissionError):
 
 class BodyTooLargeError(Exception):
     """Raised when an HTTP request body exceeds MAX_REQUEST_BODY_BYTES."""
+
+
+@dataclass(frozen=True)
+class CallerIdentity:
+    auth_kind: str  # "oauth" | "bearer" | "local_ui"
+    principal_id: str
+    author: str
+    client_id: str = ""
+    family_id: str = ""
+    trust: str = "agent"  # "human" | "agent"
+
+
+LOCAL_HUMAN_IDENTITY = CallerIdentity(
+    auth_kind="local_ui",
+    principal_id="local:human",
+    author="human",
+    trust="human",
+)
+
+_SAFE_CLIENT_HDR_RE = re.compile(r"^[A-Za-z0-9._-]{1,48}$")
 
 
 DENIED_DIR_NAMES = {
@@ -399,6 +422,122 @@ def _extract_bearer_token(auth_header: str) -> str:
     return ""
 
 
+def _is_loopback_ip(ip: str) -> bool:
+    s = (ip or "").strip().lower()
+    if s in ("127.0.0.1", "::1", "localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(s).is_loopback
+    except ValueError:
+        return False
+
+
+def _build_static_bearer_identity(request: Request, ip: str) -> CallerIdentity:
+    author = ""
+    hdr_raw = (request.headers.get("x-gembridge-client") or "").strip()
+    if hdr_raw and _SAFE_CLIENT_HDR_RE.match(hdr_raw) and hdr_raw.lower() not in RESERVED_ALIASES:
+        author = hdr_raw
+    if not author:
+        state = getattr(request, "state", None)
+        if state is not None:
+            sess_raw = str(
+                getattr(state, "mcp_session_client_name", "") or getattr(state, "mcp_client_name", "")
+            ).strip()
+            if sess_raw and _SAFE_CLIENT_HDR_RE.match(sess_raw) and sess_raw.lower() not in RESERVED_ALIASES:
+                author = sess_raw
+    if not author:
+        author = "local-bearer" if _is_loopback_ip(ip) else f"bearer-{ip}"
+    return CallerIdentity(
+        auth_kind="bearer",
+        principal_id=f"bearer:{author}",
+        author=author,
+        trust="agent",
+    )
+
+
+def _identity_from_oauth_info(info: dict[str, Any]) -> CallerIdentity:
+    family_id = str(info.get("family_id") or "").strip()
+    client_id = str(info.get("client_id") or "").strip()
+    principal_id = str(
+        info.get("principal_id") or (f"oauth:{family_id}" if family_id else f"oauth-client:{client_id}")
+    )
+    author = str(info.get("alias") or info.get("client_name") or "").strip() or "oauth-client"
+    if author.lower() in RESERVED_ALIASES:
+        suffix = family_id[4:8] if family_id.startswith("fam_") and len(family_id) >= 8 else (client_id[-4:] or "0000")
+        author = f"oauth-{suffix}"
+    return CallerIdentity(
+        auth_kind="oauth",
+        principal_id=principal_id,
+        author=author,
+        client_id=client_id,
+        family_id=family_id,
+        trust="agent",
+    )
+
+
+def _authenticate_bearer(ctx: GatewayContext, request: Request, tok: str, ip: str) -> CallerIdentity | None:
+    if not tok:
+        return None
+    cur_tok = ctx.runtime.get_api_token()
+    if cur_tok and hmac.compare_digest(tok, cur_tok):
+        return _build_static_bearer_identity(request, ip)
+    resolve_fn = getattr(ctx.oauth_store, "resolve_access_token", None)
+    if callable(resolve_fn):
+        info = resolve_fn(tok)
+        if not info:
+            return None
+        return _identity_from_oauth_info(info)
+    if ctx.oauth_store.verify_access_token(tok):
+        return CallerIdentity(
+            auth_kind="oauth",
+            principal_id="oauth:unknown",
+            author="oauth-client",
+            trust="agent",
+        )
+    return None
+
+
+async def _authenticate_bearer_async(ctx: GatewayContext, request: Request, tok: str, ip: str) -> CallerIdentity | None:
+    if not tok:
+        return None
+    cur_tok = ctx.runtime.get_api_token()
+    if cur_tok and hmac.compare_digest(tok, cur_tok):
+        return _build_static_bearer_identity(request, ip)
+    resolve_fn = getattr(ctx.oauth_store, "resolve_access_token", None)
+    if callable(resolve_fn):
+        info = await asyncio.to_thread(resolve_fn, tok)
+        if not info:
+            return None
+        return _identity_from_oauth_info(info)
+    if await asyncio.to_thread(ctx.oauth_store.verify_access_token, tok):
+        return CallerIdentity(
+            auth_kind="oauth",
+            principal_id="oauth:unknown",
+            author="oauth-client",
+            trust="agent",
+        )
+    return None
+
+
+def _attach_caller_identity(request: Request, identity: CallerIdentity) -> None:
+    if hasattr(request, "state"):
+        request.state.caller_identity = identity
+
+
+def get_caller_identity(request: Request) -> CallerIdentity:
+    """Return server-verified CallerIdentity attached to request.state (or a safe unknown fallback)."""
+    state = getattr(request, "state", None)
+    ident = getattr(state, "caller_identity", None) if state is not None else None
+    if isinstance(ident, CallerIdentity):
+        return ident
+    return CallerIdentity(
+        auth_kind="bearer",
+        principal_id="bearer:unknown",
+        author="unknown",
+        trust="agent",
+    )
+
+
 async def _check_auth_async(ctx: GatewayContext, request: Request) -> tuple[bool, JSONResponse | None]:
     if ctx.runtime.is_setup_required():
         return False, _setup_required_response(ctx)
@@ -423,11 +562,14 @@ async def _check_auth_async(ctx: GatewayContext, request: Request) -> tuple[bool
                 can_recover = True
 
     if is_limited:
-        if can_recover and await _is_valid_bearer_async(ctx, bearer_tok):
-            with ctx.auth_lock:
-                ctx.auth_fails.pop(ip, None)
-                ctx.auth_recovery_last.pop(ip, None)
-            return True, None
+        if can_recover:
+            ident = await _authenticate_bearer_async(ctx, request, bearer_tok, ip)
+            if ident is not None:
+                _attach_caller_identity(request, ident)
+                with ctx.auth_lock:
+                    ctx.auth_fails.pop(ip, None)
+                    ctx.auth_recovery_last.pop(ip, None)
+                return True, None
         audit_event(ctx, ip, request.method, request.url.path, 429, {"reason": "auth_rate_limited"})
         return False, _error_json(
             ctx,
@@ -437,8 +579,11 @@ async def _check_auth_async(ctx: GatewayContext, request: Request) -> tuple[bool
             headers={"Retry-After": "2"},
         )
 
-    if has_bearer and await _is_valid_bearer_async(ctx, bearer_tok):
-        return True, None
+    if has_bearer:
+        ident = await _authenticate_bearer_async(ctx, request, bearer_tok, ip)
+        if ident is not None:
+            _attach_caller_identity(request, ident)
+            return True, None
 
     _record_auth_failure(ctx, ip)
     audit_event(ctx, ip, request.method, request.url.path, 401, {"reason": "unauthorized"})
@@ -475,11 +620,14 @@ def _check_auth(ctx: GatewayContext, request: Request) -> tuple[bool, JSONRespon
                 can_recover = True
 
     if is_limited:
-        if can_recover and _is_valid_bearer(ctx, bearer_tok):
-            with ctx.auth_lock:
-                ctx.auth_fails.pop(ip, None)
-                ctx.auth_recovery_last.pop(ip, None)
-            return True, None
+        if can_recover:
+            ident = _authenticate_bearer(ctx, request, bearer_tok, ip)
+            if ident is not None:
+                _attach_caller_identity(request, ident)
+                with ctx.auth_lock:
+                    ctx.auth_fails.pop(ip, None)
+                    ctx.auth_recovery_last.pop(ip, None)
+                return True, None
         audit_event(ctx, ip, request.method, request.url.path, 429, {"reason": "auth_rate_limited"})
         return False, _error_json(
             ctx,
@@ -489,8 +637,11 @@ def _check_auth(ctx: GatewayContext, request: Request) -> tuple[bool, JSONRespon
             headers={"Retry-After": "2"},
         )
 
-    if has_bearer and _is_valid_bearer(ctx, bearer_tok):
-        return True, None
+    if has_bearer:
+        ident = _authenticate_bearer(ctx, request, bearer_tok, ip)
+        if ident is not None:
+            _attach_caller_identity(request, ident)
+            return True, None
 
     _record_auth_failure(ctx, ip)
     audit_event(ctx, ip, request.method, request.url.path, 401, {"reason": "unauthorized"})

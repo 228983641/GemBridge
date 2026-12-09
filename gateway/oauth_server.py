@@ -55,6 +55,23 @@ MAX_OAUTH_TOKENS = 500
 MAX_DCR_PER_IP_5M = 20
 MAX_FORM_BODY_BYTES = 32 * 1024
 
+RESERVED_ALIASES = frozenset(
+    {
+        "human",
+        "chief",
+        "system",
+        "admin",
+        "local-ui",
+        "local_ui",
+        "overseer",
+        "root",
+        "coordinator",
+    }
+)
+_CLIENT_ALIAS_RE = re.compile(r"^[A-Za-z0-9._\-\u4e00-\u9fff]{1,32}$")
+_LAST_SEEN_TOUCH_INTERVAL_S = 60.0
+_MAX_LAST_SEEN_TRACKED = 512
+
 _SAFE_HOST_RE = re.compile(r"^[A-Za-z0-9.\-:\[\]]{1,253}$")
 _SAFE_SCHEME_RE = re.compile(r"^[a-z][a-z0-9+.-]{1,31}$")
 _FORBIDDEN_REDIRECT_SCHEMES = frozenset(
@@ -100,6 +117,45 @@ def _sha256_hex(val: str) -> str:
 def _pkce_s256(verifier: str) -> str:
     digest = hashlib.sha256(verifier.encode("ascii")).digest()
     return base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+
+
+def validate_client_alias(raw: str) -> str:
+    """Validate optional client alias (1..32 safe chars, excluding reserved identities)."""
+    if not isinstance(raw, str):
+        raise ValueError("Client alias must be a string.")
+    s = raw.strip()
+    if not s:
+        return ""
+    if len(s) > 32 or not _CLIENT_ALIAS_RE.match(s):
+        raise ValueError("Client alias must be 1-32 characters (letters, digits, CJK, '.', '_', '-').")
+    if s.lower() in RESERVED_ALIASES:
+        raise ValueError(f"Client alias '{s}' is reserved and cannot be used.")
+    return s
+
+
+def _slugify_client_name(client_name: str) -> str:
+    raw = (client_name or "").strip().lower()
+    slug = re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "-", raw).strip("-")
+    if not slug:
+        return "client"
+    slug = slug[:24].rstrip("-")
+    return slug or "client"
+
+
+def _auto_grant_alias(client_name: str, family_or_client_id: str) -> str:
+    slug = _slugify_client_name(client_name or "client")
+    ident = str(family_or_client_id or "").strip()
+    if ident.startswith("fam_") and len(ident) >= 8:
+        suffix = ident[4:8]
+    else:
+        alnum = re.sub(r"[^A-Za-z0-9]", "", ident)
+        suffix = (alnum[-4:] if len(alnum) >= 4 else alnum) or "0000"
+    cand = f"{slug}-{suffix}"
+    if len(cand) > 32:
+        cand = f"{slug[: max(1, 31 - len(suffix))].rstrip('-') or 'client'}-{suffix}"
+    if cand.lower() in RESERVED_ALIASES or not _CLIENT_ALIAS_RE.match(cand):
+        return f"client-{suffix[:4]}"
+    return cand
 
 
 def _validate_redirect_uri(uri: str) -> bool:
@@ -150,6 +206,8 @@ class OAuthStore:
         self._dcr_hits: dict[str, collections.deque[float]] = {}
         # In-memory bounded grace cache: old_refresh_hash -> (expires_at, client_id, api_token_fp, family_id, token_resp)
         self._grace_cache: dict[str, tuple[float, str, str, str, dict[str, Any]]] = {}
+        # Throttled last_seen_at write tracker: family_id -> unix timestamp of last SQLite update
+        self._last_seen_touch: dict[str, float] = {}
         self._on_revoke_callbacks: list[Callable[[], Any]] = []
         self._init_db()
 
@@ -173,6 +231,7 @@ class OAuthStore:
         with self._lock:
             self.api_token_fp = _sha256_hex(api_token)
             self._grace_cache.clear()
+            self._last_seen_touch.clear()
             conn = self._connect()
             try:
                 conn.execute("BEGIN IMMEDIATE")
@@ -189,13 +248,13 @@ class OAuthStore:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(str(self.db_path), timeout=5.0)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA busy_timeout=5000;")
         return conn
 
     def _init_db(self) -> None:
         conn = self._connect()
         try:
+            conn.execute("PRAGMA journal_mode=WAL;")
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS oauth_clients (
@@ -218,7 +277,8 @@ class OAuthStore:
                     resource TEXT NOT NULL,
                     scope TEXT NOT NULL,
                     api_token_fp TEXT NOT NULL,
-                    expires_at REAL NOT NULL
+                    expires_at REAL NOT NULL,
+                    alias TEXT NOT NULL DEFAULT ''
                 );
                 CREATE TABLE IF NOT EXISTS oauth_tokens (
                     access_hash TEXT PRIMARY KEY,
@@ -233,21 +293,85 @@ class OAuthStore:
                     rotated_at REAL NOT NULL DEFAULT 0,
                     family_id TEXT NOT NULL DEFAULT ''
                 );
+                CREATE TABLE IF NOT EXISTS oauth_grants (
+                    family_id TEXT PRIMARY KEY,
+                    client_id TEXT NOT NULL,
+                    alias TEXT NOT NULL DEFAULT '',
+                    client_name TEXT NOT NULL DEFAULT '',
+                    redirect_host TEXT NOT NULL DEFAULT '',
+                    created_at REAL NOT NULL,
+                    last_seen_at REAL NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS pairing_codes (
                     code_hash TEXT PRIMARY KEY,
-                    expires_at INTEGER NOT NULL
+                    expires_at INTEGER NOT NULL,
+                    alias TEXT NOT NULL DEFAULT ''
                 );
                 """
             )
             cols = {row[1] for row in conn.execute("PRAGMA table_info(oauth_csrf)").fetchall()}
             if "binding_hash" not in cols:
                 conn.execute("ALTER TABLE oauth_csrf ADD COLUMN binding_hash TEXT NOT NULL DEFAULT ''")
+            ccols = {row[1] for row in conn.execute("PRAGMA table_info(oauth_codes)").fetchall()}
+            if "alias" not in ccols:
+                conn.execute("ALTER TABLE oauth_codes ADD COLUMN alias TEXT NOT NULL DEFAULT ''")
+            pcols = {row[1] for row in conn.execute("PRAGMA table_info(pairing_codes)").fetchall()}
+            if "alias" not in pcols:
+                conn.execute("ALTER TABLE pairing_codes ADD COLUMN alias TEXT NOT NULL DEFAULT ''")
             tcols = {row[1] for row in conn.execute("PRAGMA table_info(oauth_tokens)").fetchall()}
             if "rotated_at" not in tcols:
                 conn.execute("ALTER TABLE oauth_tokens ADD COLUMN rotated_at REAL NOT NULL DEFAULT 0")
             if "family_id" not in tcols:
                 conn.execute("ALTER TABLE oauth_tokens ADD COLUMN family_id TEXT NOT NULL DEFAULT ''")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_oauth_tokens_family ON oauth_tokens(family_id)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_oauth_grants_client ON oauth_grants(client_id)")
+
+            # Backfill oauth_grants for existing tokens that have a non-empty family_id.
+            # Legacy tokens with empty family_id are safely resolved as oauth-client:<client_id>.
+            missing_rows = conn.execute(
+                """
+                SELECT t.family_id,
+                       t.client_id,
+                       MIN(t.created_at) AS first_created,
+                       MAX(t.created_at) AS last_created,
+                       COALESCE(c.client_name, '') AS client_name,
+                       COALESCE(c.redirect_uris_json, '[]') AS redirect_uris_json
+                FROM oauth_tokens t
+                LEFT JOIN oauth_clients c ON c.client_id = t.client_id
+                WHERE t.family_id != ''
+                  AND t.family_id NOT IN (SELECT family_id FROM oauth_grants)
+                GROUP BY t.family_id
+                """
+            ).fetchall()
+            for r in missing_rows:
+                fid = str(r["family_id"] or "").strip()
+                if not fid:
+                    continue
+                cname = str(r["client_name"] or "")
+                rhost = ""
+                try:
+                    uris = json.loads(str(r["redirect_uris_json"] or "[]"))
+                    if isinstance(uris, list) and uris and isinstance(uris[0], str):
+                        rhost = _redirect_display_host(uris[0])
+                except Exception:
+                    rhost = ""
+                alias = _auto_grant_alias(cname, fid)
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO oauth_grants
+                      (family_id, client_id, alias, client_name, redirect_host, created_at, last_seen_at)
+                    VALUES (?,?,?,?,?,?,?)
+                    """,
+                    (
+                        fid,
+                        str(r["client_id"] or ""),
+                        alias,
+                        cname,
+                        rhost,
+                        float(r["first_created"] or time.time()),
+                        float(r["last_created"] or time.time()),
+                    ),
+                )
             conn.commit()
         finally:
             conn.close()
@@ -322,8 +446,9 @@ class OAuthStore:
         finally:
             conn.close()
 
-    def create_pairing_code(self, ttl_sec: int = OAUTH_PAIRING_TTL_S) -> dict[str, Any]:
+    def create_pairing_code(self, ttl_sec: int = OAUTH_PAIRING_TTL_S, alias: str = "") -> dict[str, Any]:
         ttl = max(1, min(600, int(ttl_sec)))
+        clean_alias = validate_client_alias(alias)
         raw_chars = "".join(secrets.choice(PAIRING_CODE_ALPHABET) for _ in range(8))
         formatted = f"{raw_chars[:4]}-{raw_chars[4:]}"
         now = time.time()
@@ -335,8 +460,8 @@ class OAuthStore:
                 conn.execute("BEGIN IMMEDIATE")
                 conn.execute("DELETE FROM pairing_codes WHERE expires_at < ?", (now,))
                 conn.execute(
-                    "INSERT OR REPLACE INTO pairing_codes (code_hash, expires_at) VALUES (?, ?)",
-                    (code_hash, expires_at),
+                    "INSERT OR REPLACE INTO pairing_codes (code_hash, expires_at, alias) VALUES (?, ?, ?)",
+                    (code_hash, expires_at, clean_alias),
                 )
                 conn.execute(
                     """
@@ -353,14 +478,14 @@ class OAuthStore:
                 raise
             finally:
                 conn.close()
-        return {"code": formatted, "expires_at": expires_at, "ttl_sec": ttl}
+        return {"code": formatted, "expires_at": expires_at, "ttl_sec": ttl, "alias": clean_alias}
 
-    def consume_pairing_code(self, raw: str) -> bool:
+    def consume_pairing_code_with_alias(self, raw: str) -> tuple[bool, str]:
         if not isinstance(raw, str):
-            return False
+            return False, ""
         cleaned = re.sub(r"[\s\-]+", "", raw).upper()
         if not _PAIRING_CODE_RE.match(cleaned):
-            return False
+            return False, ""
         now = time.time()
         code_hash = _sha256_hex(cleaned)
         with self._lock:
@@ -368,19 +493,28 @@ class OAuthStore:
             try:
                 conn.execute("BEGIN IMMEDIATE")
                 row = conn.execute(
-                    "SELECT expires_at FROM pairing_codes WHERE code_hash = ?",
+                    "SELECT expires_at, alias FROM pairing_codes WHERE code_hash = ?",
                     (code_hash,),
                 ).fetchone()
                 conn.execute("DELETE FROM pairing_codes WHERE code_hash = ? OR expires_at < ?", (code_hash, now))
                 conn.commit()
-                if not row:
-                    return False
-                return float(row["expires_at"]) >= now
+                if not row or float(row["expires_at"]) < now:
+                    return False, ""
+                stored_alias = str(row["alias"] or "").strip()
+                try:
+                    stored_alias = validate_client_alias(stored_alias)
+                except ValueError:
+                    stored_alias = ""
+                return True, stored_alias
             except Exception:
                 conn.rollback()
                 raise
             finally:
                 conn.close()
+
+    def consume_pairing_code(self, raw: str) -> bool:
+        ok, _ = self.consume_pairing_code_with_alias(raw)
+        return ok
 
     def create_csrf(self, client_id: str, redirect_uri: str = "", code_challenge: str = "") -> str:
         raw = secrets.token_urlsafe(24)
@@ -432,6 +566,74 @@ class OAuthStore:
             finally:
                 conn.close()
 
+    def _record_last_seen_touch_locked(self, family_id: str, now: float) -> None:
+        if not family_id:
+            return
+        self._last_seen_touch[family_id] = now
+        if len(self._last_seen_touch) > _MAX_LAST_SEEN_TRACKED:
+            oldest = sorted(self._last_seen_touch.items(), key=lambda kv: kv[1])[: len(self._last_seen_touch) - _MAX_LAST_SEEN_TRACKED]
+            for k, _ in oldest:
+                self._last_seen_touch.pop(k, None)
+
+    def _upsert_or_touch_grant_locked(
+        self,
+        conn: sqlite3.Connection,
+        family_id: str,
+        client_id: str,
+        now: float,
+        *,
+        alias: str = "",
+        redirect_uri: str = "",
+    ) -> None:
+        if not family_id:
+            return
+        existing = conn.execute(
+            "SELECT family_id FROM oauth_grants WHERE family_id = ?",
+            (family_id,),
+        ).fetchone()
+        if existing is not None:
+            conn.execute(
+                "UPDATE oauth_grants SET last_seen_at = ? WHERE family_id = ?",
+                (now, family_id),
+            )
+            self._record_last_seen_touch_locked(family_id, now)
+            return
+        crow = conn.execute(
+            "SELECT client_name, redirect_uris_json FROM oauth_clients WHERE client_id = ?",
+            (client_id,),
+        ).fetchone()
+        client_name = str(crow["client_name"] or "") if crow else ""
+        rhost = _redirect_display_host(redirect_uri) if redirect_uri else ""
+        if not rhost and crow:
+            try:
+                uris = json.loads(str(crow["redirect_uris_json"] or "[]"))
+                if isinstance(uris, list) and uris and isinstance(uris[0], str):
+                    rhost = _redirect_display_host(uris[0])
+            except Exception:
+                rhost = ""
+        clean_alias = ""
+        if alias:
+            try:
+                clean_alias = validate_client_alias(alias)
+            except ValueError:
+                clean_alias = ""
+        grant_alias = clean_alias or _auto_grant_alias(client_name, family_id)
+        conn.execute(
+            """
+            INSERT INTO oauth_grants
+              (family_id, client_id, alias, client_name, redirect_host, created_at, last_seen_at)
+            VALUES (?,?,?,?,?,?,?)
+            ON CONFLICT(family_id) DO UPDATE SET
+              client_id=excluded.client_id,
+              alias=CASE WHEN excluded.alias != '' THEN excluded.alias ELSE oauth_grants.alias END,
+              client_name=CASE WHEN excluded.client_name != '' THEN excluded.client_name ELSE oauth_grants.client_name END,
+              redirect_host=CASE WHEN excluded.redirect_host != '' THEN excluded.redirect_host ELSE oauth_grants.redirect_host END,
+              last_seen_at=excluded.last_seen_at
+            """,
+            (family_id, client_id, grant_alias, client_name, rhost, now, now),
+        )
+        self._record_last_seen_touch_locked(family_id, now)
+
     def create_code(
         self,
         *,
@@ -440,7 +642,9 @@ class OAuthStore:
         code_challenge: str,
         resource: str,
         scope: str,
+        alias: str = "",
     ) -> str:
+        clean_alias = validate_client_alias(alias)
         raw = secrets.token_urlsafe(32)
         now = time.time()
         with self._lock:
@@ -451,8 +655,8 @@ class OAuthStore:
                 conn.execute(
                     """
                     INSERT INTO oauth_codes
-                      (code_hash, client_id, redirect_uri, code_challenge, resource, scope, api_token_fp, expires_at)
-                    VALUES (?,?,?,?,?,?,?,?)
+                      (code_hash, client_id, redirect_uri, code_challenge, resource, scope, api_token_fp, expires_at, alias)
+                    VALUES (?,?,?,?,?,?,?,?,?)
                     """,
                     (
                         _sha256_hex(raw),
@@ -463,6 +667,7 @@ class OAuthStore:
                         scope,
                         self.api_token_fp,
                         now + OAUTH_CODE_TTL_S,
+                        clean_alias,
                     ),
                 )
                 conn.commit()
@@ -537,6 +742,14 @@ class OAuthStore:
                         family_id,
                     ),
                 )
+                self._upsert_or_touch_grant_locked(
+                    conn,
+                    family_id,
+                    str(row["client_id"]),
+                    now,
+                    alias=str(row["alias"] or ""),
+                    redirect_uri=str(row["redirect_uri"] or ""),
+                )
                 self._prune_tokens_locked(conn, now)
                 conn.commit()
                 return {
@@ -595,6 +808,8 @@ class OAuthStore:
                             and cached[1] == str(row["client_id"])
                             and cached[2] == self.api_token_fp
                         ):
+                            if family_id:
+                                self._upsert_or_touch_grant_locked(conn, family_id, str(row["client_id"]), now)
                             conn.commit()
                             return dict(cached[4])
                         # Cache miss (e.g. gateway restart within grace window): mint a fresh pair
@@ -637,6 +852,7 @@ class OAuthStore:
                             family_id,
                             dict(result),
                         )
+                        self._upsert_or_touch_grant_locked(conn, family_id, str(row["client_id"]), now)
                         self._prune_tokens_locked(conn, now)
                         conn.commit()
                         return result
@@ -644,6 +860,8 @@ class OAuthStore:
                     # Post-grace refresh token replay detected -> revoke entire token family (OAuth 2.1 §4.3.1)
                     if family_id:
                         conn.execute("DELETE FROM oauth_tokens WHERE family_id=?", (family_id,))
+                        conn.execute("DELETE FROM oauth_grants WHERE family_id=?", (family_id,))
+                        self._last_seen_touch.pop(family_id, None)
                         for k in [k for k, v in self._grace_cache.items() if v[3] == family_id]:
                             self._grace_cache.pop(k, None)
                     else:
@@ -706,6 +924,7 @@ class OAuthStore:
                                 self._grace_cache.pop(k, None)
                     else:
                         self._grace_cache.pop(rh, None)
+                    self._upsert_or_touch_grant_locked(conn, family_id, str(row["client_id"]), now)
                     self._prune_tokens_locked(conn, now)
                     conn.commit()
                     return result
@@ -719,27 +938,80 @@ class OAuthStore:
             self._fire_on_revoke()
         return None
 
-    def verify_access_token(self, token: str) -> bool:
-        if not token or not token.startswith("lagk_at_"):
-            return False
+    def resolve_access_token(self, token: str) -> dict[str, Any] | None:
+        """Direct SQLite PK lookup on access_hash (zero auth cache so revocation is instant)."""
+        if not token or not isinstance(token, str) or not token.startswith("lagk_at_"):
+            return None
         now = time.time()
         h = _sha256_hex(token)
         conn = self._connect()
         try:
             row = conn.execute(
-                "SELECT access_expires_at, api_token_fp, rotated_at FROM oauth_tokens WHERE access_hash=?",
+                """
+                SELECT t.access_expires_at,
+                       t.api_token_fp,
+                       t.rotated_at,
+                       t.client_id,
+                       t.family_id,
+                       g.alias AS grant_alias,
+                       g.client_name AS grant_client_name,
+                       c.client_name AS client_name
+                FROM oauth_tokens t
+                LEFT JOIN oauth_grants g ON t.family_id != '' AND g.family_id = t.family_id
+                LEFT JOIN oauth_clients c ON c.client_id = t.client_id
+                WHERE t.access_hash = ?
+                """,
                 (h,),
             ).fetchone()
             if not row:
-                return False
+                return None
             rotated_at = float(row["rotated_at"] or 0.0)
             if rotated_at > 0.0 and (self.refresh_grace_sec <= 0.0 or (now - rotated_at) > self.refresh_grace_sec):
-                return False
-            return float(row["access_expires_at"]) >= now and hmac.compare_digest(
-                str(row["api_token_fp"]), self.api_token_fp
-            )
+                return None
+            if float(row["access_expires_at"]) < now:
+                return None
+            if not hmac.compare_digest(str(row["api_token_fp"]), self.api_token_fp):
+                return None
+
+            client_id = str(row["client_id"] or "")
+            family_id = str(row["family_id"] or "").strip()
+            client_name = str(row["grant_client_name"] or row["client_name"] or "").strip()
+            if family_id:
+                principal_id = f"oauth:{family_id}"
+                raw_alias = str(row["grant_alias"] or "").strip()
+                alias = raw_alias or _auto_grant_alias(client_name, family_id)
+                should_touch = False
+                with self._lock:
+                    last_touch = self._last_seen_touch.get(family_id, 0.0)
+                    if (now - last_touch) > _LAST_SEEN_TOUCH_INTERVAL_S:
+                        self._record_last_seen_touch_locked(family_id, now)
+                        should_touch = True
+                if should_touch:
+                    try:
+                        conn.execute(
+                            "UPDATE oauth_grants SET last_seen_at = ? WHERE family_id = ?",
+                            (now, family_id),
+                        )
+                        conn.commit()
+                    except sqlite3.OperationalError:
+                        pass
+            else:
+                principal_id = f"oauth-client:{client_id}"
+                alias = _auto_grant_alias(client_name, client_id)
+
+            return {
+                "principal_id": principal_id,
+                "family_id": family_id,
+                "client_id": client_id,
+                "alias": alias,
+                "client_name": client_name,
+                "auth_kind": "oauth",
+            }
         finally:
             conn.close()
+
+    def verify_access_token(self, token: str) -> bool:
+        return bool(self.resolve_access_token(token))
 
     def _prune_tokens_locked(self, conn: sqlite3.Connection, now: float) -> None:
         replay_cutoff = now - max(self.refresh_grace_sec, OAUTH_ROTATED_REPLAY_RETENTION_S)
@@ -756,6 +1028,140 @@ class OAuthStore:
             """,
             (MAX_OAUTH_TOKENS,),
         )
+        conn.execute(
+            """
+            DELETE FROM oauth_grants
+            WHERE family_id NOT IN (
+                SELECT DISTINCT family_id FROM oauth_tokens WHERE family_id != ''
+            )
+            """
+        )
+
+    def _list_grants_conn(self, conn: sqlite3.Connection, now: float) -> list[dict[str, Any]]:
+        rows = conn.execute(
+            """
+            SELECT g.family_id,
+                   g.client_id,
+                   g.alias,
+                   g.client_name,
+                   g.redirect_host,
+                   g.created_at,
+                   g.last_seen_at,
+                   (SELECT COUNT(*) FROM oauth_tokens t
+                    WHERE t.family_id = g.family_id
+                      AND t.access_expires_at >= ?
+                      AND t.api_token_fp = ?
+                      AND t.rotated_at = 0) AS active_tokens
+            FROM oauth_grants g
+            WHERE EXISTS (
+                SELECT 1 FROM oauth_tokens t
+                WHERE t.family_id = g.family_id
+                  AND t.refresh_expires_at >= ?
+                  AND t.api_token_fp = ?
+                  AND t.rotated_at = 0
+            )
+            ORDER BY g.last_seen_at DESC, g.created_at DESC
+            LIMIT 100
+            """,
+            (now, self.api_token_fp, now, self.api_token_fp),
+        ).fetchall()
+        grants: list[dict[str, Any]] = []
+        for r in rows:
+            fid = str(r["family_id"])
+            cname = str(r["client_name"] or "")
+            alias = str(r["alias"] or "").strip() or _auto_grant_alias(cname, fid)
+            grants.append(
+                {
+                    "family_id": fid,
+                    "client_id": str(r["client_id"]),
+                    "alias": alias,
+                    "client_name": cname,
+                    "redirect_host": str(r["redirect_host"] or ""),
+                    "created_at": float(r["created_at"]),
+                    "last_seen_at": float(r["last_seen_at"]),
+                    "active_tokens": int(r["active_tokens"]),
+                }
+            )
+        return grants
+
+    def list_grants(self) -> list[dict[str, Any]]:
+        now = time.time()
+        conn = self._connect()
+        try:
+            return self._list_grants_conn(conn, now)
+        finally:
+            conn.close()
+
+    def set_grant_alias(self, family_id: str, alias: str) -> dict[str, Any]:
+        fid = (family_id or "").strip()
+        if not fid:
+            raise ValueError("family_id is required.")
+        clean_alias = validate_client_alias(alias)
+        now = time.time()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    """
+                    SELECT g.family_id, g.client_id, g.alias, g.client_name, g.redirect_host, g.created_at, g.last_seen_at,
+                           (SELECT COUNT(*) FROM oauth_tokens t
+                            WHERE t.family_id = g.family_id
+                              AND t.access_expires_at >= ?
+                              AND t.api_token_fp = ?
+                              AND t.rotated_at = 0) AS active_tokens
+                    FROM oauth_grants g
+                    WHERE g.family_id = ?
+                    """,
+                    (now, self.api_token_fp, fid),
+                ).fetchone()
+                if not row:
+                    conn.rollback()
+                    raise KeyError(f"Unknown OAuth grant: {fid}")
+                cname = str(row["client_name"] or "")
+                final_alias = clean_alias or _auto_grant_alias(cname, fid)
+                conn.execute("UPDATE oauth_grants SET alias = ? WHERE family_id = ?", (final_alias, fid))
+                conn.commit()
+                return {
+                    "family_id": fid,
+                    "client_id": str(row["client_id"]),
+                    "alias": final_alias,
+                    "client_name": cname,
+                    "redirect_host": str(row["redirect_host"] or ""),
+                    "created_at": float(row["created_at"]),
+                    "last_seen_at": float(row["last_seen_at"]),
+                    "active_tokens": int(row["active_tokens"]),
+                }
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+
+    def revoke_grant(self, family_id: str) -> int:
+        fid = (family_id or "").strip()
+        if not fid:
+            return 0
+        with self._lock:
+            for k in [k for k, v in self._grace_cache.items() if v[3] == fid]:
+                self._grace_cache.pop(k, None)
+            self._last_seen_touch.pop(fid, None)
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                cur = conn.execute("DELETE FROM oauth_tokens WHERE family_id = ?", (fid,))
+                gcur = conn.execute("DELETE FROM oauth_grants WHERE family_id = ?", (fid,))
+                conn.commit()
+                deleted_tokens = int(cur.rowcount or 0)
+                deleted_grants = int(gcur.rowcount or 0)
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+        if deleted_tokens > 0 or deleted_grants > 0:
+            self._fire_on_revoke()
+        return deleted_tokens
 
     def list_clients_summary(self) -> dict[str, Any]:
         now = time.time()
@@ -786,17 +1192,20 @@ class OAuthStore:
                 }
                 for r in rows
             ]
-            return {"active_tokens": active_tokens, "clients": clients}
+            grants = self._list_grants_conn(conn, now)
+            return {"active_tokens": active_tokens, "clients": clients, "grants": grants}
         finally:
             conn.close()
 
     def revoke_all_tokens(self) -> int:
         with self._lock:
             self._grace_cache.clear()
+            self._last_seen_touch.clear()
             conn = self._connect()
             try:
                 conn.execute("BEGIN IMMEDIATE")
                 cur = conn.execute("DELETE FROM oauth_tokens")
+                conn.execute("DELETE FROM oauth_grants")
                 conn.execute("DELETE FROM oauth_codes")
                 conn.execute("DELETE FROM pairing_codes")
                 conn.commit()
@@ -816,7 +1225,7 @@ def _cors_headers(request: Request, *, allow_methods: str = "GET, POST, DELETE, 
     hdrs = {
         "Access-Control-Allow-Origin": allow_origin,
         "Access-Control-Allow-Methods": allow_methods,
-        "Access-Control-Allow-Headers": "Authorization, Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version, Last-Event-ID",
+        "Access-Control-Allow-Headers": "Authorization, Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version, Last-Event-ID, X-GemBridge-Client",
         "Access-Control-Expose-Headers": "Mcp-Session-Id, MCP-Protocol-Version, WWW-Authenticate",
         "Access-Control-Max-Age": "600",
     }
@@ -955,6 +1364,7 @@ def _render_consent_html(
     workspace_root: str,
     hidden_fields: dict[str, str],
     error_msg: str = "",
+    client_alias: str = "",
     allow_shell: bool = False,
     read_only: bool = False,
     allow_desktop_handoff: bool = False,
@@ -1197,7 +1607,8 @@ def _render_consent_html(
     padding: 1px 4px;
     border-radius: 4px;
   }}
-  input[type=password] {{
+  input[type=password],
+  input[type=text] {{
     width: 100%;
     padding: 9px 11px;
     border-radius: 7px;
@@ -1208,7 +1619,8 @@ def _render_consent_html(
     font-size: 0.88rem;
     margin-bottom: 14px;
   }}
-  input[type=password]:focus {{
+  input[type=password]:focus,
+  input[type=text]:focus {{
     outline: 2px solid var(--link);
     outline-offset: 1px;
   }}
@@ -1258,6 +1670,9 @@ def _render_consent_html(
       <label for="gateway_token">One-time Pairing Code (<code>XXXX-XXXX</code>) or Gateway Token</label>
       <p class="hint">Need a code? Open <a href="{html.escape(ui_url, quote=True)}" target="_blank" rel="noopener">{html.escape(ui_url)}</a> to generate a 2-minute pairing code (or copy token), or run <code>gembridge pair</code> / <code>gembridge token</code>.</p>
       <input id="gateway_token" name="gateway_token" type="password" autocomplete="off" required autofocus placeholder="One-time Pairing Code (XXXX-XXXX) or Gateway Token">
+      <label for="client_alias">Client Label (optional)</label>
+      <p class="hint">Label this browser or account for audit logs and collaboration (1-32 chars). Leave blank to inherit a pairing label or auto-name.</p>
+      <input id="client_alias" name="client_alias" type="text" maxlength="32" autocomplete="off" value="{html.escape(client_alias, quote=True)}" placeholder="e.g. gemini-pro1">
       <div class="row">
         <button type="submit" name="approve" value="1" class="approve">Approve Access</button>
         <button type="submit" name="deny" value="1" class="deny" formnovalidate>Deny</button>
@@ -1475,6 +1890,7 @@ def build_oauth_routes(
 
         redirect_uri = form["redirect_uri"]
         state = form.get("state", "")
+        raw_alias = form.get("client_alias", "")
         rhost = _redirect_display_host(redirect_uri)
         st = _runtime_state()
 
@@ -1510,6 +1926,7 @@ def build_oauth_routes(
                 workspace_root=_workspace_display_label(st["workspace_root"]),
                 hidden_fields=hidden,
                 error_msg="Authorization session was expired or refreshed. Enter a fresh Pairing Code or TASK_GATEWAY_TOKEN and click Approve Access again.",
+                client_alias=raw_alias.strip()[:32],
                 allow_shell=bool(st["allow_shell"]),
                 read_only=bool(st["read_only"]),
                 allow_desktop_handoff=bool(st.get("allow_desktop_handoff", False)),
@@ -1531,13 +1948,50 @@ def build_oauth_routes(
             audit_event(ip, "POST", "/oauth/authorize", 429, {"reason": "auth_rate_limited"})
             return _no_store_json({"error": "temporarily_unavailable", "error_description": "Too many failed token attempts"}, status_code=429)
 
+        try:
+            clean_form_alias = validate_client_alias(raw_alias)
+        except ValueError as exc:
+            audit_event(ip, "POST", "/oauth/authorize", 400, {"client_id": client["client_id"], "reason": "invalid_client_alias"})
+            new_csrf = await asyncio.to_thread(
+                oauth_store.create_csrf,
+                client["client_id"],
+                redirect_uri,
+                form["code_challenge"],
+            )
+            hidden = {
+                "csrf": new_csrf,
+                "response_type": "code",
+                "client_id": client["client_id"],
+                "redirect_uri": redirect_uri,
+                "code_challenge": form["code_challenge"],
+                "code_challenge_method": "S256",
+                "state": state,
+                "scope": form.get("scope", "mcp:tools") or "mcp:tools",
+                "resource": form.get("resource", ""),
+            }
+            page = _render_consent_html(
+                client_name=client["client_name"],
+                redirect_host=rhost,
+                workspace_root=_workspace_display_label(st["workspace_root"]),
+                hidden_fields=hidden,
+                error_msg=str(exc),
+                client_alias=raw_alias.strip()[:32],
+                allow_shell=bool(st["allow_shell"]),
+                read_only=bool(st["read_only"]),
+                allow_desktop_handoff=bool(st.get("allow_desktop_handoff", False)),
+                bind_port=bind_port,
+                tool_count=_consent_tool_count(st),
+            )
+            return HTMLResponse(page, status_code=400, headers=_consent_headers())
+
         submitted = form.get("gateway_token", "").strip()
         eff_api_token = api_token() if callable(api_token) else api_token
         auth_method = ""
+        pairing_alias = ""
         if submitted and eff_api_token and hmac.compare_digest(submitted, eff_api_token):
             auth_method = "gateway_token"
         elif submitted:
-            pairing_ok = await asyncio.to_thread(oauth_store.consume_pairing_code, submitted)
+            pairing_ok, pairing_alias = await asyncio.to_thread(oauth_store.consume_pairing_code_with_alias, submitted)
             if pairing_ok:
                 auth_method = "pairing_code"
         if not auth_method:
@@ -1566,6 +2020,7 @@ def build_oauth_routes(
                 workspace_root=_workspace_display_label(st["workspace_root"]),
                 hidden_fields=hidden,
                 error_msg="Invalid Pairing Code or TASK_GATEWAY_TOKEN. Generate a fresh 2-minute code in /ui (or run `gembridge pair`), or paste your 64-hex token.",
+                client_alias=clean_form_alias,
                 allow_shell=bool(st["allow_shell"]),
                 read_only=bool(st["read_only"]),
                 allow_desktop_handoff=bool(st.get("allow_desktop_handoff", False)),
@@ -1574,6 +2029,7 @@ def build_oauth_routes(
             )
             return HTMLResponse(page, status_code=401, headers=_consent_headers())
 
+        effective_alias = clean_form_alias or pairing_alias
         code = await asyncio.to_thread(
             oauth_store.create_code,
             client_id=client["client_id"],
@@ -1581,14 +2037,16 @@ def build_oauth_routes(
             code_challenge=form["code_challenge"],
             resource=form.get("resource", ""),
             scope=form.get("scope", "mcp:tools") or "mcp:tools",
+            alias=effective_alias,
         )
-        audit_event(
-            ip,
-            "POST",
-            "/oauth/authorize",
-            302,
-            {"client_id": client["client_id"], "decision": "approved", "auth_method": auth_method},
-        )
+        audit_detail: dict[str, Any] = {
+            "client_id": client["client_id"],
+            "decision": "approved",
+            "auth_method": auth_method,
+        }
+        if effective_alias:
+            audit_detail["alias"] = effective_alias
+        audit_event(ip, "POST", "/oauth/authorize", 302, audit_detail)
         return _redirect_with({"code": code, "state": state})
 
     async def handle_oauth_token(request: Request) -> JSONResponse:

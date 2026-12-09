@@ -17,27 +17,58 @@ let isGatewayOffline = false;
 const MAX_OPEN_JOBS = 40;
 const MAX_OPEN_AUDIT = 60;
 const MAX_PROC_DRAFTS = 30;
+const MAX_OPEN_MEM = 40;
 const openJobIds = new Set();
 const openAuditKeys = new Set();
+const openMemIds = new Set();
 const procDrafts = new Map();
 
-let pairingState = { code: "", expiresAtMs: 0, timer: null };
+let pairingState = { code: "", alias: "", expiresAtMs: 0, timer: null };
 let hubPresets = null;
 let hubPresetsLoading = false;
 let hubPresetsError = "";
 const addingPresets = new Set();
 
+let memorySubTab = "memory";
+let memLoaded = false;
+let memLoading = false;
+let memStale = false;
+let memError = "";
+let memItems = [];
+let memScopes = [];
+let memStats = {};
+let memSearchTimer = null;
+let memReqSeq = 0;
+
+let collabLoaded = false;
+let collabLoading = false;
+let collabStale = false;
+let collabError = "";
+let collabPosts = [];
+let collabThreads = [];
+let collabLeases = [];
+let collabFetchedAtMs = 0;
+let collabFilterThread = "";
+let collabReqSeq = 0;
+let lastMemSummarySig = "";
+const boardDraft = { scope: "global", thread_id: "default", kind: "directive", to_author: "", body: "" };
+let activeGrantFamilyId = "";
+let memDialogState = { mode: "create", id: "", seq: 0 };
+
 let lastSig = {
   ovModes: "", glance: "", oauth: "",
   mounts: "", hub: "", hubPresets: "", procsList: "", jobs: "",
-  checkpoints: "", audit: "", obModes: ""
+  checkpoints: "", audit: "", obModes: "",
+  memList: "", collabPosts: "", collabLeases: "", collabThreads: ""
 };
 
 try {
   const savedLang = localStorage.getItem("gembridge-lang");
   if (savedLang === "en" || savedLang === "zh") currentLang = savedLang;
   const savedView = localStorage.getItem("gembridge-view");
-  if (["overview", "workspace", "hub", "runtime", "activity"].includes(savedView)) currentView = savedView;
+  if (["overview", "workspace", "hub", "memory", "runtime", "activity"].includes(savedView)) currentView = savedView;
+  const savedMemTab = localStorage.getItem("gembridge-mem-tab");
+  if (savedMemTab === "memory" || savedMemTab === "board") memorySubTab = savedMemTab;
 } catch (e) {}
 
 function tr() { return I18N[currentLang] || I18N.zh; }
@@ -173,6 +204,10 @@ function setLang(lang) {
   applyStaticLabels();
   if (latestData) render(latestData);
   renderHubPresets();
+  renderMemoryList();
+  renderCollabLeases();
+  renderCollabThreads();
+  renderCollabPosts();
 }
 
 function resetSigs() {
@@ -180,19 +215,23 @@ function resetSigs() {
 }
 
 function setView(v) {
-  if (!["overview", "workspace", "hub", "runtime", "activity"].includes(v)) v = "overview";
+  if (!["overview", "workspace", "hub", "memory", "runtime", "activity"].includes(v)) v = "overview";
   currentView = v;
   try { localStorage.setItem("gembridge-view", v); } catch (e) {}
   syncVisibleView();
   if (v === "hub" && hubPresets === null && !hubPresetsLoading) {
     loadHubPresets(false);
   }
+  if (v === "memory") {
+    syncMemorySubTabUI();
+    ensureMemoryViewLoaded();
+  }
 }
 
 function syncVisibleView() {
   const isSetup = !!(latestData && latestData.setup_required);
   document.getElementById("view-onboarding").hidden = !isSetup;
-  ["overview", "workspace", "hub", "runtime", "activity"].forEach(v => {
+  ["overview", "workspace", "hub", "memory", "runtime", "activity"].forEach(v => {
     const sec = document.getElementById("view-" + v);
     if (sec) sec.hidden = isSetup || (currentView !== v);
   });
@@ -259,6 +298,8 @@ function applyStaticLabels() {
   setText("pairing-hint", L.pairHint);
   setText("pairing-active-hint", L.pairActiveHint);
   setText("btn-copy-pair", L.pairCopyBtn);
+  const pairAliasIn = document.getElementById("pairing-alias-input");
+  if (pairAliasIn) pairAliasIn.placeholder = L.pairAliasPh;
   renderPairingState();
   setText("guide-summary", L.guideSummary);
   document.getElementById("guide-steps").innerHTML = L.guideSteps.map(s => "<li>" + esc(s) + "</li>").join("");
@@ -356,6 +397,75 @@ function applyStaticLabels() {
   setText("ha-ro-lbl", L.haRoLbl);
   setText("ha-cancel", L.cancel);
   setText("ha-save", L.haSave);
+
+  // Memory & Collab Board
+  setText("mem-title", L.memTitle);
+  setText("mem-toggle-lbl", L.memToggleLbl);
+  setText("btn-mem-add", L.memAddBtn);
+  setText("btn-refresh-mem", L.refreshNow);
+  setText("mem-disabled-note", L.memDisabledNote);
+  setText("btn-mem-reenable", L.memReenableBtn);
+  setText("btn-mem-yield-ext", L.memExtYieldBtn);
+  setText("mem-tab-memory-lbl", L.memTabMemory);
+  setText("mem-tab-board-lbl", L.memTabBoard);
+  const memSearchEl = document.getElementById("mem-search");
+  if (memSearchEl) memSearchEl.placeholder = L.memSearchPh;
+  setText("mem-scope-opt-all", L.memScopeAll);
+  setText("mem-kind-opt-all", L.memKindAll);
+  ["rule", "preference", "decision", "fact", "pitfall"].forEach(k => {
+    const kLbl = (L.memKinds && L.memKinds[k]) ? (L.memKinds[k] + " (" + k + ")") : k;
+    setText("mem-kind-opt-" + k, kLbl);
+    setText("mem-dlg-opt-" + k, kLbl);
+  });
+  setText("mem-filter-pinned-lbl", L.memPinnedOnly);
+  setText("btn-mem-export", L.memExportBtn);
+
+  setText("collab-leases-title", L.collabLeasesTitle);
+  setText("collab-form-scope-lbl", L.collabFormScopeLbl);
+  setText("collab-form-thread-lbl", L.collabFormThreadLbl);
+  setText("collab-form-kind-lbl", L.collabFormKindLbl);
+  setText("collab-form-to-lbl", L.collabFormToLbl);
+  const collabToEl = document.getElementById("collab-post-to");
+  if (collabToEl) collabToEl.placeholder = L.collabFormToPh;
+  const collabBodyEl = document.getElementById("collab-post-body");
+  if (collabBodyEl) collabBodyEl.placeholder = L.collabFormBodyPh;
+  setText("collab-post-submit", L.collabFormSubmit);
+  setText("collab-fkind-all", L.collabKindAll);
+  ["directive", "handoff", "finding", "question"].forEach(k => {
+    const cLbl = (L.collabKinds && L.collabKinds[k]) || k;
+    setText("collab-opt-" + k, cLbl + " (" + k + ")");
+    setText("collab-fkind-" + k, cLbl);
+  });
+  setText("btn-copy-handoff", L.collabCopyHandoff);
+
+  // Grant Alias Dialog
+  setText("ga-title", L.grantAliasTitle);
+  setText("ga-alias-lbl", L.grantAliasLbl);
+  const gaIn = document.getElementById("ga-alias-input");
+  if (gaIn) gaIn.placeholder = L.grantAliasPh;
+  setText("ga-cancel", L.cancel);
+  setText("ga-save", L.save);
+
+  // Memory Dialog
+  setText("mem-dlg-scope-lbl", L.memDlgScopeLbl);
+  const mdScope = document.getElementById("mem-dlg-scope");
+  if (mdScope) mdScope.placeholder = L.memDlgScopePh;
+  setText("mem-dlg-kind-lbl", L.memDlgKindLbl);
+  setText("mem-dlg-title-lbl", L.memDlgTitleLbl);
+  const mdTitleIn = document.getElementById("mem-dlg-title-in");
+  if (mdTitleIn) mdTitleIn.placeholder = L.memDlgTitlePh;
+  setText("mem-dlg-summary-lbl", L.memDlgSummaryLbl);
+  const mdSum = document.getElementById("mem-dlg-summary");
+  if (mdSum) mdSum.placeholder = L.memDlgSummaryPh;
+  setText("mem-dlg-content-lbl", L.memDlgContentLbl);
+  const mdContent = document.getElementById("mem-dlg-content");
+  if (mdContent) mdContent.placeholder = L.memDlgContentPh;
+  setText("mem-dlg-tags-lbl", L.memDlgTagsLbl);
+  const mdTags = document.getElementById("mem-dlg-tags");
+  if (mdTags) mdTags.placeholder = L.memDlgTagsPh;
+  setText("mem-dlg-pinned-lbl", L.memDlgPinnedLbl);
+  setText("mem-dlg-cancel", L.cancel);
+  setText("mem-dlg-save", L.save);
 
   // Runtime
   setText("rt-title", L.rtTitle);
@@ -471,6 +581,25 @@ async function apiPost(path, body, _retried) {
   return data;
 }
 
+async function apiDelete(path, _retried) {
+  const r = await fetch(path, {
+    method: "DELETE",
+    headers: { "X-GemBridge-UI-CSRF": activeUiCsrf }
+  });
+  let data = {};
+  try { data = await r.json(); } catch (e) {}
+  if (r.status === 403 && !_retried && /csrf/i.test(String(data.error || ""))) {
+    const refreshed = await refreshUiCsrfToken();
+    if (refreshed) {
+      return apiDelete(path, true);
+    }
+  }
+  if (!r.ok || data.ok === false) {
+    throw new Error(data.error || ("HTTP " + r.status));
+  }
+  return data;
+}
+
 function openModal(id) {
   const dlg = document.getElementById(id);
   if (!dlg) return;
@@ -573,6 +702,7 @@ function renderPairingState() {
   const activeEl = document.getElementById("pairing-active");
   const codeEl = document.getElementById("pairing-code-val");
   const cdEl = document.getElementById("pairing-countdown");
+  const aliasTagEl = document.getElementById("pairing-alias-tag");
   const copyBtn = document.getElementById("btn-copy-pair");
   const genBtn = document.getElementById("btn-gen-pair");
   if (!idleEl || !activeEl || !codeEl || !cdEl || !copyBtn || !genBtn) return;
@@ -581,6 +711,7 @@ function renderPairingState() {
     idleEl.hidden = false;
     activeEl.hidden = true;
     copyBtn.hidden = true;
+    if (aliasTagEl) aliasTagEl.hidden = true;
     genBtn.textContent = L.pairGenBtn;
     return;
   }
@@ -589,6 +720,10 @@ function renderPairingState() {
   activeEl.hidden = false;
   copyBtn.hidden = false;
   codeEl.textContent = pairingState.code;
+  if (aliasTagEl) {
+    aliasTagEl.hidden = !pairingState.alias;
+    aliasTagEl.textContent = pairingState.alias ? ("@" + pairingState.alias) : "";
+  }
 
   const remSec = Math.max(0, Math.ceil((pairingState.expiresAtMs - Date.now()) / 1000));
   const expired = remSec <= 0;
@@ -609,7 +744,10 @@ function renderPairingState() {
 async function generatePairingCode(btnEl) {
   if (btnEl) btnEl.disabled = true;
   try {
-    const res = await apiPost("/_local/api/oauth/pairing-code", {});
+    const aliasInput = document.getElementById("pairing-alias-input");
+    const rawAlias = aliasInput ? aliasInput.value.trim() : "";
+    const payload = rawAlias ? { alias: rawAlias } : {};
+    const res = await apiPost("/_local/api/oauth/pairing-code", payload);
     const code = String(res.code || "").trim();
     if (!code) throw new Error("Missing pairing code in response");
     const rawExp = Number(res.expires_at);
@@ -619,6 +757,7 @@ async function generatePairingCode(btnEl) {
       : (Date.now() + ttlSec * 1000);
     stopPairingTimer();
     pairingState.code = code;
+    pairingState.alias = String(res.alias || rawAlias || "").trim();
     pairingState.expiresAtMs = expMs;
     renderPairingState();
     pairingState.timer = setInterval(renderPairingState, 500);
@@ -749,7 +888,11 @@ function humanizeAuditEvent(a) {
   if (p === "/_local/api/runtime-url") return zh ? "同步运行期隧道地址" : "Synced runtime tunnel URL";
   if (p === "/_local/api/token") return zh ? "本机复制访问令牌" : "Copied access token locally";
   if (p === "/_local/api/oauth/pairing-code") return zh ? "生成 2 分钟配对码" : "Generated 2-min pairing code";
+  if (p.startsWith("/_local/api/oauth/grants/") && p.endsWith("/alias")) return zh ? "更新客户端别名" : "Updated OAuth grant alias";
+  if (p.startsWith("/_local/api/oauth/grants/") && p.endsWith("/revoke")) return zh ? "吊销单个客户端授权" : "Revoked OAuth grant";
   if (p === "/_local/api/oauth/revoke") return (zh ? "吊销全部 OAuth 令牌" : "Revoked all OAuth tokens") + (det.revoked_tokens !== undefined ? (" (" + det.revoked_tokens + ")") : "");
+  if (p.startsWith("/_local/api/memory")) return (zh ? "管理本地记忆" : "Manage local memory") + suffix;
+  if (p.startsWith("/_local/api/collab")) return (zh ? "操作协作板" : "Collab board action") + suffix;
   if (p === "/_local/api/hub/preset") return (zh ? "添加 MCP 预设" : "Added MCP preset") + (det.preset_id ? (" " + det.preset_id) : "");
   if (p.startsWith("/_local/api/hub")) return (zh ? "管理本地 MCP 聚合" : "Manage local MCP Hub") + suffix;
   if (p.startsWith("/_local/api/checkpoints") && p.endsWith("/restore")) return (zh ? "回滚文件快照" : "Restored file snapshot") + suffix;
@@ -835,26 +978,79 @@ function renderOverview(d) {
     ).join("");
   }
 
-  // OAuth clients
+  // OAuth grants (with graceful fallback to oauth_clients / oauth.clients)
   const oc = d.oauth || {};
-  const activeToks = oc.active_tokens || 0;
-  const clients = oc.clients || [];
+  const rawGrants = Array.isArray(d.oauth_grants) && d.oauth_grants.length
+    ? d.oauth_grants
+    : (Array.isArray(oc.grants) && oc.grants.length ? oc.grants : []);
+  const fallbackClients = Array.isArray(d.oauth_clients) && d.oauth_clients.length
+    ? d.oauth_clients
+    : (Array.isArray(oc.clients) ? oc.clients : []);
+  const activeToks = (typeof oc.active_tokens === "number")
+    ? oc.active_tokens
+    : (rawGrants.length
+      ? rawGrants.reduce((acc, g) => acc + (Number(g.active_tokens) || 0), 0)
+      : fallbackClients.reduce((acc, c) => acc + (Number(c.active_tokens) || 0), 0));
   setText("oauth-count-pill", activeToks + " " + L.activeTokUnit);
-  const oSig = currentLang + "|" + JSON.stringify(clients);
+  const oSig = currentLang + "|" + JSON.stringify(rawGrants) + "|" + JSON.stringify(fallbackClients);
   if (oSig !== lastSig.oauth) {
     lastSig.oauth = oSig;
-    document.getElementById("oauth-wrap").innerHTML = clients.length
-      ? '<div class="table-wrapper" tabindex="0" role="region" aria-labelledby="oauth-heading"><table class="resp-table"><thead><tr><th>' +
+    const oauthEl = document.getElementById("oauth-wrap");
+    if (rawGrants.length) {
+      oauthEl.innerHTML =
+        '<div class="table-wrapper" tabindex="0" role="region" aria-labelledby="oauth-heading"><table class="resp-table"><thead><tr>' +
+          '<th>' + esc(L.thClient) + '</th>' +
+          '<th>' + esc(L.thLastSeen) + '</th>' +
+          '<th>' + esc(L.thActiveTok) + '</th>' +
+          '<th>' + esc(L.thActions) + '</th>' +
+        '</tr></thead><tbody>' +
+        rawGrants.map(g => {
+          const fid = String(g.family_id || "");
+          const cid = String(g.client_id || "");
+          const alias = String(g.alias || "").trim();
+          const cname = String(g.client_name || "MCP Client");
+          const rhost = String(g.redirect_host || "").trim();
+          const idBase = fid || cid;
+          const shortId = idBase.length > 18 ? (idBase.slice(0, 10) + "..." + idBase.slice(-4)) : idBase;
+          const subParts = [rhost, shortId].filter(Boolean).join(" · ");
+          const labelForConfirm = alias || cname || shortId || "client";
+          return '<tr>' +
+            '<td>' +
+              '<div class="oauth-client-line">' +
+                (alias
+                  ? ('<strong>' + esc(alias) + '</strong><span class="pill">' + esc(cname) + '</span>')
+                  : ('<strong>' + esc(cname) + '</strong>')) +
+              '</div>' +
+              (subParts ? '<span class="client-sub">' + esc(subParts) + '</span>' : '') +
+            '</td>' +
+            '<td class="mono" style="white-space:nowrap" data-label="' + esc(L.thLastSeen) + '">' + esc(fmtDateTime(g.last_seen_at || g.created_at)) + '</td>' +
+            '<td class="mono" data-label="' + esc(L.thActiveTok) + '">' + esc(g.active_tokens ?? 0) + '</td>' +
+            '<td data-label="' + esc(L.thActions) + '">' +
+              (fid
+                ? '<div class="oauth-acts">' +
+                    '<button type="button" class="btn btn-xs" data-action="grant-alias" data-family-id="' + esc(fid) + '" data-alias="' + esc(alias) + '" data-client-name="' + esc(cname) + '">' + esc(L.grantAliasBtn) + '</button>' +
+                    '<button type="button" class="btn btn-danger btn-xs" data-action="grant-revoke" data-family-id="' + esc(fid) + '" data-label="' + esc(labelForConfirm) + '">' + esc(L.grantRevokeBtn) + '</button>' +
+                  '</div>'
+                : '<span class="meta-tag">-</span>') +
+            '</td>' +
+          '</tr>';
+        }).join("") +
+        '</tbody></table></div>';
+    } else if (fallbackClients.length) {
+      oauthEl.innerHTML =
+        '<div class="table-wrapper" tabindex="0" role="region" aria-labelledby="oauth-heading"><table class="resp-table"><thead><tr><th>' +
           esc(L.thClient) + '</th><th>' + esc(L.thActiveTok) + '</th></tr></thead><tbody>' +
-          clients.map(c => {
+          fallbackClients.map(c => {
             const cid = String(c.client_id || "");
             const shortId = cid.length > 18 ? (cid.slice(0, 10) + "..." + cid.slice(-4)) : cid;
             return '<tr><td><strong>' + esc(c.client_name || "MCP Client") + '</strong>' +
               (shortId ? '<span class="client-sub">' + esc(shortId) + '</span>' : '') +
               '</td><td class="mono" data-label="' + esc(L.thActiveTok) + '">' + esc(c.active_tokens ?? 0) + '</td></tr>';
           }).join("") +
-        '</tbody></table></div>'
-      : '<div class="empty">' + esc(L.emptyOauth) + '</div>';
+        '</tbody></table></div>';
+    } else {
+      oauthEl.innerHTML = '<div class="empty">' + esc(L.emptyOauth) + '</div>';
+    }
   }
 }
 
@@ -1254,7 +1450,8 @@ function renderAuditOnly() {
     "/v1/files/patch", "/v1/files/write", "/v1/files/move", "/v1/files/delete",
     "/v1/shell", "/v1/exec", "/v1/procs", "/v1/desktop/handoff", "/jobs", "/v1/retro/write",
     "/_local/api/pause", "/_local/api/config", "/_local/api/runtime-url",
-    "/_local/api/oauth/revoke", "/_local/api/oauth/pairing-code",
+    "/_local/api/oauth/revoke", "/_local/api/oauth/pairing-code", "/_local/api/oauth/grants",
+    "/_local/api/memory", "/_local/api/collab",
     "/_local/api/checkpoints", "/_local/api/hub", "/_local/api/procs"
   ];
   const all = Array.isArray(latestData.audit) ? latestData.audit : [];
@@ -1328,7 +1525,7 @@ function renderAuditOnly() {
 
 function render(d) {
   latestData = d;
-  const fallbackVer = (typeof DEFAULT_VERSION === "string" && DEFAULT_VERSION) ? DEFAULT_VERSION : "0.8.0";
+  const fallbackVer = (typeof DEFAULT_VERSION === "string" && DEFAULT_VERSION) ? DEFAULT_VERSION : "0.9.0";
   const fullVer = "v" + (d.version || fallbackVer);
   const shortVer = fullVer.split("-")[0];
   const verEl = document.getElementById("rail-ver");
@@ -1350,6 +1547,7 @@ function render(d) {
   renderOverview(d);
   renderWorkspace(d);
   renderHub(d);
+  renderMemorySummary(d);
   renderRuntime(d);
   renderCheckpoints(d);
   renderAuditOnly();
@@ -1373,6 +1571,10 @@ async function refresh(manual) {
     if (manual) {
       showToast(tr().toastRefreshed);
       if (currentView === "hub") loadHubPresets(false);
+      if (currentView === "memory") {
+        if (memorySubTab === "memory" && !memLoading) loadMemory(false);
+        else if (memorySubTab === "board" && !collabLoading) loadCollab(false);
+      }
     }
   } catch (e) {
     consecutiveFetchFailures += 1;
@@ -1745,6 +1947,736 @@ document.getElementById("job-log-dialog").addEventListener("close", () => {
   activeJobLogId = "";
 });
 
+// OAuth Grant Alias Dialog Controller
+function openGrantAliasDialog(familyId, currentAlias, clientName) {
+  const L = tr();
+  activeGrantFamilyId = String(familyId || "");
+  setDlgErr("ga-err", "");
+  setText("ga-title", L.grantAliasTitle);
+  const subParts = [clientName || "MCP Client", activeGrantFamilyId ? ("(" + activeGrantFamilyId.slice(0, 12) + ")") : ""].filter(Boolean).join(" ");
+  setText("ga-sub", L.grantAliasSub + (subParts ? (" " + subParts) : ""));
+  const inp = document.getElementById("ga-alias-input");
+  if (inp) inp.value = String(currentAlias || "");
+  openModal("grant-alias-dialog");
+  if (inp) setTimeout(() => { inp.focus(); inp.select(); }, 20);
+}
+
+async function saveGrantAlias() {
+  if (!activeGrantFamilyId) return;
+  const L = tr();
+  setDlgErr("ga-err", "");
+  const inp = document.getElementById("ga-alias-input");
+  const alias = inp ? inp.value.trim() : "";
+  try {
+    await apiPost("/_local/api/oauth/grants/" + encodeURIComponent(activeGrantFamilyId) + "/alias", { alias });
+    closeModal("grant-alias-dialog");
+    showToast(L.toastGrantAliasSaved);
+    refresh(false);
+  } catch (e) {
+    setDlgErr("ga-err", e.message);
+  }
+}
+
+// Memory & Multi-Account Collab Board Controller
+function isBuiltinMemoryEnabled(d) {
+  if (!d) return true;
+  if (typeof d.builtin_memory_enabled === "boolean") return d.builtin_memory_enabled;
+  if (d.memory_summary && typeof d.memory_summary.enabled === "boolean") return d.memory_summary.enabled;
+  return true;
+}
+
+function getExternalMemoryServers(d) {
+  const list = d && d.memory_summary && Array.isArray(d.memory_summary.external_memory_servers)
+    ? d.memory_summary.external_memory_servers
+    : [];
+  return list.map(x => String(x || "").trim()).filter(Boolean);
+}
+
+function normalizeScopeName(s) {
+  if (typeof s === "string") return s.trim();
+  if (s && typeof s === "object") return String(s.scope || s.name || s.id || "").trim();
+  return "";
+}
+
+function normalizeThreadItem(t) {
+  if (typeof t === "string") return { id: t.trim(), count: null };
+  if (t && typeof t === "object") {
+    const id = String(t.thread_id || t.id || t.name || "").trim();
+    const count = (typeof t.count === "number")
+      ? t.count
+      : ((typeof t.post_count === "number") ? t.post_count : null);
+    return { id, count };
+  }
+  return { id: "", count: null };
+}
+
+function updateScopeOptions(scopes) {
+  const L = tr();
+  const sel = document.getElementById("mem-filter-scope");
+  const dl = document.getElementById("mem-scope-datalist");
+  const seen = new Set(["global"]);
+  (Array.isArray(scopes) ? scopes : []).forEach(s => {
+    const name = normalizeScopeName(s);
+    if (name) seen.add(name);
+  });
+  memItems.forEach(it => {
+    const sc = String(it.scope || "").trim();
+    if (sc) seen.add(sc);
+  });
+  collabPosts.forEach(p => {
+    const sc = String(p.scope || "").trim();
+    if (sc) seen.add(sc);
+  });
+  const ordered = ["global", ...Array.from(seen).filter(x => x !== "global").sort()];
+
+  if (sel) {
+    const prev = sel.value;
+    if (prev && !seen.has(prev)) ordered.push(prev);
+    sel.innerHTML = '<option value="" id="mem-scope-opt-all">' + esc(L.memScopeAll) + '</option>' +
+      ordered.map(sc => '<option value="' + esc(sc) + '">' + esc(sc) + '</option>').join("");
+    sel.value = prev;
+  }
+  if (dl) {
+    dl.innerHTML = ordered.map(sc => '<option value="' + esc(sc) + '"></option>').join("");
+  }
+}
+
+function updateThreadDatalist(threads) {
+  const dl = document.getElementById("collab-thread-datalist");
+  if (!dl) return;
+  const seen = new Set(["default"]);
+  (Array.isArray(threads) ? threads : []).forEach(t => {
+    const norm = normalizeThreadItem(t);
+    if (norm.id) seen.add(norm.id);
+  });
+  collabPosts.forEach(p => {
+    const tid = String(p.thread_id || "").trim();
+    if (tid) seen.add(tid);
+  });
+  const ordered = ["default", ...Array.from(seen).filter(x => x !== "default").sort()];
+  dl.innerHTML = ordered.map(tid => '<option value="' + esc(tid) + '"></option>').join("");
+}
+
+function syncMemorySubTabUI() {
+  document.querySelectorAll("[data-mem-tab]").forEach(b => {
+    b.setAttribute("aria-pressed", String(b.dataset.memTab === memorySubTab));
+  });
+  const pMem = document.getElementById("mem-panel-memory");
+  const pBoard = document.getElementById("mem-panel-board");
+  if (pMem) pMem.hidden = memorySubTab !== "memory";
+  if (pBoard) pBoard.hidden = memorySubTab !== "board";
+}
+
+function setMemorySubTab(tab) {
+  memorySubTab = (tab === "board") ? "board" : "memory";
+  try { localStorage.setItem("gembridge-mem-tab", memorySubTab); } catch (e) {}
+  syncMemorySubTabUI();
+  ensureMemoryViewLoaded();
+}
+
+function updateMemoryBadgesFromState() {
+  const L = tr();
+  const ms = (latestData && latestData.memory_summary) || {};
+  const total = Number(ms.total ?? memItems.length) || 0;
+  const pinned = Number(ms.pinned_count) || 0;
+  const leases = collabLoaded ? collabLeases.length : (Number(ms.active_leases) || 0);
+  const threads = Number(ms.threads_count) || 0;
+  const boardCount = collabLoaded ? collabPosts.length : (Number(ms.board_max_seq) || 0);
+
+  const navBadge = document.getElementById("nav-badge-memory");
+  if (navBadge) {
+    const navTot = total + leases;
+    navBadge.hidden = navTot === 0;
+    navBadge.textContent = String(navTot);
+  }
+  const memTabBadge = document.getElementById("mem-tab-memory-badge");
+  if (memTabBadge) {
+    memTabBadge.hidden = total === 0;
+    memTabBadge.textContent = String(total);
+  }
+  const boardTabBadge = document.getElementById("mem-tab-board-badge");
+  if (boardTabBadge) {
+    if (leases > 0) {
+      boardTabBadge.hidden = false;
+      boardTabBadge.className = "seg-badge warn";
+      boardTabBadge.textContent = String(leases) + " " + L.collabLeaseUnit;
+    } else if (boardCount > 0) {
+      boardTabBadge.hidden = false;
+      boardTabBadge.className = "seg-badge";
+      boardTabBadge.textContent = String(boardCount);
+    } else {
+      boardTabBadge.hidden = true;
+    }
+  }
+  setText("mem-summary-meta", L.memSummaryText(total, pinned, threads, leases));
+}
+
+function renderMemorySummary(d) {
+  const L = tr();
+  const enabled = isBuiltinMemoryEnabled(d);
+  const extSrvs = getExternalMemoryServers(d);
+  const sw = document.getElementById("mem-enabled-switch");
+  if (sw) sw.setAttribute("aria-checked", String(enabled));
+  const banner = document.getElementById("mem-disabled-banner");
+  if (banner) {
+    banner.hidden = enabled;
+    setText("mem-disabled-note", extSrvs.length ? L.memDisabledExtNote(extSrvs.join(", ")) : L.memDisabledNote);
+  }
+  const conflictBanner = document.getElementById("mem-ext-conflict-banner");
+  if (conflictBanner) {
+    const showConflict = enabled && extSrvs.length > 0;
+    conflictBanner.hidden = !showConflict;
+    if (showConflict) {
+      setText("mem-ext-conflict-note", L.memExtConflictNote(extSrvs.join(", ")));
+    }
+  }
+
+  updateMemoryBadgesFromState();
+
+  const summarySig = JSON.stringify((d && d.memory_summary) || null) + "|" + String(enabled);
+  if (summarySig !== lastMemSummarySig) {
+    lastMemSummarySig = summarySig;
+    memStale = true;
+    collabStale = true;
+    lastSig.memList = "";
+    renderMemoryList();
+  }
+  if (currentView === "memory") {
+    ensureMemoryViewLoaded();
+  }
+}
+
+function ensureMemoryViewLoaded() {
+  if (currentView !== "memory") return;
+  if (memorySubTab === "memory") {
+    if ((!memLoaded || memStale) && !memLoading) loadMemory(false);
+  } else {
+    if ((!collabLoaded || collabStale) && !collabLoading) loadCollab(false);
+  }
+}
+
+async function loadMemory(showErrToast) {
+  const reqId = ++memReqSeq;
+  memLoading = true;
+  memError = "";
+  if (!memLoaded) {
+    lastSig.memList = "";
+    renderMemoryList();
+  }
+  try {
+    const params = new URLSearchParams();
+    const qEl = document.getElementById("mem-search");
+    const scEl = document.getElementById("mem-filter-scope");
+    const kdEl = document.getElementById("mem-filter-kind");
+    const pinEl = document.getElementById("mem-filter-pinned");
+    const q = qEl ? qEl.value.trim() : "";
+    const sc = scEl ? scEl.value : "";
+    const kd = kdEl ? kdEl.value : "";
+    const pinned = !!(pinEl && pinEl.checked);
+    if (q) params.set("q", q);
+    if (sc) params.set("scope", sc);
+    if (kd) params.set("kind", kd);
+    if (pinned) params.set("pinned", "true");
+    params.set("limit", "100");
+
+    const r = await fetch("/_local/api/memory?" + params.toString(), { cache: "no-store" });
+    let data = {};
+    try { data = await r.json(); } catch (e) {}
+    if (reqId !== memReqSeq) return;
+    if (!r.ok || data.ok === false) {
+      throw new Error(data.error || ("HTTP " + r.status));
+    }
+    memItems = Array.isArray(data.items) ? data.items : [];
+    memScopes = Array.isArray(data.scopes) ? data.scopes : [];
+    memStats = (data.stats && typeof data.stats === "object") ? data.stats : {};
+    memLoaded = true;
+    memStale = false;
+    updateScopeOptions(memScopes);
+    updateMemoryBadgesFromState();
+  } catch (e) {
+    if (reqId !== memReqSeq) return;
+    memError = (e && e.message) ? e.message : "Failed to load memory";
+    memLoaded = true;
+    memStale = false;
+    if (showErrToast) showToast(tr().toastErr(memError));
+  } finally {
+    if (reqId === memReqSeq) {
+      memLoading = false;
+      lastSig.memList = "";
+      renderMemoryList();
+    }
+  }
+}
+
+function memKindPillClass(kind) {
+  const k = String(kind || "").toLowerCase();
+  if (k === "rule") return "info";
+  if (k === "pitfall") return "warn";
+  if (k === "decision") return "accent";
+  return "";
+}
+
+function renderMemoryList() {
+  const wrap = document.getElementById("mem-list-wrap");
+  if (!wrap) return;
+  const L = tr();
+  const enabled = isBuiltinMemoryEnabled(latestData);
+  const extSrvs = getExternalMemoryServers(latestData);
+  const sig = currentLang + "|" + String(enabled) + "|" + extSrvs.join(",") + "|" + String(memLoading) + "|" + memError + "|" + JSON.stringify(memItems);
+  if (sig === lastSig.memList) return;
+  lastSig.memList = sig;
+
+  if (memLoading && !memItems.length) {
+    wrap.innerHTML = '<div class="empty">' + esc(L.memLoading) + '</div>';
+    return;
+  }
+  if (memError && !memItems.length) {
+    wrap.innerHTML = '<div class="empty">' + esc(memError) + '</div>';
+    return;
+  }
+  if (!memItems.length) {
+    const emptyMsg = enabled
+      ? L.memEmpty
+      : (extSrvs.length ? L.memEmptyDelegated(extSrvs.join(", ")) : L.memEmptyDisabled);
+    wrap.innerHTML = '<div class="empty">' + esc(emptyMsg) + '</div>';
+    return;
+  }
+
+  const validIds = new Set(memItems.map(it => String(it.id || "")).filter(Boolean));
+  pruneSetTo(openMemIds, validIds, MAX_OPEN_MEM);
+
+  wrap.innerHTML = '<div class="mem-list">' + memItems.map(it => {
+    const id = String(it.id || "");
+    const pinned = !!it.pinned;
+    const isHuman = String(it.trust_tier || "").toLowerCase() === "human";
+    const kind = String(it.kind || "fact").toLowerCase();
+    const kindLbl = (L.memKinds && L.memKinds[kind]) || kind;
+    const scope = String(it.scope || "global");
+    const author = String(it.author || "").trim();
+    const title = String(it.title || "(Untitled)");
+    const rawContent = String(it.content || "");
+    const rawSummary = String(it.summary || "").trim();
+    const previewSummary = rawSummary || (rawContent.length > 150 ? (rawContent.slice(0, 150) + "...") : rawContent);
+    const tags = Array.isArray(it.tags)
+      ? it.tags.map(t => String(t).trim()).filter(Boolean)
+      : (typeof it.tags === "string" ? it.tags.split(",").map(t => t.trim()).filter(Boolean) : []);
+    const openAttr = openMemIds.has(id) ? " open" : "";
+    const tsStr = fmtDateTime(it.updated_at || it.created_at);
+
+    return '<article class="mem-card' + (pinned ? ' is-pinned' : '') + '">' +
+      '<div class="mem-card-head">' +
+        '<div class="mem-card-badges">' +
+          (pinned ? '<span class="pill accent">★ ' + esc(L.memPinnedTag) + '</span>' : '') +
+          '<span class="pill ' + (isHuman ? 'ok' : '') + '">' + esc(isHuman ? L.memTrustHuman : L.memTrustAgent) + '</span>' +
+          '<span class="pill ' + memKindPillClass(kind) + '">' + esc(kindLbl) + '</span>' +
+          '<span class="chip">' + esc(scope) + '</span>' +
+          (author ? '<span class="meta-tag">@' + esc(author) + '</span>' : '') +
+        '</div>' +
+        '<div class="mem-card-acts">' +
+          '<button type="button" class="btn btn-ghost btn-xs" data-action="mem-toggle-pin" data-id="' + esc(id) + '" data-next="' + String(!pinned) + '">' +
+            esc(pinned ? L.memUnpinBtn : L.memPinBtn) +
+          '</button>' +
+          (!isHuman
+            ? '<button type="button" class="btn btn-xs" data-action="mem-promote" data-id="' + esc(id) + '">' + esc(L.memPromoteBtn) + '</button>'
+            : '') +
+          '<button type="button" class="btn btn-xs" data-action="mem-edit" data-id="' + esc(id) + '">' + esc(L.memEditBtn) + '</button>' +
+          '<button type="button" class="btn btn-danger btn-xs" data-action="mem-delete" data-id="' + esc(id) + '">' + esc(L.memDeleteBtn) + '</button>' +
+        '</div>' +
+      '</div>' +
+      '<div class="mem-card-title">' + esc(title) + '</div>' +
+      (previewSummary ? '<p class="mem-card-summary">' + esc(previewSummary) + '</p>' : '') +
+      (rawContent
+        ? '<details class="mem-details" data-mem-detail-id="' + esc(id) + '"' + openAttr + '>' +
+            '<summary>' + esc(L.memViewContent) + '</summary>' +
+            '<div class="mem-content-body">' + esc(rawContent) + '</div>' +
+          '</details>'
+        : '') +
+      '<div class="mem-card-foot">' +
+        '<div class="chip-row">' + tags.map(tg => '<span class="chip">#' + esc(tg) + '</span>').join("") + '</div>' +
+        '<span class="meta-tag">' + (it.seq ? ('#' + esc(it.seq) + ' · ') : '') + esc(tsStr) + '</span>' +
+      '</div>' +
+    '</article>';
+  }).join("") + '</div>';
+}
+
+async function loadCollab(showErrToast) {
+  const reqId = ++collabReqSeq;
+  collabLoading = true;
+  collabError = "";
+  if (!collabLoaded) {
+    lastSig.collabPosts = "";
+    renderCollabPosts();
+  }
+  try {
+    const params = new URLSearchParams();
+    const kindEl = document.getElementById("collab-filter-kind");
+    const kind = kindEl ? kindEl.value : "";
+    if (collabFilterThread) params.set("thread_id", collabFilterThread);
+    if (kind) params.set("kind", kind);
+    params.set("limit", "80");
+
+    const r = await fetch("/_local/api/collab?" + params.toString(), { cache: "no-store" });
+    let data = {};
+    try { data = await r.json(); } catch (e) {}
+    if (reqId !== collabReqSeq) return;
+    if (!r.ok || data.ok === false) {
+      throw new Error(data.error || ("HTTP " + r.status));
+    }
+    collabPosts = Array.isArray(data.posts) ? data.posts : [];
+    collabThreads = Array.isArray(data.threads) ? data.threads : [];
+    collabLeases = Array.isArray(data.leases) ? data.leases : [];
+    collabFetchedAtMs = Date.now();
+    collabLoaded = true;
+    collabStale = false;
+    updateScopeOptions(memScopes);
+    updateThreadDatalist(collabThreads);
+    updateMemoryBadgesFromState();
+  } catch (e) {
+    if (reqId !== collabReqSeq) return;
+    collabError = (e && e.message) ? e.message : "Failed to load collab board";
+    collabLoaded = true;
+    collabStale = false;
+    if (showErrToast) showToast(tr().toastErr(collabError));
+  } finally {
+    if (reqId === collabReqSeq) {
+      collabLoading = false;
+      lastSig.collabLeases = "";
+      lastSig.collabThreads = "";
+      lastSig.collabPosts = "";
+      renderCollabLeases();
+      renderCollabThreads();
+      renderCollabPosts();
+    }
+  }
+}
+
+function calcLeaseRemainingSec(lease) {
+  const baseRem = Number(lease.remaining_sec);
+  if (isFinite(baseRem) && collabFetchedAtMs > 0) {
+    const elapsed = (Date.now() - collabFetchedAtMs) / 1000;
+    return Math.max(0, Math.ceil(baseRem - elapsed));
+  }
+  if (lease.lease_until) {
+    const raw = Number(lease.lease_until);
+    const ms = isFinite(raw) ? (raw > 1e12 ? raw : raw * 1000) : Date.parse(lease.lease_until);
+    if (isFinite(ms)) return Math.max(0, Math.ceil((ms - Date.now()) / 1000));
+  }
+  return 0;
+}
+
+function renderCollabLeases() {
+  const panel = document.getElementById("collab-leases-panel");
+  const wrap = document.getElementById("collab-leases-wrap");
+  if (!panel || !wrap) return;
+  const L = tr();
+  const leases = Array.isArray(collabLeases) ? collabLeases : [];
+  panel.hidden = leases.length === 0;
+  setText("collab-leases-count", String(leases.length));
+  if (!leases.length) {
+    wrap.innerHTML = "";
+    lastSig.collabLeases = "";
+    return;
+  }
+  const sig = currentLang + "|" + JSON.stringify(leases);
+  if (sig === lastSig.collabLeases) return;
+  lastSig.collabLeases = sig;
+
+  wrap.innerHTML = leases.map((ls, idx) => {
+    const lid = String(ls.lease_id || "");
+    const pkey = String(ls.path_key || "");
+    const owner = String(ls.owner_author || ls.owner_principal || "agent");
+    const rem = calcLeaseRemainingSec(ls);
+    const note = String(ls.note || "").trim();
+    const tid = String(ls.thread_id || "").trim();
+    return '<div class="lease-row">' +
+      '<div class="lease-main">' +
+        '<span class="lease-path">' + esc(pkey) + '</span>' +
+        (ls.is_prefix ? '<span class="pill">' + esc(L.collabLeasePrefix) + '</span>' : '') +
+        '<span class="pill info">@' + esc(owner) + '</span>' +
+        '<span class="pill warn mono" data-lease-rem="' + idx + '">' + esc(fmtCountdown(rem)) + '</span>' +
+        (tid ? '<span class="chip">' + esc(tid) + '</span>' : '') +
+        (note ? '<span class="lease-note">' + esc(note) + '</span>' : '') +
+      '</div>' +
+      '<button type="button" class="btn btn-danger btn-xs" data-action="lease-release" data-lease-id="' + esc(lid) + '" data-path-key="' + esc(pkey) + '" data-owner="' + esc(owner) + '">' +
+        esc(L.collabLeaseReleaseBtn) +
+      '</button>' +
+    '</div>';
+  }).join("");
+}
+
+function tickLeaseCountdowns() {
+  if (currentView !== "memory" || memorySubTab !== "board" || !collabLeases.length) return;
+  let expiredAny = false;
+  collabLeases.forEach((ls, idx) => {
+    const rem = calcLeaseRemainingSec(ls);
+    const el = document.querySelector('[data-lease-rem="' + idx + '"]');
+    if (el) el.textContent = fmtCountdown(rem);
+    if (rem <= 0) expiredAny = true;
+  });
+  if (expiredAny && !collabLoading) {
+    loadCollab(false);
+  }
+}
+
+function renderCollabThreads() {
+  const wrap = document.getElementById("collab-thread-pills");
+  if (!wrap) return;
+  const L = tr();
+  const normalized = [];
+  const seen = new Set();
+  (Array.isArray(collabThreads) ? collabThreads : []).forEach(t => {
+    const norm = normalizeThreadItem(t);
+    if (norm.id && !seen.has(norm.id)) {
+      seen.add(norm.id);
+      normalized.push(norm);
+    }
+  });
+  if (collabFilterThread && !seen.has(collabFilterThread)) {
+    normalized.push({ id: collabFilterThread, count: null });
+  }
+
+  const sig = currentLang + "|" + collabFilterThread + "|" + JSON.stringify(normalized);
+  if (sig === lastSig.collabThreads) return;
+  lastSig.collabThreads = sig;
+
+  wrap.innerHTML =
+    '<button type="button" class="thread-pill" data-collab-thread="" aria-pressed="' + String(!collabFilterThread) + '">' +
+      esc(L.collabThreadAll) +
+    '</button>' +
+    normalized.map(t =>
+      '<button type="button" class="thread-pill" data-collab-thread="' + esc(t.id) + '" aria-pressed="' + String(collabFilterThread === t.id) + '">' +
+        esc(t.id) + (t.count !== null ? (' (' + esc(t.count) + ')') : '') +
+      '</button>'
+    ).join("");
+}
+
+function collabKindPillClass(kind) {
+  const k = String(kind || "").toLowerCase();
+  if (k === "directive") return "warn";
+  if (k === "handoff") return "info";
+  if (k === "finding") return "ok";
+  return "";
+}
+
+function renderCollabPosts() {
+  const wrap = document.getElementById("collab-posts-wrap");
+  if (!wrap) return;
+  const L = tr();
+  const sig = currentLang + "|" + String(collabLoading) + "|" + collabError + "|" + JSON.stringify(collabPosts);
+  if (sig === lastSig.collabPosts) return;
+  lastSig.collabPosts = sig;
+
+  if (collabLoading && !collabPosts.length) {
+    wrap.innerHTML = '<div class="empty">' + esc(L.collabLoading) + '</div>';
+    return;
+  }
+  if (collabError && !collabPosts.length) {
+    wrap.innerHTML = '<div class="empty">' + esc(collabError) + '</div>';
+    return;
+  }
+  if (!collabPosts.length) {
+    wrap.innerHTML = '<div class="empty">' + esc(L.collabEmpty) + '</div>';
+    return;
+  }
+
+  wrap.innerHTML = '<div class="collab-list">' + collabPosts.map(p => {
+    const seq = Number(p.seq) || 0;
+    const isHuman = String(p.trust_tier || "").toLowerCase() === "human";
+    const author = String(p.author || p.principal_id || (isHuman ? "human" : "agent"));
+    const kind = String(p.kind || "note").toLowerCase();
+    const kindLbl = (L.collabKinds && L.collabKinds[kind]) || kind;
+    const tid = String(p.thread_id || "default");
+    const scope = String(p.scope || "global");
+    const toAuthor = String(p.to_author || "").trim();
+    const wt = String(p.worktree_path || "").trim();
+    const branch = String(p.branch || "").trim();
+    const refs = Array.isArray(p.refs)
+      ? p.refs.map(r => String(r).trim()).filter(Boolean)
+      : (typeof p.refs === "string" && p.refs.trim() ? [p.refs.trim()] : []);
+    const hasFoot = !!(wt || branch || refs.length);
+
+    return '<article class="collab-post' + (isHuman ? ' is-human' : '') + '">' +
+      '<div class="collab-post-head">' +
+        '<div class="collab-post-meta">' +
+          '<span class="meta-tag">#' + esc(seq) + '</span>' +
+          '<span class="pill ' + (isHuman ? 'ok' : 'info') + '">' + esc(isHuman ? L.collabTrustHuman : L.collabTrustAgent) + '</span>' +
+          '<span class="collab-author">' + esc(author) + '</span>' +
+          (toAuthor ? '<span class="chip">-&gt; @' + esc(toAuthor.replace(/^@+/, "")) + '</span>' : '') +
+          '<span class="pill ' + collabKindPillClass(kind) + '">' + esc(kindLbl) + '</span>' +
+          '<span class="chip">' + esc(tid) + '</span>' +
+          '<span class="chip">' + esc(scope) + '</span>' +
+        '</div>' +
+        '<div class="collab-post-acts">' +
+          '<span class="meta-tag">' + esc(fmtDateTime(p.created_at)) + '</span>' +
+          '<button type="button" class="btn btn-xs" data-action="collab-promote" data-seq="' + esc(seq) + '">' + esc(L.collabPromoteBtn) + '</button>' +
+        '</div>' +
+      '</div>' +
+      '<div class="collab-post-body">' + esc(p.body || "") + '</div>' +
+      (hasFoot
+        ? '<div class="collab-post-foot">' +
+            (branch ? '<span class="chip">branch: ' + esc(branch) + '</span>' : '') +
+            (wt ? '<span class="chip">wt: ' + esc(wt) + '</span>' : '') +
+            refs.map(r => '<span class="chip">ref: ' + esc(r) + '</span>').join("") +
+          '</div>'
+        : '') +
+    '</article>';
+  }).join("") + '</div>';
+}
+
+function openMemoryDialog(mode, data) {
+  const L = tr();
+  const d = data || {};
+  memDialogState = {
+    mode: mode || "create",
+    id: String(d.id || ""),
+    seq: Number(d.seq) || 0
+  };
+  setDlgErr("mem-dlg-err", "");
+  if (mode === "edit") {
+    setText("mem-dlg-title", L.memDlgEditTitle);
+    setText("mem-dlg-sub", L.memDlgSub);
+  } else if (mode === "promote") {
+    setText("mem-dlg-title", L.memDlgPromoteTitle);
+    setText("mem-dlg-sub", L.memDlgPromoteSub);
+  } else {
+    setText("mem-dlg-title", L.memDlgAddTitle);
+    setText("mem-dlg-sub", L.memDlgSub);
+  }
+
+  const summaryField = document.getElementById("mem-dlg-summary-field");
+  if (summaryField) summaryField.hidden = false;
+  const tagsField = document.getElementById("mem-dlg-tags-field");
+  if (tagsField) tagsField.hidden = false;
+
+  const activeScopeFilter = (document.getElementById("mem-filter-scope") && document.getElementById("mem-filter-scope").value) || "global";
+  document.getElementById("mem-dlg-scope").value = String(d.scope || activeScopeFilter || "global");
+  document.getElementById("mem-dlg-kind").value = String(d.kind || "rule");
+  document.getElementById("mem-dlg-title-in").value = String(d.title || "");
+  document.getElementById("mem-dlg-summary").value = String(d.summary || "");
+  document.getElementById("mem-dlg-content").value = String(d.content || "");
+  const tagsStr = Array.isArray(d.tags) ? d.tags.join(", ") : String(d.tags || "");
+  document.getElementById("mem-dlg-tags").value = tagsStr;
+  document.getElementById("mem-dlg-pinned").checked = (mode === "promote") ? true : !!d.pinned;
+
+  openModal("memory-dialog");
+  const titleEl = document.getElementById("mem-dlg-title-in");
+  if (titleEl) setTimeout(() => titleEl.focus(), 20);
+}
+
+async function saveMemoryDialog() {
+  const L = tr();
+  setDlgErr("mem-dlg-err", "");
+  const scope = (document.getElementById("mem-dlg-scope").value || "").trim() || "global";
+  const kind = document.getElementById("mem-dlg-kind").value || "rule";
+  const title = (document.getElementById("mem-dlg-title-in").value || "").trim();
+  const summary = (document.getElementById("mem-dlg-summary").value || "").trim();
+  const content = (document.getElementById("mem-dlg-content").value || "").trim();
+  const pinned = !!document.getElementById("mem-dlg-pinned").checked;
+  const tagsRaw = (document.getElementById("mem-dlg-tags").value || "").trim();
+  const tags = tagsRaw ? tagsRaw.split(",").map(s => s.trim()).filter(Boolean) : [];
+
+  if (!title || !content) {
+    setDlgErr("mem-dlg-err", L.memDlgNeedFields);
+    return;
+  }
+
+  try {
+    if (memDialogState.mode === "promote") {
+      await apiPost("/_local/api/collab/promote", {
+        seq: memDialogState.seq,
+        title,
+        summary,
+        body: content,
+        scope,
+        kind,
+        tags,
+        pinned
+      });
+      closeModal("memory-dialog");
+      showToast(L.toastCollabPromoted);
+      memStale = true;
+      await Promise.all([loadCollab(false), refresh(false)]);
+    } else {
+      const payload = { title, content, summary, scope, kind, tags, pinned };
+      if (memDialogState.mode === "edit" && memDialogState.id) {
+        payload.id = memDialogState.id;
+      }
+      await apiPost("/_local/api/memory", payload);
+      closeModal("memory-dialog");
+      showToast(L.toastMemSaved);
+      await Promise.all([loadMemory(false), refresh(false)]);
+    }
+  } catch (e) {
+    setDlgErr("mem-dlg-err", e.message);
+  }
+}
+
+async function exportMemoryMarkdown() {
+  const L = tr();
+  const scEl = document.getElementById("mem-filter-scope");
+  const sc = scEl ? scEl.value.trim() : "";
+  const qs = sc ? ("?scope=" + encodeURIComponent(sc)) : "";
+  const r = await fetch("/_local/api/memory/export" + qs, { cache: "no-store" });
+  let data = {};
+  try { data = await r.json(); } catch (e) {}
+  if (!r.ok || data.ok === false) {
+    throw new Error(data.error || ("HTTP " + r.status));
+  }
+  await copyText(String(data.markdown || ""));
+  showToast(L.toastMemExported);
+}
+
+async function submitCollabPost() {
+  const L = tr();
+  const scopeEl = document.getElementById("collab-post-scope");
+  const threadEl = document.getElementById("collab-post-thread");
+  const kindEl = document.getElementById("collab-post-kind");
+  const toEl = document.getElementById("collab-post-to");
+  const bodyEl = document.getElementById("collab-post-body");
+  const submitBtn = document.getElementById("collab-post-submit");
+  if (!bodyEl) return;
+
+  const body = bodyEl.value.trim();
+  if (!body) {
+    showToast(L.collabNeedBody);
+    bodyEl.focus();
+    return;
+  }
+  const scope = (scopeEl && scopeEl.value.trim()) || "global";
+  const thread_id = (threadEl && threadEl.value.trim()) || "default";
+  const kind = (kindEl && kindEl.value) || "directive";
+  const to_author = (toEl && toEl.value.trim().replace(/^@+/, "")) || "";
+
+  if (submitBtn) submitBtn.disabled = true;
+  try {
+    await apiPost("/_local/api/collab/post", { body, scope, thread_id, kind, to_author });
+    bodyEl.value = "";
+    boardDraft.body = "";
+    showToast(L.toastCollabPosted);
+    await Promise.all([loadCollab(false), refresh(false)]);
+  } finally {
+    if (submitBtn) submitBtn.disabled = false;
+  }
+}
+
+function buildHandoffPrompt() {
+  const scopeEl = document.getElementById("collab-post-scope");
+  const scope = (scopeEl && scopeEl.value.trim()) || "global";
+  const tid = collabFilterThread || "";
+  const args = ['action="resume"'];
+  if (scope && scope !== "global") args.push('scope="' + scope + '"');
+  if (tid) args.push('thread_id="' + tid + '"');
+  const resumeCall = "collab_board(" + args.join(", ") + ")";
+  const memCall = (scope && scope !== "global")
+    ? ('memory_manage(action="search", scope="' + scope + '", pinned=true)')
+    : 'memory_manage(action="search", pinned=true)';
+
+  if (currentLang === "zh") {
+    return "请先调用 " + resumeCall + " 拉取最新协作板指令与交接状态，并调用 " + memCall + " 同步项目置顶记忆，然后再继续当前任务。";
+  }
+  return "First call " + resumeCall + " to read the latest directives and handoff context, and call " + memCall + " to sync pinned project memory before continuing.";
+}
+
 // Central Event Delegation
 document.addEventListener("click", async (ev) => {
   const themeBtn = ev.target.closest("[data-theme-btn]");
@@ -1786,6 +2718,20 @@ document.addEventListener("click", async (ev) => {
   if (connTabBtn) {
     connectTab = connTabBtn.dataset.connTab;
     renderConnectSnippet();
+    return;
+  }
+
+  const memTabBtn = ev.target.closest("[data-mem-tab]");
+  if (memTabBtn) {
+    setMemorySubTab(memTabBtn.dataset.memTab);
+    return;
+  }
+
+  const threadPillBtn = ev.target.closest("[data-collab-thread]");
+  if (threadPillBtn) {
+    collabFilterThread = threadPillBtn.dataset.collabThread || "";
+    renderCollabThreads();
+    loadCollab(true);
     return;
   }
 
@@ -2119,6 +3065,123 @@ document.addEventListener("click", async (ev) => {
     if (act === "cp-diff") { await openCheckpointDiff(actEl.dataset.id); return; }
     if (act === "cp-restore") { await triggerCheckpointRestore(actEl.dataset.id); return; }
     if (act === "diff-trigger-restore" && activeDiffCpId) { await triggerCheckpointRestore(activeDiffCpId); return; }
+
+    // OAuth Grant Alias & Single-Grant Revoke
+    if (act === "grant-alias") {
+      openGrantAliasDialog(actEl.dataset.familyId, actEl.dataset.alias, actEl.dataset.clientName);
+      return;
+    }
+    if (act === "save-grant-alias") {
+      await saveGrantAlias();
+      return;
+    }
+    if (act === "grant-revoke") {
+      const fid = actEl.dataset.familyId;
+      const lbl = actEl.dataset.label || fid || "client";
+      openConfirm(L.grantRevokeTitle(lbl), L.grantRevokeDesc, L.grantRevokeBtn, async () => {
+        const res = await apiPost("/_local/api/oauth/grants/" + encodeURIComponent(fid) + "/revoke", {});
+        showToast(L.toastGrantRevoked(res.revoked ?? 0));
+        refresh(false);
+      });
+      return;
+    }
+
+    // Built-in Memory & Collab Board Actions
+    if (act === "toggle-builtin-memory" || act === "disable-builtin-memory" || act === "enable-builtin-memory") {
+      const next = act === "disable-builtin-memory"
+        ? false
+        : (act === "enable-builtin-memory" ? true : !isBuiltinMemoryEnabled(latestData));
+      await apiPost("/_local/api/config", { builtin_memory_enabled: next });
+      showToast(next ? L.toastMemEnabledOn : L.toastMemEnabledOff);
+      memStale = true;
+      collabStale = true;
+      await refresh(false);
+      return;
+    }
+    if (act === "refresh-memory-view") {
+      memStale = true;
+      collabStale = true;
+      await refresh(true);
+      return;
+    }
+    if (act === "open-memory-add") {
+      openMemoryDialog("create", {});
+      return;
+    }
+    if (act === "save-memory-dialog") {
+      await saveMemoryDialog();
+      return;
+    }
+    if (act === "mem-export") {
+      await exportMemoryMarkdown();
+      return;
+    }
+    if (act === "mem-toggle-pin") {
+      const id = actEl.dataset.id;
+      const pinned = actEl.dataset.next === "true";
+      await apiPost("/_local/api/memory/" + encodeURIComponent(id) + "/pin", { pinned });
+      showToast(pinned ? L.toastMemPinned : L.toastMemUnpinned);
+      await Promise.all([loadMemory(false), refresh(false)]);
+      return;
+    }
+    if (act === "mem-promote") {
+      const id = actEl.dataset.id;
+      await apiPost("/_local/api/memory/" + encodeURIComponent(id) + "/promote", { pinned: true });
+      showToast(L.toastMemPromoted);
+      await Promise.all([loadMemory(false), refresh(false)]);
+      return;
+    }
+    if (act === "mem-edit") {
+      const id = actEl.dataset.id;
+      const item = memItems.find(it => String(it.id || "") === String(id));
+      if (item) openMemoryDialog("edit", item);
+      return;
+    }
+    if (act === "mem-delete") {
+      const id = actEl.dataset.id;
+      const item = memItems.find(it => String(it.id || "") === String(id));
+      const title = (item && item.title) || id;
+      openConfirm(L.memDelConfirmTitle(title), L.memDelConfirmDesc, L.memDeleteBtn, async () => {
+        await apiDelete("/_local/api/memory/" + encodeURIComponent(id));
+        showToast(L.toastMemDeleted);
+        await Promise.all([loadMemory(false), refresh(false)]);
+      });
+      return;
+    }
+    if (act === "lease-release") {
+      const lid = actEl.dataset.leaseId;
+      const pkey = actEl.dataset.pathKey || lid;
+      const owner = actEl.dataset.owner || "";
+      openConfirm(L.collabLeaseReleaseTitle(pkey), L.collabLeaseReleaseDesc(pkey, owner), L.collabLeaseReleaseBtn, async () => {
+        await apiPost("/_local/api/collab/leases/" + encodeURIComponent(lid) + "/release", {});
+        showToast(L.toastLeaseReleased);
+        await Promise.all([loadCollab(false), refresh(false)]);
+      });
+      return;
+    }
+    if (act === "collab-promote") {
+      const seq = Number(actEl.dataset.seq) || 0;
+      const post = collabPosts.find(p => Number(p.seq) === seq);
+      if (!post) return;
+      const bodyStr = String(post.body || "").trim();
+      const firstLine = bodyStr.split(/\r?\n/)[0].slice(0, 72);
+      const suggestedKind = (post.kind === "directive") ? "rule" : ((post.kind === "finding") ? "fact" : "decision");
+      openMemoryDialog("promote", {
+        seq,
+        scope: post.scope || "global",
+        kind: suggestedKind,
+        title: firstLine || ("Post #" + seq),
+        summary: "",
+        content: bodyStr,
+        pinned: true
+      });
+      return;
+    }
+    if (act === "copy-handoff-prompt") {
+      await copyText(buildHandoffPrompt());
+      showToast(L.toastHandoffCopied);
+      return;
+    }
   } catch (e) {
     if (act === "complete-onboarding") setDlgErr("ob-err", e.message);
     else showToast(L.toastErr(e.message));
@@ -2134,6 +3197,69 @@ document.getElementById("fp-path-input").addEventListener("keydown", (ev) => {
     loadFolderPath(ev.target.value.trim());
   }
 });
+
+const gaAliasInput = document.getElementById("ga-alias-input");
+if (gaAliasInput) {
+  gaAliasInput.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") {
+      ev.preventDefault();
+      saveGrantAlias();
+    }
+  });
+}
+
+const memSearchInput = document.getElementById("mem-search");
+if (memSearchInput) {
+  memSearchInput.addEventListener("input", () => {
+    clearTimeout(memSearchTimer);
+    memSearchTimer = setTimeout(() => { loadMemory(false); }, 250);
+  });
+}
+["mem-filter-scope", "mem-filter-kind", "mem-filter-pinned"].forEach(id => {
+  const el = document.getElementById(id);
+  if (el) el.addEventListener("change", () => { loadMemory(false); });
+});
+
+const collabFilterKindEl = document.getElementById("collab-filter-kind");
+if (collabFilterKindEl) {
+  collabFilterKindEl.addEventListener("change", () => { loadCollab(false); });
+}
+
+// Preserve Human Overseer quick-post draft across refreshes
+const collabForm = document.getElementById("collab-post-form");
+if (collabForm) {
+  const syncBoardDraft = () => {
+    const s = document.getElementById("collab-post-scope");
+    const t = document.getElementById("collab-post-thread");
+    const k = document.getElementById("collab-post-kind");
+    const to = document.getElementById("collab-post-to");
+    const b = document.getElementById("collab-post-body");
+    if (s) boardDraft.scope = s.value;
+    if (t) boardDraft.thread_id = t.value;
+    if (k) boardDraft.kind = k.value;
+    if (to) boardDraft.to_author = to.value;
+    if (b) boardDraft.body = b.value;
+  };
+  collabForm.addEventListener("input", syncBoardDraft);
+  collabForm.addEventListener("change", syncBoardDraft);
+  collabForm.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    try {
+      await submitCollabPost();
+    } catch (e) {
+      showToast(tr().toastErr(e.message));
+    }
+  });
+  const bodyTa = document.getElementById("collab-post-body");
+  if (bodyTa) {
+    bodyTa.addEventListener("keydown", (ev) => {
+      if ((ev.ctrlKey || ev.metaKey) && ev.key === "Enter") {
+        ev.preventDefault();
+        collabForm.requestSubmit();
+      }
+    });
+  }
+}
 
 document.addEventListener("input", (ev) => {
   const inp = ev.target.closest("[data-proc-input]");
@@ -2171,6 +3297,10 @@ document.addEventListener("toggle", (ev) => {
     if (el.open) addCappedSet(openAuditKeys, el.dataset.auditKey, MAX_OPEN_AUDIT);
     else openAuditKeys.delete(el.dataset.auditKey);
   }
+  if (el.dataset.memDetailId) {
+    if (el.open) addCappedSet(openMemIds, el.dataset.memDetailId, MAX_OPEN_MEM);
+    else openMemIds.delete(el.dataset.memDetailId);
+  }
 }, true);
 
 // Cross-tab Sync & Smart Visibility/Dialog-Aware Polling
@@ -2182,6 +3312,10 @@ window.addEventListener("storage", (ev) => {
     applyStaticLabels();
     if (latestData) render(latestData);
     renderHubPresets();
+    renderMemoryList();
+    renderCollabLeases();
+    renderCollabThreads();
+    renderCollabPosts();
   }
 });
 
@@ -2195,11 +3329,16 @@ wireAllDialogs();
 applyTheme(document.documentElement.dataset.theme || "light", false);
 applyStaticLabels();
 syncVisibleView();
+syncMemorySubTabUI();
 refresh(false);
 if (currentView === "hub") {
   loadHubPresets(false);
 }
+if (currentView === "memory") {
+  ensureMemoryViewLoaded();
+}
 setInterval(() => {
   if (document.hidden || document.querySelector("dialog[open]")) return;
+  tickLeaseCountdowns();
   refresh(false);
 }, 2000);

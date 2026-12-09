@@ -633,9 +633,9 @@ def _check_mcp_and_oauth(base: str, api_token: str, workspace_root: Path) -> tup
         "files_read", "files_read_batch", "files_read_image",
         "files_patch", "files_write", "files_move", "files_delete",
         "local_http_check", "exec_tool", "job_submit", "job_status", "job_list", "job_cancel",
-        "checkpoints_manage", "shell_exec", "proc_manage",
+        "checkpoints_manage", "memory_manage", "collab_board", "shell_exec", "proc_manage",
     }
-    if st_l != 200 or len(tools) != 22 or not required_power_tools.issubset(tool_names):
+    if st_l != 200 or len(tools) != 24 or not required_power_tools.issubset(tool_names):
         return False, f"tools_list={st_l} count={len(tools)} names={sorted(tool_names)}"
 
     # Power default: shell_exec works with env isolation & redaction, cwd escape still blocked
@@ -1027,7 +1027,7 @@ def _check_mcp_and_oauth(base: str, api_token: str, workspace_root: Path) -> tup
     if st_out_px != 404:
         return False, f"local_job_output_proxy_404={st_out_px}"
 
-    return True, f"401_15x_no429+meta+dcr+pkce+grace10s+22tools+power_shell+glob+outline+batch+fuzzy409+local_http_put_del+image+move_del+jail+job({jid})"
+    return True, f"401_15x_no429+meta+dcr+pkce+grace10s+24tools+power_shell+glob+outline+batch+fuzzy409+local_http_put_del+image+move_del+jail+job({jid})"
 
 
 def _check_v060_core_features(base: str, api_token: str, workspace_root: Path) -> tuple[bool, str]:
@@ -1244,7 +1244,7 @@ def _check_v060_core_features(base: str, api_token: str, workspace_root: Path) -
 
 
 def _check_local_dashboard_and_pause(base: str, api_token: str, workspace_root: Path, home_dir: Path) -> tuple[bool, str]:
-    """Verify loopback /ui, proxy 404, CSRF, pause 423, folder picker jail, live profile hot-reload (21->19->13->21), RO/RW @mounts, and stdio MCP Hub (direct+catalog+pause)."""
+    """Verify loopback /ui, proxy 404, CSRF, pause 423, folder picker jail, live profile hot-reload (24->22->15->24), RO/RW @mounts, and stdio MCP Hub (direct+catalog+pause)."""
     st_ui, _, html_ui = _http_raw(base, "GET", "/ui")
     if st_ui != 200 or "GemBridge Local Console" not in html_ui or api_token in html_ui:
         return False, f"ui_local={st_ui}"
@@ -1257,7 +1257,7 @@ def _check_local_dashboard_and_pause(base: str, api_token: str, workspace_root: 
 
     st_ov, _, raw_ov = _http_raw(base, "GET", "/_local/api/overview")
     ov_obj = json.loads(raw_ov) if st_ov == 200 else {}
-    if st_ov != 200 or api_token in raw_ov or ov_obj.get("mcp_tools_count") != 22 or ov_obj.get("security_profile") != "power":
+    if st_ov != 200 or api_token in raw_ov or ov_obj.get("mcp_tools_count") != 24 or ov_obj.get("security_profile") != "power":
         return False, f"ui_overview={st_ov} {raw_ov[:180]}"
 
     m_csrf = re.search(r'const UI_CSRF = "([^"]+)"', html_ui)
@@ -1326,27 +1326,27 @@ def _check_local_dashboard_and_pause(base: str, api_token: str, workspace_root: 
     finally:
         (workspace_root / probe_f).unlink(missing_ok=True)
 
-    # Live hot-reload config switching: Power (22) -> Standard (20) -> Read-Only (13) -> Power (22)
+    # Live hot-reload config switching: Power (24) -> Standard (22) -> Read-Only (15) -> Power (24)
     try:
         st_c_std, _ = _ui_post("/_local/api/config", {"security_profile": "standard"})
         _, tl_std = _mcp({"jsonrpc": "2.0", "id": 801, "method": "tools/list", "params": {}})
         std_tools = len((tl_std.get("result") or {}).get("tools") or [])
         st_sh_std, _, _ = _req(base, api_token, "POST", "/v1/shell", {"command": "echo no"})
         st_ag_std, _, _ = _req(base, api_token, "POST", "/v1/files/write", {"path": "AGENTS.md", "content": "x", "overwrite": True})
-        if st_c_std != 200 or std_tools != 20 or st_sh_std != 403 or st_ag_std != 403:
+        if st_c_std != 200 or std_tools != 22 or st_sh_std != 403 or st_ag_std != 403:
             return False, f"hot_std cfg={st_c_std} tools={std_tools} sh={st_sh_std} agents={st_ag_std}"
 
         st_c_ro, _ = _ui_post("/_local/api/config", {"security_profile": "readonly"})
         _, tl_ro = _mcp({"jsonrpc": "2.0", "id": 802, "method": "tools/list", "params": {}})
         ro_tools = len((tl_ro.get("result") or {}).get("tools") or [])
         st_w_ro, _, _ = _req(base, api_token, "POST", "/v1/files/write", {"path": "_ro_no.txt", "content": "x"})
-        if st_c_ro != 200 or ro_tools != 13 or st_w_ro != 403:
+        if st_c_ro != 200 or ro_tools != 15 or st_w_ro != 403:
             return False, f"hot_ro cfg={st_c_ro} tools={ro_tools} w={st_w_ro}"
 
         st_c_pow, _ = _ui_post("/_local/api/config", {"security_profile": "power"})
         _, tl_pow = _mcp({"jsonrpc": "2.0", "id": 803, "method": "tools/list", "params": {}})
         pow_tools = len((tl_pow.get("result") or {}).get("tools") or [])
-        if st_c_pow != 200 or pow_tools != 22:
+        if st_c_pow != 200 or pow_tools != 24:
             return False, f"hot_pow cfg={st_c_pow} tools={pow_tools}"
     finally:
         _ui_post("/_local/api/config", {"security_profile": "power"})
@@ -1475,13 +1475,13 @@ def _check_local_dashboard_and_pause(base: str, api_token: str, workspace_root: 
 
             st_hd, _ = _ui_post("/_local/api/hub/mockhub/delete", {})
             _, tl_post = _mcp({"jsonrpc": "2.0", "id": 857, "method": "tools/list", "params": {}})
-            if st_hd != 200 or len((tl_post.get("result") or {}).get("tools") or []) != 22:
+            if st_hd != 200 or len((tl_post.get("result") or {}).get("tools") or []) != 24:
                 return False, f"hub_delete={st_hd} tools={len((tl_post.get('result') or {}).get('tools') or [])}"
         finally:
             _ui_post("/_local/api/pause", {"paused": False})
             _ui_post("/_local/api/hub/mockhub/delete", {})
 
-    return True, "local_200+proxy_404+csrf_403+fp_jail+pause_423+hot_22_20_13_22+ro_rw_mount+hub_direct_catalog_pause"
+    return True, "local_200+proxy_404+csrf_403+fp_jail+pause_423+hot_24_22_15_24+ro_rw_mount+hub_direct_catalog_pause"
 
 
 def _check_readonly_and_extra_roots(workspace_root: Path) -> tuple[bool, str]:
@@ -1592,10 +1592,10 @@ def _check_readonly_and_extra_roots(workspace_root: Path) -> tuple[bool, str]:
                 headers={"Content-Type": "application/json", "Authorization": f"Bearer {tok}"},
             )
             tnames = {t.get("name") for t in json.loads(raw_tl).get("result", {}).get("tools", [])}
-            if st_tl != 200 or len(tnames) != 13 or "files_search_batch" not in tnames or bool(tnames & {"files_write", "files_patch", "files_delete", "shell_exec", "job_submit", "desktop_handoff"}):
+            if st_tl != 200 or len(tnames) != 15 or not {"files_search_batch", "memory_manage", "collab_board"}.issubset(tnames) or bool(tnames & {"files_write", "files_patch", "files_delete", "shell_exec", "job_submit", "desktop_handoff"}):
                 return False, f"ro_mcp_tools={len(tnames)} {sorted(tnames)}"
 
-            return True, "ro_spec+403_writes+git_status_200+13_ro_tools+extra_mount_docs_jailed"
+            return True, "ro_spec+403_writes+git_status_200+15_ro_tools+extra_mount_docs_jailed"
         finally:
             if proc is not None:
                 if os.name == "nt":
@@ -1610,7 +1610,7 @@ def _check_readonly_and_extra_roots(workspace_root: Path) -> tuple[bool, str]:
 
 
 def _check_standard_mode(workspace_root: Path) -> tuple[bool, str]:
-    """Verify explicit TASK_GATEWAY_SECURITY_PROFILE=standard (19 tools, shell 403, AGENTS.md protected 403, git push 403)."""
+    """Verify explicit TASK_GATEWAY_SECURITY_PROFILE=standard (22 tools, shell 403, AGENTS.md protected 403, git push 403)."""
     with tempfile.TemporaryDirectory(prefix="lagk_std_mode_") as td:
         home = Path(td) / "home"
         (home / "state").mkdir(parents=True, exist_ok=True)
@@ -1684,14 +1684,16 @@ def _check_standard_mode(workspace_root: Path) -> tuple[bool, str]:
                 or st_ag != 403
                 or st_gp != 403
                 or st_tl != 200
-                or len(tnames) != 20
+                or len(tnames) != 22
                 or "files_search_batch" not in tnames
                 or "checkpoints_manage" not in tnames
+                or "memory_manage" not in tnames
+                or "collab_board" not in tnames
                 or "shell_exec" in tnames
                 or "proc_manage" in tnames
             ):
                 return False, f"std spec={spec_b.get('security_profile')} sh={st_sh} jsh={st_jsh} ag={st_ag} push={st_gp} tools={len(tnames)}"
-            return True, "standard_20_tools+shell_403+agents_403+git_push_403"
+            return True, "standard_22_tools+shell_403+agents_403+git_push_403"
         finally:
             if proc is not None:
                 if os.name == "nt":
@@ -1892,7 +1894,7 @@ def _check_opt_in_shell_mode(workspace_root: Path) -> tuple[bool, str]:
             tools = b_l.get("result", {}).get("tools", [])
             tmap = {t.get("name"): t for t in tools}
             job_enum = ((tmap.get("job_submit") or {}).get("inputSchema") or {}).get("properties", {}).get("tool", {}).get("enum", [])
-            if st_l != 200 or len(tools) != 22 or "files_search_batch" not in tmap or "checkpoints_manage" not in tmap or "shell_exec" not in tmap or "proc_manage" not in tmap or "shell" not in job_enum:
+            if st_l != 200 or len(tools) != 24 or not {"files_search_batch", "checkpoints_manage", "memory_manage", "collab_board", "shell_exec", "proc_manage"}.issubset(tmap) or "shell" not in job_enum:
                 return False, f"tools_list={st_l} count={len(tools)} job_enum={job_enum}"
 
             # Sync shell_exec + env isolation + secret redaction
@@ -1946,7 +1948,7 @@ def _check_opt_in_shell_mode(workspace_root: Path) -> tuple[bool, str]:
             if jobj.get("status") != "succeeded" or "LIVE_CHUNK_1" not in out_final or "LIVE_CHUNK_2" not in out_final or not saw_live_chunk:
                 return False, f"async_shell_status={jobj} saw_live_chunk={saw_live_chunk}"
 
-            return True, f"spec+consent+22tools+env_clean+redact+cwd_jail+live_stream({saw_live_chunk})+job({jid})"
+            return True, f"spec+consent+24tools+env_clean+redact+cwd_jail+live_stream({saw_live_chunk})+job({jid})"
         finally:
             if proc is not None:
                 if os.name == "nt":
@@ -2362,7 +2364,7 @@ def _check_wave2_e2e(
     if st_pair1 != 302 or st_pair2 != 401:
         return False, f"pairing_code_use first={st_pair1} second={st_pair2}"
 
-    # 11. Desktop Handoff 403 default -> toggle ON exposes desktop_handoff (23 tools) while clipboard_read stays 403 -> restore OFF (22 tools)
+    # 11. Desktop Handoff 403 default -> toggle ON exposes desktop_handoff (25 tools) while clipboard_read stays 403 -> restore OFF (24 tools)
     try:
         st_dh0, _, _ = _req(base, api_token, "POST", "/v1/desktop/handoff", {"action": "open_url", "url": "https://example.com"})
         st_dh_on, _ = _ui_post("/_local/api/config", {"allow_desktop_handoff": True, "allow_clipboard_read": False})
@@ -2376,11 +2378,11 @@ def _check_wave2_e2e(
             st_dh0 != 403
             or st_dh_on != 200
             or "desktop_handoff" not in dh_names
-            or len(dh_names) != 23
+            or len(dh_names) != 25
             or st_cr0 != 403
             or st_dh_off != 200
             or "desktop_handoff" in off_names
-            or len(off_names) != 22
+            or len(off_names) != 24
         ):
             return False, f"desktop_handoff dh0={st_dh0} on={st_dh_on} n_on={len(dh_names)} cr0={st_cr0} off={st_dh_off} n_off={len(off_names)}"
     finally:

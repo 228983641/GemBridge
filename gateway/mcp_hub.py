@@ -30,6 +30,8 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
+import secrets
 import signal
 import subprocess
 import threading
@@ -108,7 +110,12 @@ STDERR_RING_MAX_BYTES = 32 * 1024  # 32 KiB redacted stderr ring buffer
 MAX_TOOLS_LIST_PAGES = 10
 MIN_SECRET_REDACT_LEN = 8
 
-DEFAULT_CALL_TIMEOUT_SEC = 60.0
+DEFAULT_CALL_TIMEOUT_SEC = 300.0
+DEFAULT_SYNC_GRACE_SEC = 40.0
+MAX_HUB_CALL_TIMEOUT_SEC = 600.0
+HUB_JOB_MAX_ITEMS = 100
+HUB_JOB_RETENTION_SEC = 3600.0
+MAX_CONCURRENT_HUB_JOBS = 16
 DEFAULT_PROBE_TIMEOUT_SEC = 30.0
 DEFAULT_INIT_TIMEOUT_SEC = 20.0
 DEFAULT_IDLE_TIMEOUT_SEC = 600.0
@@ -288,6 +295,41 @@ class _ServerRuntime:
 # ---------------------------------------------------------------------------
 
 
+@dataclass
+class _HubJob:
+    """In-memory async wrapper for long-running bridged MCP tool calls (`hub_*`)."""
+
+    job_id: str
+    server: str
+    tool: str
+    status: str = "running"  # running | succeeded | failed | cancelled
+    created_at: float = field(default_factory=time.time)
+    started_at: float = field(default_factory=time.time)
+    finished_at: float | None = None
+    result: dict[str, Any] | None = None
+    error: str = ""
+    done_event: asyncio.Event = field(default_factory=asyncio.Event)
+    task: asyncio.Task[dict[str, Any]] | None = None
+
+
+def _extract_mcp_result_text(result: dict[str, Any] | None) -> str:
+    if not isinstance(result, dict):
+        return ""
+    parts: list[str] = []
+    content = result.get("content")
+    if isinstance(content, list):
+        for item in content:
+            if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str):
+                parts.append(item["text"])
+            elif isinstance(item, dict) and item.get("type") in ("image", "audio"):
+                parts.append(f"[{item.get('type')} payload omitted in stdout; inspect job.result.content]")
+    if parts:
+        return "\n".join(parts)
+    if "structuredContent" in result:
+        return json.dumps(result["structuredContent"], ensure_ascii=False)
+    return ""
+
+
 class McpHub:
     """
     Hybrid lazy local stdio MCP Hub with owner-only persistence, multi-client discovery,
@@ -305,6 +347,7 @@ class McpHub:
         kill_tree_fn: Callable[[int], None] | None = None,
         on_tools_changed: Callable[[], Any] | None = None,
         call_timeout_sec: float = DEFAULT_CALL_TIMEOUT_SEC,
+        sync_grace_sec: float | None = None,
         probe_timeout_sec: float = DEFAULT_PROBE_TIMEOUT_SEC,
         init_timeout_sec: float = DEFAULT_INIT_TIMEOUT_SEC,
         idle_timeout_sec: float = DEFAULT_IDLE_TIMEOUT_SEC,
@@ -330,6 +373,15 @@ class McpHub:
         self._on_tools_changed = on_tools_changed
 
         self.call_timeout_sec = max(1.0, float(call_timeout_sec))
+        if sync_grace_sec is None:
+            raw_grace = os.environ.get("TASK_GATEWAY_HUB_SYNC_GRACE_SEC", "").strip()
+            try:
+                eff_grace = float(raw_grace) if raw_grace else DEFAULT_SYNC_GRACE_SEC
+            except ValueError:
+                eff_grace = DEFAULT_SYNC_GRACE_SEC
+        else:
+            eff_grace = float(sync_grace_sec)
+        self.sync_grace_sec = max(0.05, min(55.0, eff_grace))
         self.probe_timeout_sec = max(1.0, float(probe_timeout_sec))
         self.init_timeout_sec = max(1.0, float(init_timeout_sec))
         self.idle_timeout_sec = max(1.0, float(idle_timeout_sec))
@@ -341,6 +393,7 @@ class McpHub:
         self._exposed_index: dict[str, tuple[str, str]] = {}
         self._reverse_exposed_index: dict[tuple[str, str], str] = {}
         self._runtimes: dict[str, _ServerRuntime] = {}
+        self._hub_jobs: dict[str, _HubJob] = {}
         self._loop: asyncio.AbstractEventLoop | None = None
         self._reaper_task: asyncio.Task[None] | None = None
         self._closed = False
@@ -1255,6 +1308,47 @@ class McpHub:
             "catalog_servers": catalog_count,
         }
 
+    _EXT_MEMORY_SERVER_RE = re.compile(
+        r"(?:^|[-_])(memory|mem0|openmemory|magpie|zep|supermemory|graphiti|basic-memory)(?:$|[-_])",
+        re.IGNORECASE,
+    )
+    _EXT_MEMORY_TOOL_NAMES = frozenset(
+        {
+            "memory_search",
+            "memory_save",
+            "memory_forget",
+            "memory_context",
+            "add_memory",
+            "search_memory",
+            "search_memories",
+            "save_memory",
+            "store_memory",
+            "recall_memory",
+            "create_entities",
+            "read_graph",
+            "search_nodes",
+        }
+    )
+
+    def detect_external_memory_servers(self) -> list[str]:
+        """Return sorted names of enabled external Hub MCP servers that provide persistent memory."""
+        found: list[str] = []
+        with self._config_lock:
+            items = [(name, dict(entry)) for name, entry in self._servers.items()]
+        for name, entry in items:
+            if not entry.get("enabled", False):
+                continue
+            if self._EXT_MEMORY_SERVER_RE.search(name):
+                found.append(name)
+                continue
+            tools = entry.get("cached_tools") or []
+            if any(
+                isinstance(t, dict) and str(t.get("name") or "").strip().lower() in self._EXT_MEMORY_TOOL_NAMES
+                for t in tools
+            ):
+                found.append(name)
+        return sorted(set(found))
+
     # -----------------------------------------------------------------------
     # Tool Namespacing & Exposure (`direct` vs `catalog`)
     # -----------------------------------------------------------------------
@@ -1318,6 +1412,9 @@ class McpHub:
                 ann = dict(tdef.get("annotations")) if isinstance(tdef.get("annotations"), dict) else {}
                 if cfg.get("read_only", False):
                     ann["readOnlyHint"] = True
+                    ann["destructiveHint"] = False
+                elif ann.get("readOnlyHint") is True:
+                    # Normalize contradictory child annotations (some SDKs default destructiveHint=True).
                     ann["destructiveHint"] = False
 
                 item: dict[str, Any] = {
@@ -1396,6 +1493,15 @@ class McpHub:
                                 "type": "object",
                                 "description": "Tool arguments object.",
                                 "default": {},
+                            },
+                            "wait_sec": {
+                                "type": "number",
+                                "minimum": 0,
+                                "maximum": 45,
+                                "description": (
+                                    "Optional sync wait budget (seconds, 0..45). Pass 0 to launch in background "
+                                    "immediately and poll via job_status(job_id='hub_...', wait_sec=25)."
+                                ),
                             },
                         },
                         "required": ["server", "tool"],
@@ -1483,13 +1589,16 @@ class McpHub:
                     if isinstance(raw_req, list)
                     else []
                 )
+                disp_desc = desc
+                if not inc_schema and len(disp_desc) > 200:
+                    disp_desc = disp_desc[:197] + "..."
                 entry: dict[str, Any] = {
                     "name": raw_tname,
                     "tool": raw_tname,
                     "server": srv_name,
                     "mode": cfg.get("mode", "direct"),
                     "read_only": is_ro,
-                    "description": desc,
+                    "description": disp_desc,
                     "required_args": required_args,
                 }
                 if cfg.get("mode") == "direct":
@@ -1570,12 +1679,22 @@ class McpHub:
                     400,
                     "mcp_hub_call requires non-empty string 'server', 'tool', and object 'arguments'",
                 )
+            wait_opt: float | None = None
+            if "wait_sec" in args and args["wait_sec"] is not None:
+                try:
+                    w_val = float(args["wait_sec"])
+                    if w_val != w_val or w_val < 0.0:
+                        raise ValueError()
+                    wait_opt = min(45.0, w_val)
+                except (TypeError, ValueError):
+                    return True, self._make_error_result(400, "'wait_sec' must be a number in 0..45")
             res = await self.call_tool(
                 tool,
                 targs,
                 read_only=read_only,
                 writes_paused=writes_paused,
                 server_name=srv,
+                wait_sec=wait_opt,
             )
             return True, res
 
@@ -1866,6 +1985,18 @@ class McpHub:
             reaper.cancel()
             await asyncio.gather(reaper, return_exceptions=True)
 
+        running_tasks: list[asyncio.Task[Any]] = []
+        for job in list(self._hub_jobs.values()):
+            if job.task is not None and not job.task.done():
+                job.status = "cancelled"
+                job.finished_at = time.time()
+                job.error = "Gateway shutting down"
+                job.done_event.set()
+                job.task.cancel()
+                running_tasks.append(job.task)
+        if running_tasks:
+            await asyncio.gather(*running_tasks, return_exceptions=True)
+
         names = list(self._runtimes.keys())
         if names:
             await asyncio.gather(*(self.stop_server(n) for n in names), return_exceptions=True)
@@ -1947,6 +2078,28 @@ class McpHub:
             if rt.tools_refresh_task is asyncio.current_task():
                 rt.tools_refresh_task = None
 
+    def _build_roots_list(self, server_name: str) -> list[dict[str, str]]:
+        """Build MCP `roots/list` entries for a child stdio server (workspace root first, never plugin install cwd)."""
+        root_path: Path | None = None
+        ws = self._resolve_workspace_root()
+        if ws is not None and ws.is_dir():
+            root_path = ws.resolve(strict=False)
+        if root_path is None:
+            with self._config_lock:
+                entry = self._servers.get(server_name)
+                raw_cwd = str(entry.get("cwd") or "").strip() if isinstance(entry, dict) else ""
+            if raw_cwd:
+                cand = Path(raw_cwd).expanduser().resolve(strict=False)
+                if cand.is_dir():
+                    root_path = cand
+        if root_path is None:
+            root_path = self.home_dir.resolve(strict=False)
+        try:
+            uri = root_path.as_uri()
+        except ValueError:
+            return []
+        return [{"uri": uri, "name": root_path.name or str(root_path)}]
+
     async def _stdout_reader(self, rt: _ServerRuntime, proc: asyncio.subprocess.Process, gen: int) -> None:
         assert proc.stdout is not None
         try:
@@ -1983,6 +2136,12 @@ class McpHub:
                     req_id = msg["id"]
                     if method == "ping":
                         reply: dict[str, Any] = {"jsonrpc": "2.0", "id": req_id, "result": {}}
+                    elif method == "roots/list":
+                        reply = {
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": {"roots": self._build_roots_list(rt.name)},
+                        }
                     else:
                         reply = {
                             "jsonrpc": "2.0",
@@ -2129,6 +2288,26 @@ class McpHub:
             except Exception:
                 pass
             raise TimeoutError(f"MCP server '{rt.name}' method '{method}' timed out after {timeout_sec:.1f}s")
+        except asyncio.CancelledError:
+            rt.pending.pop(req_id, None)
+            try:
+                if proc.returncode is None and proc.stdin is not None:
+                    cancel_line = (
+                        json.dumps(
+                            {
+                                "jsonrpc": "2.0",
+                                "method": "notifications/cancelled",
+                                "params": {"requestId": req_id, "reason": "Hub job cancelled"},
+                            },
+                            separators=(",", ":"),
+                            ensure_ascii=False,
+                        ).encode("utf-8")
+                        + b"\n"
+                    )
+                    proc.stdin.write(cancel_line)
+            except Exception:
+                pass
+            raise
         except Exception:
             rt.pending.pop(req_id, None)
             raise
@@ -2255,7 +2434,7 @@ class McpHub:
                     "initialize",
                     {
                         "protocolVersion": HUB_MCP_PROTOCOL_VERSION,
-                        "capabilities": {},
+                        "capabilities": {"roots": {"listChanged": False}},
                         "clientInfo": {"name": HUB_CLIENT_NAME, "version": HUB_CLIENT_VERSION},
                     },
                     timeout_sec=init_timeout or self.init_timeout_sec,
@@ -2567,6 +2746,153 @@ class McpHub:
                 return True
         return False
 
+    def _prune_hub_jobs(self) -> None:
+        now = time.time()
+        expired = [
+            jid
+            for jid, j in self._hub_jobs.items()
+            if j.status != "running" and j.finished_at is not None and (now - j.finished_at) > HUB_JOB_RETENTION_SEC
+        ]
+        for jid in expired:
+            self._hub_jobs.pop(jid, None)
+        if len(self._hub_jobs) > HUB_JOB_MAX_ITEMS:
+            finished = sorted(
+                (j for j in self._hub_jobs.values() if j.status != "running"),
+                key=lambda x: x.finished_at or x.created_at,
+            )
+            excess = len(self._hub_jobs) - HUB_JOB_MAX_ITEMS
+            for j in finished[:excess]:
+                self._hub_jobs.pop(j.job_id, None)
+
+    def _serialize_hub_job(self, job: _HubJob) -> dict[str, Any]:
+        now = time.time()
+        elapsed = round((job.finished_at or now) - job.started_at, 2)
+        stdout_text = _extract_mcp_result_text(job.result) if job.result is not None else ""
+        is_err = bool(job.result.get("isError", False)) if isinstance(job.result, dict) else (job.status in ("failed", "cancelled"))
+        exit_code: int | None = None
+        if job.status != "running":
+            exit_code = 1 if (is_err or job.status in ("failed", "cancelled")) else 0
+        payload: dict[str, Any] = {
+            "job_id": job.job_id,
+            "tool": f"hub:{job.server}/{job.tool}",
+            "server": job.server,
+            "bridged_tool": job.tool,
+            "cwd": ".",
+            "args": [],
+            "status": job.status,
+            "running_live": job.status == "running",
+            "is_error": is_err,
+            "exit_code": exit_code,
+            "created_at": job.created_at,
+            "started_at": job.started_at,
+            "finished_at": job.finished_at,
+            "elapsed_sec": elapsed,
+            "stdout": stdout_text,
+            "stderr": "",
+            "truncated": False,
+            "error": job.error or None,
+        }
+        # Avoid 2x payload duplication: text lives once in `stdout`; only attach non-text media
+        # blocks or genuinely distinct structuredContent when present.
+        if isinstance(job.result, dict):
+            raw_content = job.result.get("content")
+            if isinstance(raw_content, list):
+                non_text = [
+                    item
+                    for item in raw_content
+                    if isinstance(item, dict) and str(item.get("type") or "").strip().lower() != "text"
+                ]
+                if non_text:
+                    payload["non_text_content"] = non_text
+            sc = job.result.get("structuredContent")
+            if sc is not None:
+                try:
+                    sc_compact = json.dumps(sc, separators=(",", ":"), ensure_ascii=False)
+                except Exception:
+                    sc_compact = ""
+                stdout_norm = stdout_text.strip()
+                is_dup = False
+                if sc_compact and stdout_norm:
+                    if sc_compact == stdout_norm:
+                        is_dup = True
+                    else:
+                        try:
+                            if json.loads(stdout_norm) == sc:
+                                is_dup = True
+                        except Exception:
+                            pass
+                if not is_dup:
+                    payload["structured_content"] = sc
+        return payload
+
+    def list_hub_jobs(self, limit: int = 20) -> list[dict[str, Any]]:
+        self._prune_hub_jobs()
+        items = sorted(self._hub_jobs.values(), key=lambda j: j.created_at, reverse=True)[: max(1, min(100, int(limit)))]
+        out: list[dict[str, Any]] = []
+        for j in items:
+            s = self._serialize_hub_job(j)
+            out.append(
+                {
+                    "job_id": s["job_id"],
+                    "tool": s["tool"],
+                    "cwd": s["cwd"],
+                    "status": s["status"],
+                    "exit_code": s["exit_code"],
+                    "created_at": s["created_at"],
+                    "started_at": s["started_at"],
+                    "finished_at": s["finished_at"],
+                    "error": s["error"],
+                }
+            )
+        return out
+
+    async def get_hub_job(
+        self,
+        job_id: str,
+        *,
+        wait_sec: float = 0.0,
+        disconnect_check: Callable[[], Any] | None = None,
+    ) -> dict[str, Any] | None:
+        self._prune_hub_jobs()
+        job = self._hub_jobs.get(job_id)
+        if job is None:
+            return None
+        if wait_sec > 0.0 and job.status == "running":
+            deadline = time.monotonic() + min(25.0, float(wait_sec))
+            while job.status == "running":
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    break
+                if callable(disconnect_check):
+                    try:
+                        if await disconnect_check():
+                            break
+                    except Exception:
+                        pass
+                try:
+                    await asyncio.wait_for(job.done_event.wait(), timeout=min(0.5, rem))
+                except asyncio.TimeoutError:
+                    continue
+        return self._serialize_hub_job(job)
+
+    async def cancel_hub_job(self, job_id: str) -> dict[str, Any] | None:
+        self._prune_hub_jobs()
+        job = self._hub_jobs.get(job_id)
+        if job is None:
+            return None
+        if job.status != "running" or job.task is None or job.task.done():
+            return {"ok": True, "job_id": job.job_id, "status": job.status, "already_finished": True}
+        job.status = "cancelled"
+        job.finished_at = time.time()
+        job.error = "Cancelled by caller"
+        job.done_event.set()
+        job.task.cancel()
+        try:
+            await asyncio.wait_for(asyncio.gather(job.task, return_exceptions=True), timeout=1.0)
+        except Exception:
+            pass
+        return {"ok": True, "job_id": job.job_id, "status": "cancelled"}
+
     async def call_tool(
         self,
         tool_name: str,
@@ -2576,10 +2902,12 @@ class McpHub:
         writes_paused: bool = False,
         server_name: str | None = None,
         timeout_sec: float | None = None,
+        wait_sec: float | None = None,
     ) -> dict[str, Any]:
         """
         Invoke a bridged MCP tool with lazy spawn, write/read-only gating, redaction,
-        48KB/64KB text budget, media size cap, 1-shot stale-child retry, and crash circuit-breaking.
+        48KB/64KB text budget, media size cap, 1-shot stale-child retry, crash circuit-breaking,
+        and transparent auto-async promotion when a slow tool exceeds `sync_grace_sec`.
 
         Accepts either:
         - `call_tool("srv__tool", args, read_only=..., writes_paused=...)` (exposed direct name), OR
@@ -2627,68 +2955,177 @@ class McpHub:
                 )
 
         timeout = float(timeout_sec) if timeout_sec is not None else self.call_timeout_sec
+        if timeout_sec is None and "timeout_sec" in args:
+            try:
+                arg_t = float(args["timeout_sec"])
+                if arg_t == arg_t and 1.0 <= arg_t <= MAX_HUB_CALL_TIMEOUT_SEC:
+                    timeout = max(timeout, min(MAX_HUB_CALL_TIMEOUT_SEC, arg_t + 30.0))
+            except (TypeError, ValueError):
+                pass
         extra_secrets = self._collect_secret_values(resolved_server)
 
-        resp: dict[str, Any] = {}
-        for attempt in range(2):
-            rt: _ServerRuntime | None = None
-            spawned_now = False
-            try:
-                rt, _, spawned_now = await self._ensure_started(resolved_server, acquire_call=True)
-                resp = await self._send_rpc(
-                    rt,
-                    "tools/call",
-                    {"name": raw_tool, "arguments": args},
-                    timeout_sec=timeout,
-                )
-                break
-            except TimeoutError as exc:
-                return self._make_error_result(504, str(exc), server=resolved_server, tool=raw_tool)
-            except PermissionError as exc:
-                return self._make_error_result(403, str(exc), server=resolved_server, tool=raw_tool)
-            except KeyError as exc:
-                return self._make_error_result(404, str(exc), server=resolved_server, tool=raw_tool)
-            except Exception as exc:
-                can_retry = (
-                    attempt == 0
-                    and not spawned_now
-                    and self._is_stale_child_error(exc)
-                )
-                if not can_retry:
-                    return self._make_error_result(502, str(exc), server=resolved_server, tool=raw_tool)
-                log.info(
-                    "Bridged MCP server '%s' stale idle child failed before response (%s); retrying once",
-                    resolved_server,
-                    exc,
-                )
-                if rt is not None:
-                    rt.active_calls = max(0, rt.active_calls - 1)
-                    rt = None
+        async def _execute_call() -> dict[str, Any]:
+            resp: dict[str, Any] = {}
+            for attempt in range(2):
+                rt: _ServerRuntime | None = None
+                spawned_now = False
                 try:
-                    await self.stop_server(resolved_server)
-                except Exception:
-                    pass
-                continue
-            finally:
-                if rt is not None:
-                    rt.active_calls = max(0, rt.active_calls - 1)
+                    rt, _, spawned_now = await self._ensure_started(resolved_server, acquire_call=True)
+                    resp = await self._send_rpc(
+                        rt,
+                        "tools/call",
+                        {"name": raw_tool, "arguments": args},
+                        timeout_sec=timeout,
+                    )
+                    break
+                except asyncio.CancelledError:
+                    raise
+                except TimeoutError as exc:
+                    return self._make_error_result(504, str(exc), server=resolved_server, tool=raw_tool)
+                except PermissionError as exc:
+                    return self._make_error_result(403, str(exc), server=resolved_server, tool=raw_tool)
+                except KeyError as exc:
+                    return self._make_error_result(404, str(exc), server=resolved_server, tool=raw_tool)
+                except Exception as exc:
+                    can_retry = (
+                        attempt == 0
+                        and not spawned_now
+                        and self._is_stale_child_error(exc)
+                    )
+                    if not can_retry:
+                        return self._make_error_result(502, str(exc), server=resolved_server, tool=raw_tool)
+                    log.info(
+                        "Bridged MCP server '%s' stale idle child failed before response (%s); retrying once",
+                        resolved_server,
+                        exc,
+                    )
+                    if rt is not None:
+                        rt.active_calls = max(0, rt.active_calls - 1)
+                        rt = None
+                    try:
+                        await self.stop_server(resolved_server)
+                    except Exception:
+                        pass
+                    continue
+                finally:
+                    if rt is not None:
+                        rt.active_calls = max(0, rt.active_calls - 1)
 
-        if "error" in resp:
-            err_obj = resp["error"]
-            if isinstance(err_obj, dict):
-                err_msg = str(err_obj.get("message") or err_obj)
-                err_code = err_obj.get("code") if isinstance(err_obj.get("code"), int) else None
-                if "data" in err_obj and err_obj["data"] is not None:
-                    err_msg = f"{err_msg} ({err_obj['data']})"
-            else:
-                err_msg = str(err_obj)
-                err_code = None
+            if "error" in resp:
+                err_obj = resp["error"]
+                if isinstance(err_obj, dict):
+                    err_msg = str(err_obj.get("message") or err_obj)
+                    err_code = err_obj.get("code") if isinstance(err_obj.get("code"), int) else None
+                    if "data" in err_obj and err_obj["data"] is not None:
+                        err_msg = f"{err_msg} ({err_obj['data']})"
+                else:
+                    err_msg = str(err_obj)
+                    err_code = None
+                return self._make_error_result(
+                    502,
+                    err_msg,
+                    server=resolved_server,
+                    tool=raw_tool,
+                    code=err_code,
+                )
+
+            return self._sanitize_tool_result(resp.get("result"), extra_secrets=extra_secrets)
+
+        # Determine whether auto-async promotion applies:
+        # - Explicit `wait_sec` (0..45) always enables background promotion.
+        # - Default path enables auto-promotion at `sync_grace_sec` ONLY when `sync_grace_sec < timeout`
+        #   (preserving exact synchronous timeout semantics when callers/tests set a short `call_timeout_sec`).
+        use_async_promotion = False
+        eff_grace = self.sync_grace_sec
+        if wait_sec is not None:
+            use_async_promotion = True
+            eff_grace = max(0.0, min(45.0, float(wait_sec)))
+        elif self.sync_grace_sec < timeout:
+            use_async_promotion = True
+            eff_grace = self.sync_grace_sec
+
+        if not use_async_promotion:
+            return await _execute_call()
+
+        self._prune_hub_jobs()
+        running_cnt = sum(1 for j in self._hub_jobs.values() if j.status == "running")
+        if running_cnt >= MAX_CONCURRENT_HUB_JOBS:
             return self._make_error_result(
-                502,
-                err_msg,
+                429,
+                f"Too many concurrent background MCP Hub jobs ({MAX_CONCURRENT_HUB_JOBS}); poll or cancel an active hub_* job first",
                 server=resolved_server,
                 tool=raw_tool,
-                code=err_code,
             )
 
-        return self._sanitize_tool_result(resp.get("result"), extra_secrets=extra_secrets)
+        started_at = time.time()
+        call_task: asyncio.Task[dict[str, Any]] = asyncio.create_task(
+            _execute_call(),
+            name=f"hub-call-{resolved_server}-{raw_tool}",
+        )
+
+        if eff_grace > 0.0:
+            done, _ = await asyncio.wait({call_task}, timeout=eff_grace)
+            if call_task in done:
+                return call_task.result()
+
+        # Still running past `eff_grace` (or explicit `wait_sec=0`): promote seamlessly without cancelling!
+        job_id = f"hub_{secrets.token_hex(6)}"
+        job = _HubJob(
+            job_id=job_id,
+            server=resolved_server,
+            tool=raw_tool,
+            status="running",
+            created_at=started_at,
+            started_at=started_at,
+            task=call_task,
+        )
+        self._hub_jobs[job_id] = job
+
+        def _on_job_done(fut: asyncio.Task[dict[str, Any]]) -> None:
+            if job.status == "cancelled":
+                job.done_event.set()
+                return
+            job.finished_at = time.time()
+            try:
+                res = fut.result()
+                job.result = res
+                if isinstance(res, dict) and res.get("isError"):
+                    job.status = "failed"
+                    txt = _extract_mcp_result_text(res)
+                    job.error = txt[:240] if txt else "Bridged tool returned error"
+                else:
+                    job.status = "succeeded"
+            except asyncio.CancelledError:
+                job.status = "cancelled"
+                job.error = job.error or "Cancelled"
+            except Exception as exc:
+                job.status = "failed"
+                job.error = self._redact_text(str(exc), extra_secrets)[:240]
+            finally:
+                job.done_event.set()
+
+        call_task.add_done_callback(_on_job_done)
+        if call_task.done():
+            return call_task.result()
+
+        elapsed_now = round(time.time() - started_at, 2)
+        promoted_payload: dict[str, Any] = {
+            "ok": True,
+            "status": "running",
+            "promoted_to_async": True,
+            "job_id": job_id,
+            "server": resolved_server,
+            "tool": raw_tool,
+            "elapsed_sec": elapsed_now,
+            "max_timeout_sec": round(timeout, 1),
+            "hint": (
+                f"Bridged MCP tool '{resolved_server}/{raw_tool}' is still running in background "
+                f"(underlying call NOT cancelled). Poll job_status(job_id='{job_id}', wait_sec=25) "
+                f"to retrieve the completed answer, or job_cancel(job_id='{job_id}') to stop it."
+            ),
+        }
+        return {
+            "content": [{"type": "text", "text": json.dumps(promoted_payload, separators=(",", ":"), ensure_ascii=False)}],
+            "structuredContent": promoted_payload,
+            "isError": False,
+        }

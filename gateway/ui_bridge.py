@@ -31,7 +31,7 @@ from . import local_ui
 from . import mcp_server
 from .context import GatewayContext
 from .exec_policy import _find_rg_exec
-from .file_ops import _get_shell_dialect, _spec_collect_hub
+from .file_ops import _checkpoint_target_paths, _get_shell_dialect, _spec_collect_hub
 from .jobs_store import _cancel_job_by_id, _db_exec, _ui_get_job_output
 from .security import (
     DENIED_DIR_NAMES,
@@ -106,6 +106,7 @@ def _ui_update_config(ctx: GatewayContext, payload: dict[str, Any]) -> dict[str,
         new_broad: bool | None = None
         new_desktop_handoff: bool | None = None
         new_clipboard_read: bool | None = None
+        new_builtin_memory: bool | None = None
         new_public_url: str | None = None
         new_token: str | None = None
         new_setup_req: bool | None = None
@@ -121,6 +122,10 @@ def _ui_update_config(ctx: GatewayContext, payload: dict[str, Any]) -> dict[str,
         if "allow_clipboard_read" in payload and payload["allow_clipboard_read"] is not None:
             new_clipboard_read = bool(payload["allow_clipboard_read"])
             env_updates["TASK_GATEWAY_ALLOW_CLIPBOARD_READ"] = "1" if new_clipboard_read else "0"
+
+        if "builtin_memory_enabled" in payload and payload["builtin_memory_enabled"] is not None:
+            new_builtin_memory = bool(payload["builtin_memory_enabled"])
+            env_updates["TASK_GATEWAY_BUILTIN_MEMORY"] = "1" if new_builtin_memory else "0"
 
         eff_broad = bool(snap.get("allow_broad_roots", False)) if new_broad is None else new_broad
 
@@ -243,6 +248,7 @@ def _ui_update_config(ctx: GatewayContext, payload: dict[str, Any]) -> dict[str,
             allow_broad_roots=new_broad,
             allow_desktop_handoff=new_desktop_handoff,
             allow_clipboard_read=new_clipboard_read,
+            builtin_memory_enabled=new_builtin_memory,
             public_url=new_public_url,
             setup_required=new_setup_req,
             api_token=new_token,
@@ -259,6 +265,7 @@ def _ui_update_config(ctx: GatewayContext, payload: dict[str, Any]) -> dict[str,
             "allow_broad_roots": updated_snap["allow_broad_roots"],
             "allow_desktop_handoff": updated_snap["allow_desktop_handoff"],
             "allow_clipboard_read": updated_snap["allow_clipboard_read"],
+            "builtin_memory_enabled": updated_snap["builtin_memory_enabled"],
             "workspace_root": str(updated_snap["workspace_root"]),
             "extra_mounts": [
                 {"alias": m["alias"], "path": str(m["path"]), "mode": m["mode"]}
@@ -307,6 +314,10 @@ def _ui_diff_checkpoint(ctx: GatewayContext, cp_id: str) -> dict[str, Any]:
 
 def _ui_restore_checkpoint(ctx: GatewayContext, cp_id: str) -> dict[str, Any]:
     try:
+        targets = _checkpoint_target_paths(ctx, cp_id)
+        if targets:
+            with ctx.acquire_path_locks(targets):
+                return ctx.checkpoints.restore_checkpoint(cp_id)
         return ctx.checkpoints.restore_checkpoint(cp_id)
     except FileNotFoundError as exc:
         return {"ok": False, "error": str(exc), "status_code": 404}
@@ -463,17 +474,33 @@ def _build_local_ui_overview(ctx: GatewayContext) -> dict[str, Any]:
 
     eff_desktop = bool(snap.get("allow_desktop_handoff", False)) and not eff_ro
     eff_clip_read = bool(snap.get("allow_clipboard_read", False)) and eff_desktop
+    eff_builtin_memory = bool(snap.get("builtin_memory_enabled", True))
     try:
         native_cnt = len(
             mcp_server.list_effective_tool_names(
                 allow_shell=eff_shell,
                 read_only=eff_ro,
                 allow_desktop_handoff=eff_desktop,
+                builtin_memory=eff_builtin_memory,
             )
         )
     except TypeError:
         native_cnt = len(mcp_server.list_effective_tool_names(allow_shell=eff_shell, read_only=eff_ro))
     bridged_cnt = len(ctx.mcp_hub.list_exposed_tools(read_only=eff_ro))
+    mem_st = ctx.memory.stats() if ctx.memory is not None else {}
+    col_st = ctx.collab.stats() if ctx.collab is not None else {}
+    ext_mem_servers = _detect_external_memory_servers(ctx)
+    memory_summary = {
+        "enabled": eff_builtin_memory,
+        "total": int(mem_st.get("active_count", 0)),
+        "pinned_count": int(mem_st.get("pinned_count", 0)),
+        "board_max_seq": int(col_st.get("max_seq", 0)),
+        "active_leases": int(col_st.get("active_leases", 0)),
+        "threads_count": int(col_st.get("threads_count", 0)),
+        "external_memory_servers": ext_mem_servers,
+    }
+    oauth_summary = ctx.oauth_store.list_clients_summary()
+    oauth_grants = ctx.oauth_store.list_grants() if hasattr(ctx.oauth_store, "list_grants") else []
 
     return {
         "ok": True,
@@ -494,11 +521,14 @@ def _build_local_ui_overview(ctx: GatewayContext) -> dict[str, Any]:
         "allow_clipboard_read": bool(snap.get("allow_clipboard_read", False)),
         "desktop_handoff_enabled": eff_desktop,
         "clipboard_read_enabled": eff_clip_read,
+        "builtin_memory_enabled": eff_builtin_memory,
+        "memory_summary": memory_summary,
         "mcp_tools_count": native_cnt + bridged_cnt,
         "mcp_hub": hub_ui,
         "procs": ctx.procs.list_procs(),
         "checkpoints": cps_ui,
-        "oauth": ctx.oauth_store.list_clients_summary(),
+        "oauth": oauth_summary,
+        "oauth_grants": oauth_grants,
         "jobs": jobs,
         "audit": _read_recent_audit_events(ctx, 40),
     }
@@ -522,6 +552,18 @@ def _detect_desktop_clis_cached() -> list[str]:
             _DESKTOP_CLIS_CACHE.clear()
         _DESKTOP_CLIS_CACHE[path_env] = (time.monotonic(), list(found))
     return found
+
+
+def _detect_external_memory_servers(ctx: GatewayContext) -> list[str]:
+    fn = getattr(ctx.mcp_hub, "detect_external_memory_servers", None)
+    if callable(fn):
+        try:
+            res = fn()
+            if isinstance(res, list):
+                return [str(x).strip() for x in res if str(x).strip()]
+        except Exception:
+            pass
+    return []
 
 
 def _get_mcp_runtime_state(ctx: GatewayContext) -> dict[str, Any]:
@@ -549,10 +591,13 @@ def _get_mcp_runtime_state(ctx: GatewayContext) -> dict[str, Any]:
         "writes_paused": ctx.is_writes_paused(),
         "allow_desktop_handoff": eff_desktop,
         "allow_clipboard_read": eff_clip_read,
+        "builtin_memory_enabled": bool(snap.get("builtin_memory_enabled", True)),
+        "external_memory_servers": _detect_external_memory_servers(ctx),
         "desktop_clis": desktop_clis,
         "is_broad_workspace": cfg.is_broad_root_dir(snap["workspace_root"]),
         "mount_aliases": mount_aliases,
         "hub_summary": hub_summary,
+        "handoff_beacon": ctx.collab.get_hot_handoff_beacon(max_age_hours=24.0),
         "shell_dialect": _get_shell_dialect(ctx),
         "os": sys.platform,
         "allowed_tools": allowed,
@@ -693,26 +738,41 @@ def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
         if blocked is not None:
             return blocked
         ttl_sec = 120
+        alias = ""
         raw_body = await request.body()
         if raw_body and raw_body.strip():
             try:
                 body = json.loads(raw_body.decode("utf-8"))
-                if isinstance(body, dict) and "ttl_sec" in body and body["ttl_sec"] is not None:
+                if not isinstance(body, dict):
+                    return JSONResponse({"ok": False, "error": "JSON body must be an object"}, status_code=400, headers=_LOCAL_NO_STORE)
+                if "ttl_sec" in body and body["ttl_sec"] is not None:
                     ttl_sec = max(30, min(300, int(body["ttl_sec"])))
+                if "alias" in body and body["alias"] is not None:
+                    alias = str(body["alias"]).strip()
             except Exception:
                 return JSONResponse({"ok": False, "error": "Invalid JSON body"}, status_code=400, headers=_LOCAL_NO_STORE)
         try:
-            res = await asyncio.to_thread(ctx.oauth_store.create_pairing_code, ttl_sec=ttl_sec)
+            res = await asyncio.to_thread(ctx.oauth_store.create_pairing_code, ttl_sec=ttl_sec, alias=alias)
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=400, headers=_LOCAL_NO_STORE)
         except Exception as exc:
             return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=500, headers=_LOCAL_NO_STORE)
         mcp_url = _compute_live_mcp_url(ctx)
-        audit_event(ctx, "127.0.0.1", "POST", "/_local/api/oauth/pairing-code", 200, {"ttl_sec": int(res.get("ttl_sec", ttl_sec))})
+        audit_event(
+            ctx,
+            "127.0.0.1",
+            "POST",
+            "/_local/api/oauth/pairing-code",
+            200,
+            {"ttl_sec": int(res.get("ttl_sec", ttl_sec)), "alias": res.get("alias", "")},
+        )
         return JSONResponse(
             {
                 "ok": True,
                 "code": res["code"],
                 "expires_at": res["expires_at"],
                 "ttl_sec": res["ttl_sec"],
+                "alias": res.get("alias", ""),
                 "mcp_url": mcp_url,
             },
             status_code=200,
@@ -756,11 +816,411 @@ def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
         audit_event(ctx, "127.0.0.1", "POST", "/_local/api/hub/preset", 200, {"preset_id": preset_id[:64]})
         return JSONResponse({"ok": True, "preset_id": preset_id, **res}, status_code=200, headers=_LOCAL_NO_STORE)
 
+    def _parse_local_bool(raw: Any, default: bool = False) -> bool:
+        if raw is None:
+            return default
+        if isinstance(raw, bool):
+            return raw
+        return str(raw).strip().lower() in ("1", "true", "yes", "on")
+
+    async def _read_optional_local_json(request: Request, *, max_bytes: int = 256 * 1024) -> tuple[dict[str, Any] | None, Response | None]:
+        raw = await request.body()
+        if len(raw) > max_bytes:
+            return None, JSONResponse({"ok": False, "error": f"Request body exceeds {max_bytes} bytes"}, status_code=413, headers=_LOCAL_NO_STORE)
+        if not raw or not raw.strip():
+            return {}, None
+        try:
+            obj = json.loads(raw.decode("utf-8"))
+        except Exception:
+            return None, JSONResponse({"ok": False, "error": "Invalid JSON body"}, status_code=400, headers=_LOCAL_NO_STORE)
+        if not isinstance(obj, dict):
+            return None, JSONResponse({"ok": False, "error": "JSON body must be an object"}, status_code=400, headers=_LOCAL_NO_STORE)
+        return obj, None
+
+    async def handle_local_memory_list(request: Request) -> Response:
+        if not local_ui.is_strict_local_request(request, ctx.bind_port):
+            return Response(status_code=404)
+        qp = request.query_params
+        try:
+            q = (qp.get("q") or "").strip()
+            scope = (qp.get("scope") or "").strip()
+            kind = (qp.get("kind") or "").strip()
+            status = (qp.get("status") or "active").strip() or "active"
+            pinned_only = _parse_local_bool(qp.get("pinned"), False)
+            limit = max(1, min(200, int(qp.get("limit") or 50)))
+
+            def _fetch_mem() -> dict[str, Any]:
+                res = ctx.memory.search_memories(
+                    query=q,
+                    scope=scope,
+                    kind=kind,
+                    pinned_only=pinned_only,
+                    status=status,
+                    limit=limit,
+                    include_content=True,
+                )
+                st = ctx.memory.stats()
+                scopes_list = sorted((st.get("scopes") or {}).keys())
+                return {
+                    "ok": True,
+                    "items": res["items"],
+                    "count": res["count"],
+                    "max_seq": res["max_seq"],
+                    "scopes": scopes_list,
+                    "stats": st,
+                }
+
+            data = await asyncio.to_thread(_fetch_mem)
+            return JSONResponse(data, status_code=200, headers=_LOCAL_NO_STORE)
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=400, headers=_LOCAL_NO_STORE)
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=500, headers=_LOCAL_NO_STORE)
+
+    async def handle_local_memory_save(request: Request) -> Response:
+        blocked = _guard_local_control(ctx, request, allow_bearer=True, allow_csrf=True)
+        if blocked is not None:
+            return blocked
+        body, err_resp = await _read_optional_local_json(request, max_bytes=256 * 1024)
+        if err_resp is not None:
+            return err_resp
+        assert body is not None
+        try:
+            title = body.get("title")
+            content = body.get("content")
+            if not isinstance(title, str) or not isinstance(content, str):
+                return JSONResponse({"ok": False, "error": "'title' and 'content' must be strings"}, status_code=400, headers=_LOCAL_NO_STORE)
+            summary = body.get("summary")
+            if summary is not None and not isinstance(summary, str):
+                return JSONResponse({"ok": False, "error": "'summary' must be a string"}, status_code=400, headers=_LOCAL_NO_STORE)
+            scope = str(body.get("scope") or "global")
+            kind = str(body.get("kind") or "fact")
+            tags = body.get("tags")
+            mem_id_raw = body.get("id") if body.get("id") is not None else body.get("mem_id")
+            mem_id = str(mem_id_raw).strip() if isinstance(mem_id_raw, str) and mem_id_raw.strip() else None
+            pinned_arg = bool(body["pinned"]) if "pinned" in body and body["pinned"] is not None else None
+            res = await asyncio.to_thread(
+                ctx.memory.save_memory,
+                title=title,
+                content=content,
+                summary=summary,
+                scope=scope,
+                kind=kind,
+                tags=tags,
+                author="human",
+                principal_id="local:human",
+                trust_tier="human",
+                pinned=pinned_arg,
+                mem_id=mem_id,
+            )
+            audit_event(ctx, "127.0.0.1", "POST", "/_local/api/memory", 200, {"action": res.get("action"), "id": res.get("id"), "scope": scope})
+            return JSONResponse({"ok": True, **res}, status_code=200, headers=_LOCAL_NO_STORE)
+        except PermissionError as exc:
+            return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=403, headers=_LOCAL_NO_STORE)
+        except KeyError as exc:
+            return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=404, headers=_LOCAL_NO_STORE)
+        except (ValueError, TypeError) as exc:
+            return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=400, headers=_LOCAL_NO_STORE)
+
+    async def handle_local_memory_pin(request: Request) -> Response:
+        blocked = _guard_local_control(ctx, request, allow_bearer=True, allow_csrf=True)
+        if blocked is not None:
+            return blocked
+        mem_id = (request.path_params.get("mem_id") or "").strip()
+        if not mem_id:
+            return JSONResponse({"ok": False, "error": "Missing mem_id"}, status_code=400, headers=_LOCAL_NO_STORE)
+        body, err_resp = await _read_optional_local_json(request, max_bytes=16 * 1024)
+        if err_resp is not None:
+            return err_resp
+        assert body is not None
+        if "pinned" not in body:
+            return JSONResponse({"ok": False, "error": "'pinned' boolean is required"}, status_code=400, headers=_LOCAL_NO_STORE)
+        pinned = bool(body["pinned"])
+        try:
+            res = await asyncio.to_thread(ctx.memory.set_pinned, mem_id, pinned, trust_tier="human")
+            audit_event(ctx, "127.0.0.1", "POST", f"/_local/api/memory/{mem_id}/pin", 200, {"id": mem_id, "pinned": pinned})
+            return JSONResponse(res, status_code=200, headers=_LOCAL_NO_STORE)
+        except PermissionError as exc:
+            return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=403, headers=_LOCAL_NO_STORE)
+        except KeyError as exc:
+            return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=404, headers=_LOCAL_NO_STORE)
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=400, headers=_LOCAL_NO_STORE)
+
+    async def handle_local_memory_promote(request: Request) -> Response:
+        blocked = _guard_local_control(ctx, request, allow_bearer=True, allow_csrf=True)
+        if blocked is not None:
+            return blocked
+        mem_id = (request.path_params.get("mem_id") or "").strip()
+        if not mem_id:
+            return JSONResponse({"ok": False, "error": "Missing mem_id"}, status_code=400, headers=_LOCAL_NO_STORE)
+        body, err_resp = await _read_optional_local_json(request, max_bytes=16 * 1024)
+        if err_resp is not None:
+            return err_resp
+        assert body is not None
+        pinned = bool(body.get("pinned", True))
+        try:
+            res = await asyncio.to_thread(ctx.memory.promote_to_human, mem_id, pinned=pinned)
+            audit_event(ctx, "127.0.0.1", "POST", f"/_local/api/memory/{mem_id}/promote", 200, {"id": mem_id, "pinned": pinned})
+            return JSONResponse(res, status_code=200, headers=_LOCAL_NO_STORE)
+        except KeyError as exc:
+            return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=404, headers=_LOCAL_NO_STORE)
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=400, headers=_LOCAL_NO_STORE)
+
+    async def handle_local_memory_delete(request: Request) -> Response:
+        blocked = _guard_local_control(ctx, request, allow_bearer=True, allow_csrf=True)
+        if blocked is not None:
+            return blocked
+        mem_id = (request.path_params.get("mem_id") or "").strip()
+        if not mem_id:
+            return JSONResponse({"ok": False, "error": "Missing mem_id"}, status_code=400, headers=_LOCAL_NO_STORE)
+        hard = _parse_local_bool(request.query_params.get("hard"), False)
+        try:
+            res = await asyncio.to_thread(ctx.memory.delete_memory, mem_id, hard=hard, trust_tier="human")
+            if not res.get("ok") and res.get("reason") == "not_found":
+                return JSONResponse(
+                    {"ok": False, "deleted": False, "id": mem_id, "reason": "not_found", "error": f"Memory not found: {mem_id}"},
+                    status_code=404,
+                    headers=_LOCAL_NO_STORE,
+                )
+            audit_event(ctx, "127.0.0.1", "DELETE", f"/_local/api/memory/{mem_id}", 200, {"id": mem_id, "hard": hard})
+            return JSONResponse(res, status_code=200, headers=_LOCAL_NO_STORE)
+        except PermissionError as exc:
+            return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=403, headers=_LOCAL_NO_STORE)
+        except KeyError as exc:
+            return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=404, headers=_LOCAL_NO_STORE)
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=400, headers=_LOCAL_NO_STORE)
+
+    async def handle_local_memory_export(request: Request) -> Response:
+        if not local_ui.is_strict_local_request(request, ctx.bind_port):
+            return Response(status_code=404)
+        qp = request.query_params
+        try:
+            scope = (qp.get("scope") or "").strip()
+            include_archived = _parse_local_bool(qp.get("include_archived"), False)
+            md = await asyncio.to_thread(ctx.memory.export_markdown, scope=scope, include_archived=include_archived)
+            return JSONResponse({"ok": True, "scope": scope, "markdown": md}, status_code=200, headers=_LOCAL_NO_STORE)
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=400, headers=_LOCAL_NO_STORE)
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=500, headers=_LOCAL_NO_STORE)
+
+    async def handle_local_collab_list(request: Request) -> Response:
+        if not local_ui.is_strict_local_request(request, ctx.bind_port):
+            return Response(status_code=404)
+        qp = request.query_params
+        try:
+            scope = (qp.get("scope") or "").strip()
+            thread_id = (qp.get("thread_id") or "").strip()
+            kind = (qp.get("kind") or "").strip()
+            since_seq = int(qp.get("since_seq") or 0)
+            limit = max(1, min(200, int(qp.get("limit") or 50)))
+
+            def _fetch_collab() -> dict[str, Any]:
+                posts_res = ctx.collab.read_posts(
+                    scope=scope,
+                    thread_id=thread_id,
+                    kind=kind,
+                    since_seq=since_seq,
+                    limit=limit,
+                )
+                threads_res = ctx.collab.list_threads(scope=scope, limit=30)
+                leases_res = ctx.collab.list_leases(include_expired=False)
+                recent_act = ctx.collab.get_recent_activity(scope=scope, limit=10)
+                return {
+                    "ok": True,
+                    "posts": posts_res["items"],
+                    "count": posts_res["count"],
+                    "max_seq": posts_res["max_seq"],
+                    "threads": threads_res["threads"],
+                    "leases": leases_res["items"],
+                    "recent_activity": recent_act,
+                }
+
+            data = await asyncio.to_thread(_fetch_collab)
+            return JSONResponse(data, status_code=200, headers=_LOCAL_NO_STORE)
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=400, headers=_LOCAL_NO_STORE)
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=500, headers=_LOCAL_NO_STORE)
+
+    async def handle_local_collab_post(request: Request) -> Response:
+        blocked = _guard_local_control(ctx, request, allow_bearer=True, allow_csrf=True)
+        if blocked is not None:
+            return blocked
+        body, err_resp = await _read_optional_local_json(request, max_bytes=128 * 1024)
+        if err_resp is not None:
+            return err_resp
+        assert body is not None
+        try:
+            post_body = body.get("body")
+            if not isinstance(post_body, str) or not post_body.strip():
+                return JSONResponse({"ok": False, "error": "'body' must be a non-empty string"}, status_code=400, headers=_LOCAL_NO_STORE)
+            scope = str(body.get("scope") or "global")
+            thread_id = str(body.get("thread_id") or "default")
+            kind = str(body.get("kind") or "directive")
+            to_author = str(body.get("to_author") or "")
+            res = await asyncio.to_thread(
+                ctx.collab.post_message,
+                body=post_body,
+                scope=scope,
+                thread_id=thread_id,
+                kind=kind,
+                author="human",
+                principal_id="local:human",
+                trust_tier="human",
+                to_author=to_author,
+            )
+            audit_event(ctx, "127.0.0.1", "POST", "/_local/api/collab/post", 200, {"seq": res.get("seq"), "kind": kind, "thread_id": thread_id})
+            return JSONResponse(res, status_code=200, headers=_LOCAL_NO_STORE)
+        except PermissionError as exc:
+            return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=403, headers=_LOCAL_NO_STORE)
+        except (ValueError, TypeError) as exc:
+            return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=400, headers=_LOCAL_NO_STORE)
+
+    async def handle_local_collab_promote(request: Request) -> Response:
+        blocked = _guard_local_control(ctx, request, allow_bearer=True, allow_csrf=True)
+        if blocked is not None:
+            return blocked
+        body, err_resp = await _read_optional_local_json(request, max_bytes=256 * 1024)
+        if err_resp is not None:
+            return err_resp
+        assert body is not None
+        try:
+            content_raw = body.get("body") if body.get("body") is not None else body.get("content")
+            title_raw = body.get("title")
+            if not isinstance(title_raw, str) or not title_raw.strip():
+                return JSONResponse({"ok": False, "error": "'title' must be a non-empty string"}, status_code=400, headers=_LOCAL_NO_STORE)
+            if not isinstance(content_raw, str) or not content_raw.strip():
+                return JSONResponse({"ok": False, "error": "'body' must be a non-empty string"}, status_code=400, headers=_LOCAL_NO_STORE)
+            scope = str(body.get("scope") or "global")
+            kind = str(body.get("kind") or "decision")
+            tags = body.get("tags")
+            summary = body.get("summary")
+            pinned_arg = bool(body["pinned"]) if "pinned" in body and body["pinned"] is not None else True
+            res = await asyncio.to_thread(
+                ctx.memory.save_memory,
+                title=title_raw,
+                content=content_raw,
+                summary=summary if isinstance(summary, str) else None,
+                scope=scope,
+                kind=kind,
+                tags=tags,
+                author="human",
+                principal_id="local:human",
+                trust_tier="human",
+                pinned=pinned_arg,
+            )
+            audit_event(
+                ctx,
+                "127.0.0.1",
+                "POST",
+                "/_local/api/collab/promote",
+                200,
+                {"seq": body.get("seq"), "id": res.get("id"), "scope": scope},
+            )
+            return JSONResponse({"ok": True, **res}, status_code=200, headers=_LOCAL_NO_STORE)
+        except PermissionError as exc:
+            return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=403, headers=_LOCAL_NO_STORE)
+        except (ValueError, TypeError) as exc:
+            return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=400, headers=_LOCAL_NO_STORE)
+
+    async def handle_local_collab_lease_release(request: Request) -> Response:
+        blocked = _guard_local_control(ctx, request, allow_bearer=True, allow_csrf=True)
+        if blocked is not None:
+            return blocked
+        lease_id = (request.path_params.get("lease_id") or "").strip()
+        if not lease_id:
+            return JSONResponse({"ok": False, "error": "Missing lease_id"}, status_code=400, headers=_LOCAL_NO_STORE)
+        try:
+            res = await asyncio.to_thread(
+                ctx.collab.release_lease,
+                owner_principal="local:human",
+                lease_id=lease_id,
+                force_human=True,
+            )
+            audit_event(
+                ctx,
+                "127.0.0.1",
+                "POST",
+                f"/_local/api/collab/leases/{lease_id}/release",
+                200,
+                {"lease_id": lease_id, "released_count": res.get("released_count", 0)},
+            )
+            return JSONResponse(res, status_code=200, headers=_LOCAL_NO_STORE)
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=400, headers=_LOCAL_NO_STORE)
+
+    async def handle_local_oauth_grant_alias(request: Request) -> Response:
+        blocked = _guard_local_control(ctx, request, allow_bearer=True, allow_csrf=True)
+        if blocked is not None:
+            return blocked
+        family_id = (request.path_params.get("family_id") or "").strip()
+        if not family_id:
+            return JSONResponse({"ok": False, "error": "Missing family_id"}, status_code=400, headers=_LOCAL_NO_STORE)
+        body, err_resp = await _read_optional_local_json(request, max_bytes=16 * 1024)
+        if err_resp is not None:
+            return err_resp
+        assert body is not None
+        alias = str(body.get("alias") or "").strip()
+        try:
+            grant = await asyncio.to_thread(ctx.oauth_store.set_grant_alias, family_id, alias)
+            audit_event(
+                ctx,
+                "127.0.0.1",
+                "POST",
+                f"/_local/api/oauth/grants/{family_id}/alias",
+                200,
+                {"family_id": family_id, "alias": grant.get("alias", "")},
+            )
+            return JSONResponse({"ok": True, "grant": grant}, status_code=200, headers=_LOCAL_NO_STORE)
+        except KeyError as exc:
+            return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=404, headers=_LOCAL_NO_STORE)
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=400, headers=_LOCAL_NO_STORE)
+
+    async def handle_local_oauth_grant_revoke(request: Request) -> Response:
+        blocked = _guard_local_control(ctx, request, allow_bearer=True, allow_csrf=True)
+        if blocked is not None:
+            return blocked
+        family_id = (request.path_params.get("family_id") or "").strip()
+        if not family_id:
+            return JSONResponse({"ok": False, "error": "Missing family_id"}, status_code=400, headers=_LOCAL_NO_STORE)
+        try:
+            revoked = await asyncio.to_thread(ctx.oauth_store.revoke_grant, family_id)
+            audit_event(
+                ctx,
+                "127.0.0.1",
+                "POST",
+                f"/_local/api/oauth/grants/{family_id}/revoke",
+                200,
+                {"family_id": family_id, "revoked": revoked},
+            )
+            return JSONResponse({"ok": True, "revoked": revoked, "family_id": family_id}, status_code=200, headers=_LOCAL_NO_STORE)
+        except KeyError as exc:
+            return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=404, headers=_LOCAL_NO_STORE)
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=400, headers=_LOCAL_NO_STORE)
+
     extra_local_routes = [
         Route("/_local/api/runtime-url", handle_local_runtime_url, methods=["POST"]),
         Route("/_local/api/oauth/pairing-code", handle_local_pairing_code, methods=["POST"]),
+        Route("/_local/api/oauth/grants/{family_id}/alias", handle_local_oauth_grant_alias, methods=["POST"]),
+        Route("/_local/api/oauth/grants/{family_id}/revoke", handle_local_oauth_grant_revoke, methods=["POST"]),
         Route("/_local/api/hub/presets", handle_local_hub_presets, methods=["GET"]),
         Route("/_local/api/hub/preset", handle_local_hub_preset, methods=["POST"]),
+        Route("/_local/api/memory/export", handle_local_memory_export, methods=["GET"]),
+        Route("/_local/api/memory", handle_local_memory_list, methods=["GET"]),
+        Route("/_local/api/memory", handle_local_memory_save, methods=["POST"]),
+        Route("/_local/api/memory/{mem_id}/pin", handle_local_memory_pin, methods=["POST"]),
+        Route("/_local/api/memory/{mem_id}/promote", handle_local_memory_promote, methods=["POST"]),
+        Route("/_local/api/memory/{mem_id}", handle_local_memory_delete, methods=["DELETE"]),
+        Route("/_local/api/collab", handle_local_collab_list, methods=["GET"]),
+        Route("/_local/api/collab/post", handle_local_collab_post, methods=["POST"]),
+        Route("/_local/api/collab/promote", handle_local_collab_promote, methods=["POST"]),
+        Route("/_local/api/collab/leases/{lease_id}/release", handle_local_collab_lease_release, methods=["POST"]),
     ]
 
     return [*extra_local_routes, *local_ui_routes]

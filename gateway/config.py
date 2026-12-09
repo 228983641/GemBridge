@@ -8,6 +8,7 @@ Never prints or logs secret values.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 import csv
 import io
 import locale
@@ -1036,7 +1037,8 @@ PEM_BEGIN_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
 PEM_END_RE = re.compile(r"-----END [A-Z0-9 ]*PRIVATE KEY-----")
 
 URI_SECRET_RE = re.compile(
-    r"\b((?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqps?|mssql|https?)://[^:\s/@\"'<>]+:)([^@\s\"'<>]{4,})(@)"
+    r"\b((?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqps?|mssql|https?|sftp|ssh|socks5h?|wss?)://[^:\s/@\"'<>]+:)"
+    r"(?!\[REDACTED(?:_[A-Z0-9_]+)?\]@)([^@/\s\"'<>]{4,})(@)"
 )
 
 SECRET_PATTERNS = [
@@ -1052,12 +1054,74 @@ SECRET_PATTERNS = [
     re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
     re.compile(r"\bxox[baprs]-[0-9A-Za-z\-]{10,}\b"),
     re.compile(r"\blagk_(?:at|rt)_[0-9a-f]{40,}\b"),
-    re.compile(r"LOCAL_SHELL_MCP_[A-Z0-9_]+=\S+"),
-    re.compile(r"TASK_GATEWAY_TOKEN=\S+"),
+    re.compile(r"LOCAL_SHELL_MCP_[A-Z0-9_]+=(?!\[REDACTED(?:_[A-Z0-9_]+)?\](?:\s|$))\S+"),
+    re.compile(r"TASK_GATEWAY_TOKEN=(?!\[REDACTED(?:_[A-Z0-9_]+)?\](?:\s|$))\S+"),
+    # Browser / HTTP session credentials
+    re.compile(
+        r"(?i)\b(?:Set-Cookie|Cookie)\b[\"']?\s*:\s*[\"']?"
+        r"(?!\[REDACTED(?:_[A-Z0-9_]+)?\](?:[\"'}\r\n]|$))[^\r\n\"']{6,}"
+    ),
+    re.compile(
+        r"__Secure-[13]PSID(?:TS|CC)?[\"']?\s*[=:]\s*[\"']?"
+        r"(?!\[REDACTED(?:_[A-Z0-9_]+)?\](?:[\s;\"',}\r\n]|$))[^\s;\"',]{8,}"
+    ),
+    re.compile(
+        r"(?i)\bAuthorization[\"']?\s*:\s*[\"']?Basic\s+"
+        r"(?!\[REDACTED(?:_[A-Z0-9_]+)?\](?:[\s\"'}\r\n]|$))[A-Za-z0-9+/=]{8,}"
+    ),
+    re.compile(
+        r"(?i)\bx-api-key[\"']?\s*:\s*[\"']?"
+        r"(?!\[REDACTED(?:_[A-Z0-9_]+)?\](?:[\s\"',;}\r\n]|$))[^\s\"',;}{\r\n]{8,}"
+    ),
+    # Cloud / DevOps / package registry tokens
+    re.compile(
+        r"(?i)\b(?:AWS_SECRET_ACCESS_KEY|CF_API_TOKEN|CLOUDFLARE_API_TOKEN)[\"']?\s*[:=]\s*[\"']?"
+        r"(?!\[REDACTED(?:_[A-Z0-9_]+)?\](?:[\s\"',;}\r\n]|$))[^\s\"',;}{\r\n]{8,}"
+    ),
+    re.compile(r"\btskey-(?:auth|api|client)-[A-Za-z0-9_\-]{12,}\b"),
+    re.compile(r"\bhf_[A-Za-z0-9]{20,}\b"),
+    re.compile(r"\bglpat-[A-Za-z0-9_\-]{16,}\b"),
+    re.compile(r"\bgsk_[A-Za-z0-9]{20,}\b"),
+    re.compile(r"\bwhsec_[A-Za-z0-9_\-]{20,}\b"),
+    re.compile(r"\bpypi-AgEI[A-Za-z0-9_\-]{20,}\b"),
+    re.compile(r"\bnpm_[A-Za-z0-9]{20,}\b"),
+    # Secret webhook URLs & credential query params
+    re.compile(r"https://hooks\.slack\.com/services/T[A-Za-z0-9_]+/B[A-Za-z0-9_]+/[A-Za-z0-9_]{16,}"),
+    re.compile(r"https://(?:(?:ptb|canary)\.)?discord(?:app)?\.com/api/webhooks/[0-9]{15,}/[A-Za-z0-9_\-]{20,}"),
+    re.compile(r"https://api\.telegram\.org/bot[0-9]{6,}:[A-Za-z0-9_\-]{20,}[^\s\"'<>]*"),
+    re.compile(
+        r"(?i)[?&](?:token|api_key|apikey|access_token|sig)="
+        r"(?!\[REDACTED(?:_[A-Z0-9_]+)?\](?:[&\s\"'<>#]|$))[^\s&\"'<>#]{8,}"
+    ),
+    # Generic env / JSON / YAML secret assignments
+    re.compile(
+        r"(?i)\b[A-Z0-9_]*(?:API_KEY|SECRET|PASSWORD|PASSWD|ACCESS_TOKEN|REFRESH_TOKEN|PRIVATE_KEY)\b[\"']?\s*[:=]\s*"
+        r"(?:[\"'](?!\[REDACTED(?:_[A-Z0-9_]+)?\][\"'])[^\s\"'\r\n]{12,}[\"']|"
+        r"(?!\[REDACTED(?:_[A-Z0-9_]+)?\](?:[\s,;}\]\r\n]|$))[^\s\"',;}{)(\r\n]{12,})"
+    ),
 ]
 
 
-def redact_secrets(text: str, extra_tokens: tuple[str, ...] = ()) -> str:
+def has_raw_secret(text: str, extra_secrets: Sequence[str] = ()) -> bool:
+    """Return True if text contains any unredacted secret pattern or live extra secret.
+
+    Matches regexes and exact extra_secrets substrings directly so embedding literal
+    '[REDACTED' elsewhere in text can never bypass detection.
+    """
+    if not text:
+        return False
+    for tok in extra_secrets:
+        if tok and len(tok) >= 12 and tok in text:
+            return True
+    if URI_SECRET_RE.search(text) is not None:
+        return True
+    for pat in SECRET_PATTERNS:
+        if pat.search(text) is not None:
+            return True
+    return False
+
+
+def redact_secrets(text: str, extra_tokens: Sequence[str] = ()) -> str:
     if not text:
         return ""
     out = text

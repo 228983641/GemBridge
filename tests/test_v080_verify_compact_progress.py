@@ -135,6 +135,30 @@ class TestLogCompactor(unittest.TestCase):
         self.assertIn("assert 5 == 6", res["summary"])
         self.assertNotIn("site-packages", res["summary"])
 
+    def test_generic_compactor_preserves_short_text_and_valid_json(self) -> None:
+        # 1) Pretty-printed JSON payload (e.g. session_sync list --json) must stay valid JSON
+        payload = [
+            {"id": f"s_20261209_{i:02d}", "repo": "local-agent-gateway-kit", "status": "active", "note": f"item {i}"}
+            for i in range(6)
+        ]
+        pretty_json = json.dumps(payload, indent=2, ensure_ascii=False)
+        self.assertGreater(len(pretty_json), 500)
+        res_j = compact_command_output(pretty_json, "", tool="session_sync", exit_code=0, max_chars=4000)
+        self.assertEqual(res_j["framework"], "generic")
+        self.assertEqual(json.loads(res_j["summary"]), payload)
+
+        # 2) Short healthy multi-line non-JSON generic output must NOT be chopped to last 10 lines
+        short_lines = "\n".join(f"line_{i:02d}: ok" for i in range(1, 21))
+        res_s = compact_command_output(short_lines, "", tool="git", exit_code=0, max_chars=4000)
+        self.assertFalse(res_s["compacted"])
+        self.assertEqual(res_s["summary"], short_lines)
+
+        # 3) Oversized JSON exceeding max_chars gets explicit truncation marker instead of silent bottom lines
+        big_json = json.dumps([{"i": i, "v": "x" * 60} for i in range(40)])
+        res_big = compact_command_output(big_json, "", tool="session_sync", exit_code=0, max_chars=400)
+        self.assertTrue(res_big["compacted"])
+        self.assertIn("[json truncated:", res_big["summary"])
+
     def test_cargo_and_go_and_tsc_compaction(self) -> None:
         cargo_log = "\n".join(
             [f"   Compiling crate_{i} v0.1.{i}" for i in range(40)]

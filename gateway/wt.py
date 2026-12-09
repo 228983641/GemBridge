@@ -60,6 +60,22 @@ def _is_gateway_mode() -> bool:
     return os.environ.get("LAGK_GATEWAY_MODE", "").strip() == "1"
 
 
+def _effective_base_root() -> Path:
+    """Return active jail root: LAGK_WT_BASE_ROOT when set in gateway mode, else WORKSPACE_ROOT."""
+    if _is_gateway_mode():
+        raw = os.environ.get("LAGK_WT_BASE_ROOT", "").strip()
+        if raw:
+            return Path(raw).expanduser().resolve(strict=False)
+    return WORKSPACE_ROOT.resolve()
+
+
+def _resolve_caller_actor() -> str:
+    raw = os.environ.get("LAGK_CALLER_AUTHOR", "").strip()
+    if not raw or raw.startswith("-") or any(ch in raw for ch in ("\x00", "\r", "\n")):
+        return "wt.py"
+    return raw[:64]
+
+
 def _is_within(path: Path, root: Path) -> bool:
     try:
         path.resolve(strict=False).relative_to(root.resolve(strict=False))
@@ -73,19 +89,32 @@ def _same_path(a: Path, b: Path) -> bool:
 
 
 def _resolve_git_exe() -> str:
-    """Resolve git executable strictly from PATH while excluding CWD and non-broad WORKSPACE_ROOT."""
-    ws_root = WORKSPACE_ROOT.resolve()
-    ws_is_broad = (ws_root == ws_root.parent) or _is_within(Path.home(), ws_root)
+    """Resolve git executable strictly from PATH while excluding CWD and non-broad workspace/mount roots."""
+    candidate_roots = [WORKSPACE_ROOT.resolve()]
+    eff_root = _effective_base_root()
+    if not _same_path(eff_root, candidate_roots[0]):
+        candidate_roots.append(eff_root)
+
+    excluded_roots: list[Path] = []
+    for root in candidate_roots:
+        is_broad = (root == root.parent) or _is_within(Path.home(), root)
+        if not is_broad:
+            excluded_roots.append(root)
+
     explicit = os.environ.get("LAGK_GIT_EXE", "").strip()
     if explicit:
         ep = Path(explicit)
-        if ep.is_file() and (ws_is_broad or not _is_within(ep, ws_root)):
+        if ep.is_file() and not any(_is_within(ep, ex) for ex in excluded_roots):
             return str(ep.resolve())
 
-    ws_norm = os.path.normcase(str(ws_root))
-    ws_prefix = ws_norm if ws_norm.endswith(os.sep) else (ws_norm + os.sep)
+    excluded_norms = []
+    for ex in excluded_roots:
+        ex_norm = os.path.normcase(str(ex))
+        ex_prefix = ex_norm if ex_norm.endswith(os.sep) else (ex_norm + os.sep)
+        excluded_norms.append((ex_norm, ex_prefix))
+
     cwd_resolved = Path.cwd().resolve()
-    cwd_in_ws = (not ws_is_broad) and _is_within(cwd_resolved, ws_root)
+    cwd_in_excluded = any(_is_within(cwd_resolved, ex) for ex in excluded_roots)
     cwd_norm = os.path.normcase(str(cwd_resolved))
     names = ("git.exe", "git") if os.name == "nt" else ("git",)
 
@@ -98,9 +127,9 @@ def _resolve_git_exe() -> str:
         except OSError:
             continue
         ed_norm = os.path.normcase(str(ed))
-        if (not ws_is_broad) and (ed_norm == ws_norm or ed_norm.startswith(ws_prefix)):
+        if any(ed_norm == ex_norm or ed_norm.startswith(ex_prefix) for ex_norm, ex_prefix in excluded_norms):
             continue
-        if cwd_in_ws and ed_norm == cwd_norm:
+        if cwd_in_excluded and ed_norm == cwd_norm:
             continue
         for name in names:
             cand = ed / name
@@ -116,10 +145,10 @@ def _resolve_git_exe() -> str:
 def _git_subprocess_env(target_path: Path | None = None) -> dict[str, str]:
     env = os.environ.copy()
     env["NoDefaultCurrentDirectoryInExePath"] = "1"
-    ws_root = WORKSPACE_ROOT.resolve()
-    ws_parent = ws_root.parent
-    if ws_parent != ws_root and (_is_gateway_mode() or (target_path is not None and _is_within(target_path, ws_root))):
-        env["GIT_CEILING_DIRECTORIES"] = str(ws_parent)
+    base_root = _effective_base_root()
+    base_parent = base_root.parent
+    if base_parent != base_root and (_is_gateway_mode() or (target_path is not None and _is_within(target_path, base_root))):
+        env["GIT_CEILING_DIRECTORIES"] = str(base_parent)
     return env
 
 
@@ -145,17 +174,17 @@ def resolve_repo(repo_arg: str) -> Path:
     if not isinstance(repo_arg, str) or "\x00" in repo_arg or not repo_arg.strip():
         raise ValueError("Invalid repository path")
     raw = repo_arg.strip()
-    ws_root = WORKSPACE_ROOT.resolve()
+    base_root = _effective_base_root()
     if Path(raw).is_absolute():
         p = Path(raw)
     else:
         cwd_res = Path.cwd().resolve()
-        if _is_within(cwd_res, ws_root) and (cwd_res / raw).exists():
+        if _is_within(cwd_res, base_root) and (cwd_res / raw).exists():
             p = cwd_res / raw
         else:
-            p = ws_root / raw
-    if _is_gateway_mode() and not _is_within(p, ws_root):
-        raise PermissionError(f"Repository path escapes workspace root: {repo_arg}")
+            p = base_root / raw
+    if _is_gateway_mode() and not _is_within(p, base_root):
+        raise PermissionError(f"Repository path escapes allowed root: {repo_arg}")
     p = p.resolve()
     if not p.exists():
         raise FileNotFoundError(f"Path not found: {p}")
@@ -181,8 +210,8 @@ def resolve_repo(repo_arg: str) -> Path:
         top = run_git(p, ["rev-parse", "--show-toplevel"]).stdout.strip()
         repo_root = Path(top).resolve()
 
-    if _is_gateway_mode() and not _is_within(repo_root, ws_root):
-        raise PermissionError(f"Resolved repository root escapes workspace root: {repo_arg}")
+    if _is_gateway_mode() and not _is_within(repo_root, base_root):
+        raise PermissionError(f"Resolved repository root escapes allowed root: {repo_arg}")
     return repo_root
 
 
@@ -247,14 +276,14 @@ def sanitize_task(name: str) -> str:
 
 
 def worktree_dir(repo: Path, task: str) -> Path:
-    ws_root = WORKSPACE_ROOT.resolve()
+    base_root = _effective_base_root()
     repo_res = repo.resolve()
-    if _same_path(repo_res, ws_root):
-        target = ws_root / ".worktrees" / task
+    if _same_path(repo_res, base_root):
+        target = base_root / ".worktrees" / task
     else:
         target = repo_res.parent / f"{repo_res.name}-worktrees" / task
-    if _is_gateway_mode() and not _is_within(target, ws_root):
-        raise PermissionError(f"Worktree target escapes workspace root: {target}")
+    if _is_gateway_mode() and not _is_within(target, base_root):
+        raise PermissionError(f"Worktree target escapes allowed root: {target}")
     return target
 
 
@@ -297,7 +326,8 @@ def list_registered_worktrees(repo: Path) -> list[dict[str, str]]:
 
 
 def _is_path_accessible(target: Path) -> bool:
-    roots = (WORKSPACE_ROOT,) if _is_gateway_mode() else (WORKSPACE_ROOT, *ALLOWED_EXTRA_DIRS)
+    base_root = _effective_base_root()
+    roots = (base_root, WORKSPACE_ROOT) if _is_gateway_mode() else (base_root, WORKSPACE_ROOT, *ALLOWED_EXTRA_DIRS)
     for root in roots:
         if _is_within(target, root):
             return True
@@ -308,6 +338,7 @@ def _bind_session(session_id: str, repo: Path, branch: str, wt_path: str) -> Non
     if not SESSION_SYNC_PY.exists():
         print(f"[WARN] session_sync.py not found at {SESSION_SYNC_PY}; skipped --session binding", file=sys.stderr)
         return
+    actor = _resolve_caller_actor()
     proc = subprocess.run(
         [
             sys.executable,
@@ -321,7 +352,7 @@ def _bind_session(session_id: str, repo: Path, branch: str, wt_path: str) -> Non
             "--worktree",
             wt_path,
             "--actor",
-            "wt.py",
+            actor,
         ],
         capture_output=True,
         text=True,
@@ -353,8 +384,9 @@ def cmd_create(args: argparse.Namespace) -> None:
             "Please remove or move it manually before creating the worktree."
         )
 
+    base_root = _effective_base_root()
     target.parent.mkdir(parents=True, exist_ok=True)
-    if _same_path(repo, WORKSPACE_ROOT):
+    if _same_path(repo, base_root):
         _ensure_worktrees_excluded(repo)
 
     base = args.base.strip() if isinstance(args.base, str) else None
@@ -378,7 +410,10 @@ def cmd_create(args: argparse.Namespace) -> None:
     try:
         prompt_path = target.resolve().relative_to(WORKSPACE_ROOT.resolve()).as_posix()
     except ValueError:
-        prompt_path = str(target.resolve())
+        try:
+            prompt_path = target.resolve().relative_to(base_root).as_posix()
+        except ValueError:
+            prompt_path = str(target.resolve())
 
     print("[OK] Created worktree")
     print(f"  Repo   : {repo}")

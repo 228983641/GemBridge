@@ -885,6 +885,7 @@ class PersistentProcessManager:
         wait_port: int = 0,
         wait_timeout_sec: float = 0.0,
         base_root: Path | None = None,
+        display_command: str = "",
     ) -> dict[str, Any]:
         """Spawn a detached process with piped stdin/stdout/stderr and optional readiness wait."""
         if not command_argv:
@@ -930,7 +931,8 @@ class PersistentProcessManager:
                 kwargs["start_new_session"] = True
 
             proc = subprocess.Popen(command_argv, **kwargs)
-            cmd_preview = self._redact_fn(" ".join(str(a) for a in command_argv))[:300]
+            raw_preview = display_command.strip() if display_command and display_command.strip() else " ".join(str(a) for a in command_argv)
+            cmd_preview = self._redact_fn(raw_preview)[:300]
             safe_label = self._redact_fn(str(label or "").strip())[:80]
             mp = _ManagedProcess(
                 proc_id=proc_id,

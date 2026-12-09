@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-09
+
+### Added
+- **Zero-dependency persistent local memory (`gateway/memory_store.py`, MCP `memory_manage`)**: Pure-stdlib SQLite WAL + FTS5 memory store (`state/memory.db`) with CJK/mixed-symbol shadow indexing, weighted BM25 ranking with `LIKE` fallback, 3-layer progressive disclosure (`search` compact index -> `get` full content -> pinned Turn-0 rules), 5 durable kinds (`rule`, `preference`, `decision`, `fact`, `pitfall`), strict `human`/`agent` trust-tier isolation (human-pinned entries are read-only for remote agents), 30-pattern secret write rejection (including live gateway token check), and paginated Markdown export. Toggleable via `TASK_GATEWAY_BUILTIN_MEMORY=0/1` or `/ui`.
+- **External memory MCP conflict detection & 1-click auto-yield**: Automatically detects enabled external memory servers in MCP Hub (e.g. `magpie-memory`, `mem0`, `openmemory`, or tools like `memory_search`/`memory_save`), surfaces a 1-click yield banner in `/ui`, adapts MCP `initialize.instructions` across all 3 states without split-brain dual writes, and hides `memory_manage` cleanly while keeping `collab_board` active when disabled.
+- **Multi-account collaboration board, advisory file leases & Auto Flight Recorder (`gateway/collab_store.py`, MCP `collab_board`)**: Append-only threaded blackboard (`handoff`, `finding`, `question`, `claim`, `done`, plus local `/ui`-only human overseer `directive`), advisory file/prefix leases with concurrent-edit warnings (never hard-blocking), server-stamped multi-account OAuth grant aliases (`oauth_grants.family_id`) with single-grant revocation, and a silent 200-row 72h `activity_trail` Flight Recorder feeding metadata-only hot handoff beacons into MCP `initialize.instructions` and `workspace_spec`.
+- **MCP Hub transparent 40s auto-async promotion (`hub_*` jobs) & `roots/list`**: Raised default bridged child timeout to `300s` (auto-extending up to `600s` via `timeout_sec`); any bridged tool (both `direct` and `mcp_hub_call`) running past `40s` (`TASK_GATEWAY_HUB_SYNC_GRACE_SEC`) seamlessly promotes to a background `hub_*` job without cancelling the child RPC and returns `200 OK` (`promoted_to_async: true`) for unified `job_status(wait_sec=25)` / `job_cancel` polling with zero new MCP tools and single-copy deduplicated output. Added `wait_sec` (`0..45`) to `mcp_hub_call` for instant async submission, plus MCP `roots/list` capability support for child stdio servers.
+- **Local Console `/ui` 6th tab (Memory & Board) + OAuth Grant Aliases**: Lazy-loaded Memory & Board tab with Human Overseer quick-post bar, active lease force-release, Promote to Memory, Copy Handoff Prompt, external-memory conflict/delegated banners, and per-grant alias/revoke controls in Overview.
+- **Comprehensive v0.9.0 test suites**: Added `tests/test_v090_memory_collab_identity.py` (10 tests) and `tests/test_v090_audit_hardening.py` (5 tests), expanding automated unit coverage to 63 tests + 39 cross-platform E2E checks.
+
+### Changed & Hardened
+- **Project `.venv` auto-detection & `wt` defaults**: `pytest` and `python_check` now walk upward from `cwd` to workspace root to auto-discover non-symlinked `.venv`/`venv` Python interpreters before falling back to `sys.executable`; `exec_tool(tool="wt", args=["list"])` now defaults to `cwd`, and `wt` supports `@mount:rw` repositories with repo-level merge locking and caller attribution.
+- **Search, outline, compaction & token efficiency**: Preserved leading/trailing spaces in `files_search` / `files_search_batch` patterns; surfaced ripgrep exit-code 2 regex syntax errors as `400 / ok: false` instead of silent 0 matches; added `case_sensitive` to `files_search` MCP schema; excluded `.venv`, `__pycache__`, `.pytest_cache`, `*.egg-info`, and OS swap/hibernation files from `files_list`; added 1-level nested function expansion to Python AST `files_outline`; protected valid JSON and short outputs from generic log compaction while recognizing `-m pytest -q`; unified Power/Standard `files_patch(verify="python_check ...")`; omitted redundant REST `endpoints` on MCP `workspace_spec`; capped `mcp_hub_search` descriptions to 200 chars; normalized contradictory child Hub annotations (`readOnlyHint=True => destructiveHint=False`); rewrote dot-bearing first sentences in MCP tool descriptions; persisted original `display_command` in `proc_manage` instead of PowerShell `-EncodedCommand` wrappers.
+- **Concurrency & security hardening**: Added 64-slot ordered path locks (preventing AB-BA deadlocks) and `sha256` concurrent-modification guards on `rollback_on_fail`; filtered non-dev desktop/proxy/AV processes from `workspace_spec(ports)`; blocked protected local browser/proxy/GUI control ports (`2375`, `7890`, `7897`, `8384`, `9097`, `9222`, `9223`, `19222`-`19224`, configurable via env) and forced `[REDACTED]` on sensitive response headers (`Set-Cookie`, `Authorization`, `Proxy-Authenticate`, etc.) in `local_http_check`; stripped cross-session `cwd` from `shell_exec` `sleep_rejected` responses; fixed CSS flexbox collapse in the `/ui` Scan Local MCPs modal.
+
 ## [0.8.0] - 2026-12-08
 
 ### Added
@@ -111,7 +126,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 - Initial public release of `local-agent-gateway-kit`: loopback Starlette/Uvicorn REST task gateway (`/v1/*`, `/jobs`), `session_sync.py` SQLite WAL handoff (`ACTIVE_SESSIONS.md`), `wt.py` worktree manager, `init.py` setup script, Windows/Linux CI, SVG architecture diagram, and English/Chinese READMEs.
 
-[Unreleased]: https://github.com/mingzi206-gh/GemBridge/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/mingzi206-gh/GemBridge/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/mingzi206-gh/GemBridge/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/mingzi206-gh/GemBridge/compare/v0.7.1...v0.8.0
 [0.7.1]: https://github.com/mingzi206-gh/GemBridge/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/mingzi206-gh/GemBridge/compare/v0.6.2...v0.7.0

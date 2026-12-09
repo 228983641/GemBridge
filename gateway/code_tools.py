@@ -74,34 +74,44 @@ def _outline_python_ast(text: str, max_symbols: int) -> list[dict[str, Any]] | N
     lines = text.splitlines()
     symbols: list[dict[str, Any]] = []
 
-    def _visit(nodes: list[ast.stmt], parent: str = "") -> None:
+    def _visit(nodes: list[ast.stmt], parent: str = "", *, fn_depth: int = 0) -> None:
         for node in nodes:
             if len(symbols) >= max_symbols:
                 return
             if isinstance(node, ast.ClassDef):
+                full_name = f"{parent}.{node.name}" if parent else node.name
                 sig = _trim_sig(lines[node.lineno - 1]) if 1 <= node.lineno <= len(lines) else f"class {node.name}:"
                 symbols.append(
                     {
                         "kind": "class",
-                        "name": f"{parent}.{node.name}" if parent else node.name,
+                        "name": full_name,
                         "line": node.lineno,
                         "end_line": getattr(node, "end_lineno", node.lineno),
                         "signature": sig,
                     }
                 )
-                _visit(node.body, f"{parent}.{node.name}" if parent else node.name)
+                _visit(node.body, full_name, fn_depth=fn_depth)
             elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                kind = "method" if parent else ("async_function" if isinstance(node, ast.AsyncFunctionDef) else "function")
+                full_name = f"{parent}.{node.name}" if parent else node.name
+                is_async = isinstance(node, ast.AsyncFunctionDef)
+                if fn_depth > 0:
+                    kind = "nested_async_function" if is_async else "nested_function"
+                elif parent:
+                    kind = "method"
+                else:
+                    kind = "async_function" if is_async else "function"
                 sig = _trim_sig(lines[node.lineno - 1]) if 1 <= node.lineno <= len(lines) else f"def {node.name}(...):"
                 symbols.append(
                     {
                         "kind": kind,
-                        "name": f"{parent}.{node.name}" if parent else node.name,
+                        "name": full_name,
                         "line": node.lineno,
                         "end_line": getattr(node, "end_lineno", node.lineno),
                         "signature": sig,
                     }
                 )
+                if fn_depth < 1:
+                    _visit(node.body, full_name, fn_depth=fn_depth + 1)
 
     _visit(tree.body)
     return symbols

@@ -17,10 +17,11 @@ It requires no custom domain, runs with two Python dependencies (`starlette`, `u
 ## What it does
 
 - **Native Remote MCP (`/mcp`)**: Streamable HTTP (`2025-11-25`, including `notifications/progress` SSE keepalive streaming when `progressToken` is supplied) with built-in OAuth 2.1 (PKCE S256, Dynamic Client Registration, 2-minute one-time pairing codes, refresh token family revocation) and Bearer auth.
-- **Built for Cloud-Web Speed**: Atomic edit + inline verify + optional auto-rollback (`files_patch(..., verify="pytest ...", rollback_on_fail=true)`), framework-aware test/build log compaction (`compact=true`), batched search/glob/outline (`files_search_batch`, up to 8 concurrent queries per turn), 1-shot session orientation (`workspace_spec(include=["tree", "git", "runtime", "ports", "hub"])`), event-driven smart waits (`wait_sec` up to 25s on jobs and persistent processes with incremental log offsets), and pure-sleep fast-fail guardrails.
-- **Local Control Center (`/ui`)**: Loopback-only web console (`http://127.0.0.1:8787/ui`, returns `404` on any proxied request) to change folders, switch permission profiles live, issue 2-minute pairing codes, manage mounted directories, inspect background processes, and roll back file edits.
-- **Local MCP Hub**: Imports existing local `stdio` MCP servers from Claude Desktop, Claude Code, Cursor, Antigravity, Gemini CLI, VS Code, Windsurf, and Codex CLI, plus curated 1-click desktop/browser presets (`chrome-devtools` with auto-CDP detection, `playwright`, `context7`, `memory`, `sequential-thinking`), `direct`/`catalog` routing, and 48 KB output budgets.
-- **Automatic Snapshots & Guardrails**: Saves pre-mutation file snapshots with diff/rollback, keeps `.env`, `.ssh`, private keys, OS core directories, and `~/.local-agent-gateway` isolated, and redacts secrets from tool output.
+- **Built for Cloud-Web Speed**: Atomic edit + inline verify + optional auto-rollback (`files_patch(..., verify="pytest ...", rollback_on_fail=true)` with `.venv` auto-detection and `sha256` concurrent-edit guard), framework-aware test/build log compaction (`compact=true`), batched search/glob/outline (`files_search_batch`, up to 8 concurrent queries per turn), 1-shot session orientation (`workspace_spec(include=["tree", "git", "runtime", "ports", "hub", "memory"])`), event-driven smart waits (`wait_sec` up to 25s), and pure-sleep fast-fail guardrails.
+- **Persistent Local Memory & Multi-Account Handoff**: Zero-dependency SQLite WAL + FTS5 shared memory (`memory_manage`, 3-layer progressive disclosure, human-pinned rules, automatic conflict detection & 1-click yield if you already run an external memory MCP like `magpie-memory` or `mem0`), plus a multi-account coordination board (`collab_board`), advisory file leases, OAuth grant aliases, and a silent Auto Flight Recorder (`activity_trail`) for 1-turn handoffs across accounts and IDEs.
+- **Local Control Center (`/ui`)**: Loopback-only web console (`http://127.0.0.1:8787/ui`, returns `404` on any proxied request) to change folders, switch permission profiles live, manage OAuth grant aliases and 2-minute pairing codes, post human overseer directives, inspect background processes, and roll back file edits.
+- **Local MCP Hub with 40s Auto-Async Promotion**: Imports existing local `stdio` MCP servers from Claude Desktop, Claude Code, Cursor, Antigravity, Gemini CLI, VS Code, Windsurf, and Codex CLI, supports MCP `roots/list`, curated 1-click presets, `direct`/`catalog` routing, and automatically promotes slow bridged calls (>40s) into background `hub_*` jobs polled via `job_status` without hitting cloud 60s HTTP timeouts.
+- **Automatic Snapshots & Guardrails**: Saves pre-mutation file snapshots with diff/rollback, keeps `.env`, `.ssh`, private keys, OS core directories, protected local control ports (CDP/proxy/GUI), and `~/.local-agent-gateway` isolated, and redacts secrets and `Set-Cookie`/`Authorization` headers from tool output.
 
 ## Quickstart
 
@@ -35,9 +36,9 @@ uvx gembridge up --workspace /path/to/your/code
 # Or install persistently via pip / uv tool (recommended for daily use & OS services)
 pip install gembridge
 gembridge up                                            # opens loopback /ui setup on first run
-gembridge up --workspace /path/to/your/code             # Power mode (default, 22 tools)
-gembridge up --workspace /path/to/your/code --standard  # Standard mode (20 allowlisted tools, no shell)
-gembridge up --workspace /path/to/your/code --read-only # Read-only mode (13 read-only tools)
+gembridge up --workspace /path/to/your/code             # Power mode (default, 24 tools)
+gembridge up --workspace /path/to/your/code --standard  # Standard mode (22 allowlisted tools, no shell)
+gembridge up --workspace /path/to/your/code --read-only # Read-only mode (15 read-only tools)
 ```
 
 `gembridge up` initializes `~/.local-agent-gateway` on first launch, generates a 64-hex `TASK_GATEWAY_TOKEN` with owner-only ACLs, starts the local gateway plus HTTPS tunnel (`--tunnel auto` prefers Tailscale Funnel over `cloudflared`), hot-syncs the live tunnel URL to `/ui` (without polluting `gateway.env` with ephemeral `trycloudflare.com` URLs), and prints both your `/mcp` URL and `http://127.0.0.1:8787/ui`.
@@ -86,9 +87,9 @@ Switch profiles live in `/ui` or via `TASK_GATEWAY_SECURITY_PROFILE` in `gateway
 
 | Profile | Native MCP tools | Capabilities |
 | :--- | :--- | :--- |
-| `power` *(default)* | 22 | Full workspace edits, `files_search_batch`, `checkpoints_manage`, `shell_exec`, persistent dev servers (`proc_manage`), guarded `git push` |
-| `standard` | 20 | Workspace edits, `files_search_batch`, `checkpoints_manage`, and 10 allowlisted runners (`git`, `rg`, `pytest`, `python_check`, `npm_test`, `bun_test`, `go_test`, `cargo_check`, `session_sync`, `wt`), no arbitrary shell |
-| `readonly` | 13 | Listing, globbing, search, batch search, outlines, file/image reads, `workspace_spec`, and read-only `git` / loopback `GET` probes only |
+| `power` *(default)* | 24 | Full workspace edits, `files_search_batch`, `checkpoints_manage`, `memory_manage`, `collab_board`, `shell_exec`, persistent dev servers (`proc_manage`), guarded `git push` |
+| `standard` | 22 | Workspace edits, `files_search_batch`, `checkpoints_manage`, `memory_manage`, `collab_board`, and 10 allowlisted runners (`git`, `rg`, `pytest`, `python_check`, `npm_test`, `bun_test`, `go_test`, `cargo_check`, `session_sync`, `wt`), no arbitrary shell |
+| `readonly` | 15 | Listing, globbing, search, batch search, outlines, file/image reads, read-only `memory_manage`/`collab_board`, `workspace_spec`, and read-only `git` / loopback `GET` probes only |
 
 - **Extra folders (`@mount`)**: Add additional directories visually in `/ui` or via `TASK_GATEWAY_EXTRA_ROOTS=docs:ro=/path/to/docs;libs:rw=/path/to/libs`, accessible as `@docs/...` and `@libs/...` with per-mount read-only or read-write controls.
 - **Whole-drive access (opt-in, default OFF)**: Disabled by default to prevent accidental full-disk scans. Toggle `TASK_GATEWAY_ALLOW_BROAD_ROOTS` on in `/ui` if you want to mount local drives or select a drive root; the control directory, credential files, and OS core folders (`C:\Windows`, `Program Files`, `/proc`, `/sys`, `/dev`, `/etc`, `/usr`, `/System`, `/Library`) remain isolated.

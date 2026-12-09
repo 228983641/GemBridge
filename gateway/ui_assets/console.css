@@ -1414,6 +1414,7 @@ dialog h2 {
 }
 .fp-item {
   width: 100%;
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -1442,8 +1443,22 @@ dialog h2 {
 .check-line { display: inline-flex; align-items: center; gap: 7px; font-size: 0.83rem; color: var(--text-2); cursor: pointer; }
 
 /* Discover List */
-.disc-list { max-height: 320px; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; }
-.disc-group { border: 1px solid var(--border); border-radius: var(--radius-md); overflow: hidden; background: var(--card-bg); }
+.disc-list {
+  max-height: min(52vh, 420px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-right: 4px;
+}
+.disc-group {
+  flex-shrink: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+  background: var(--card-bg);
+}
 .disc-source {
   font-size: 0.8rem;
   font-weight: 600;
@@ -1688,6 +1703,449 @@ dialog h2 {
   color: var(--muted);
 }
 
+/* Hidden Helper Overrides for Flex/Grid Containers */
+.stack[hidden],
+.field[hidden],
+.mem-disabled-banner[hidden],
+.lease-panel[hidden],
+.seg-badge[hidden],
+#pairing-alias-tag[hidden] {
+  display: none !important;
+}
+
+/* Pairing Alias & OAuth Grants Actions */
+.pairing-controls {
+  align-items: center;
+}
+.pairing-alias-input {
+  width: 172px;
+  padding: 4px 8px;
+  font-size: 0.78rem;
+  line-height: 1.35;
+}
+.oauth-acts {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.oauth-client-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+/* Memory & Collab Board View */
+.mem-toggle-box {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 3px 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--card-bg);
+}
+.mem-toggle-lbl {
+  font-size: 0.78rem;
+  font-weight: 500;
+  color: var(--text-2);
+  white-space: nowrap;
+}
+.mem-disabled-banner,
+.mem-conflict-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 9px 13px;
+  border-radius: var(--radius-md);
+  font-size: 0.81rem;
+  line-height: 1.45;
+}
+.mem-disabled-banner {
+  border: 1px solid var(--border);
+  border-left: 2px solid var(--accent);
+  background: var(--subtle-bg);
+  color: var(--text-2);
+}
+.mem-conflict-banner {
+  border: 1px solid var(--warn-border);
+  border-left: 2px solid var(--warn-text);
+  background: var(--warn-bg);
+  color: var(--warn-text);
+}
+.mem-subnav {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+.seg button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+}
+.seg-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 5px;
+  min-width: 17px;
+  height: 16px;
+  border-radius: 999px;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 0.68rem;
+  font-weight: 600;
+  background: var(--hover-bg);
+  color: var(--text-2);
+  line-height: 1;
+}
+.seg-badge.warn {
+  background: var(--warn-bg);
+  color: var(--warn-text);
+  border: 1px solid var(--warn-border);
+}
+
+/* Memory Filter Bar & Cards */
+.mem-toolbar {
+  gap: 8px 10px;
+}
+.mem-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+  flex: 1;
+  min-width: 0;
+}
+.mem-search-input {
+  min-width: 170px;
+  max-width: 240px;
+  flex: 1;
+  padding: 4px 9px;
+  font-size: 0.82rem;
+}
+.mem-select {
+  padding: 4px 8px;
+  font-size: 0.8rem;
+  max-width: 180px;
+}
+.mem-pin-check {
+  font-size: 0.8rem;
+  white-space: nowrap;
+  padding: 0 2px;
+}
+.mem-list {
+  display: flex;
+  flex-direction: column;
+}
+.mem-card {
+  padding: 12px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  background: var(--card-bg);
+  transition: background-color 110ms var(--ease);
+}
+.mem-card + .mem-card {
+  border-top: 1px solid var(--border);
+}
+.mem-card:hover {
+  background: var(--subtle-bg);
+}
+.mem-card.is-pinned {
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+.mem-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+}
+.mem-card-badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+.mem-card-acts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.mem-card-title {
+  font-size: 0.92rem;
+  font-weight: 600;
+  color: var(--text);
+  line-height: 1.38;
+  word-break: break-word;
+}
+.mem-card-summary {
+  margin: 0;
+  font-size: 0.82rem;
+  color: var(--text-2);
+  line-height: 1.48;
+  word-break: break-word;
+}
+details.mem-details {
+  margin-top: 1px;
+}
+details.mem-details summary {
+  cursor: pointer;
+  font-size: 0.76rem;
+  font-weight: 500;
+  color: var(--muted);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  list-style: none;
+  user-select: none;
+}
+details.mem-details summary::-webkit-details-marker { display: none; }
+details.mem-details summary::before {
+  content: "▸";
+  display: inline-block;
+  font-size: 0.72rem;
+  transition: transform 120ms var(--ease);
+}
+details.mem-details[open] summary::before { transform: rotate(90deg); }
+details.mem-details summary:hover { color: var(--text); }
+.mem-content-body {
+  margin-top: 6px;
+  padding: 9px 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--code-bg);
+  color: var(--code-text);
+  font-family: var(--font-mono);
+  font-size: 0.77rem;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 280px;
+  overflow: auto;
+  user-select: text;
+}
+.mem-card-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+  margin-top: 2px;
+}
+
+/* Active File Leases Strip */
+.lease-panel {
+  border-color: var(--warn-border);
+}
+.lease-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 14px;
+  background: var(--warn-bg);
+  border-bottom: 1px solid var(--warn-border);
+}
+.lease-head-title {
+  font-size: 0.81rem;
+  font-weight: 600;
+  color: var(--warn-text);
+}
+.lease-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 9px 14px;
+  background: var(--card-bg);
+}
+.lease-row + .lease-row {
+  border-top: 1px solid var(--border);
+}
+.lease-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  min-width: 0;
+  flex: 1;
+}
+.lease-path {
+  font-family: var(--font-mono);
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--text);
+  word-break: break-all;
+}
+.lease-note {
+  font-size: 0.78rem;
+  color: var(--muted);
+  word-break: break-word;
+}
+
+/* Human Overseer Quick-Post Composer */
+.collab-composer {
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+.collab-form-row {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+.collab-field-inline {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.collab-field-inline label {
+  font-size: 0.73rem;
+  font-weight: 500;
+  color: var(--muted);
+}
+.collab-in-sm {
+  width: 100%;
+  padding: 4px 8px;
+  font-size: 0.8rem;
+}
+.collab-form-body-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+}
+.collab-textarea {
+  font-family: var(--font-sans);
+  font-size: 0.84rem;
+  min-height: 54px;
+  max-height: 180px;
+  line-height: 1.48;
+  flex: 1;
+}
+.collab-submit-btn {
+  height: 34px;
+  flex-shrink: 0;
+}
+
+/* Collab Board Toolbar & Posts */
+.collab-toolbar {
+  gap: 8px 10px;
+}
+.thread-pills {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  flex: 1;
+  min-width: 0;
+}
+.thread-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--card-bg);
+  color: var(--text-2);
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 110ms var(--ease), color 110ms var(--ease), border-color 110ms var(--ease);
+}
+.thread-pill:hover {
+  background: var(--hover-bg);
+  color: var(--text);
+}
+.thread-pill[aria-pressed="true"] {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-fg);
+  font-weight: 600;
+}
+.collab-toolbar-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+.collab-list {
+  display: flex;
+  flex-direction: column;
+}
+.collab-post {
+  padding: 12px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  background: var(--card-bg);
+  transition: background-color 110ms var(--ease);
+}
+.collab-post + .collab-post {
+  border-top: 1px solid var(--border);
+}
+.collab-post:hover {
+  background: var(--subtle-bg);
+}
+.collab-post.is-human {
+  box-shadow: inset 2px 0 0 var(--ok-text);
+}
+.collab-post-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+}
+.collab-post-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px 6px;
+  min-width: 0;
+}
+.collab-author {
+  font-size: 0.84rem;
+  font-weight: 600;
+  color: var(--text);
+}
+.collab-post-acts {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.collab-post-body {
+  font-size: 0.85rem;
+  color: var(--text);
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-word;
+  user-select: text;
+}
+.collab-post-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px 8px;
+}
+
 /* Responsive Collapse */
 @media (max-width: 820px) {
   .shell { grid-template-columns: 1fr; }
@@ -1721,6 +2179,10 @@ dialog h2 {
   .mode-card:last-child, .glance-tile:last-child { border-bottom: none; }
   .pause-box-text { align-items: flex-start; }
   .path-inline { max-width: 100%; }
+  .pairing-alias-input { width: 100%; }
+  .mem-search-input { max-width: none; }
+  .collab-form-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .collab-form-body-row { flex-direction: column; align-items: stretch; }
 }
 
 @media (prefers-reduced-motion: reduce) {

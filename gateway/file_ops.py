@@ -12,6 +12,7 @@ import collections
 import csv
 import fnmatch
 import functools
+import hashlib
 import io
 import os
 from pathlib import Path
@@ -462,7 +463,7 @@ async def _execute_single_search(
 
         try:
             async with ctx.get_sync_semaphore():
-                _, out_b, _ = await asyncio.to_thread(
+                rg_rc, out_b, err_b = await asyncio.to_thread(
                     _run_sync_proc,
                     cmd,
                     base_root,
@@ -470,6 +471,9 @@ async def _execute_single_search(
                     20,
                     max_buf_bytes=ctx.max_sync_proc_buf_bytes,
                 )
+            if rg_rc == 2:
+                err_msg = ctx.redact(_decode_bytes(err_b).strip())[:300]
+                raise ValueError(f"Invalid regex or ripgrep error: {err_msg or 'exit code 2'}")
             raw_lines = [ln for ln in _decode_bytes(out_b).splitlines() if ln.strip()]
             allowed_lines: list[str] = []
             for ln in raw_lines:
@@ -530,7 +534,34 @@ def list_workspace_tree_bfs(
     """Bounded BFS directory listing for GET /v1/files/list."""
     entries: list[dict[str, str]] = []
     seen_entries: set[str] = set()
-    skip_dirs = {".git", ".worktrees", "node_modules", "__pycache__", ".venv", "venv", "dist", "build", "target"}
+    skip_dirs = {
+        ".git",
+        ".worktrees",
+        "node_modules",
+        "__pycache__",
+        ".venv",
+        "venv",
+        "dist",
+        "build",
+        "target",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".tox",
+        ".nox",
+        ".next",
+        ".nuxt",
+        ".turbo",
+        ".cache",
+        "$recycle.bin",
+        "system volume information",
+    }
+    skip_files = {
+        "hiberfil.sys",
+        "swapfile.sys",
+        "pagefile.sys",
+        "dumpstack.log.tmp",
+    }
     timed_out = False
     truncated = False
 
@@ -582,13 +613,18 @@ def list_workspace_tree_bfs(
                 continue
             if _is_sensitive_path(ctx, child, c_rel, base_root=base_root):
                 continue
+            name_low = name.lower()
+            if is_dir and (name_low in skip_dirs or name_low.endswith(".egg-info")):
+                continue
+            if not is_dir and name_low in skip_files:
+                continue
             disp = f"{root_prefix}/{c_rel}" if root_prefix else c_rel
             key = os.path.normcase(disp)
             if key in seen_entries:
                 continue
             seen_entries.add(key)
             entries.append({"path": disp, "type": "dir" if is_dir else "file"})
-            if is_dir and d < depth and name not in skip_dirs:
+            if is_dir and d < depth:
                 q.append((child, d + 1))
 
     return entries, truncated or len(entries) >= 300, timed_out
@@ -760,6 +796,54 @@ def _safe_create_checkpoint(ctx: GatewayContext, action: str, targets: list[tupl
         return None
 
 
+def _checkpoint_target_paths(ctx: GatewayContext, cp_id: str) -> list[Path]:
+    """Read target abs_paths stored in a checkpoint's meta.json so restores can acquire path locks."""
+    try:
+        cp_dir = ctx.checkpoints._cp_dir(cp_id)
+        meta = ctx.checkpoints._read_meta(cp_dir)
+    except Exception:
+        return []
+    if not isinstance(meta, dict):
+        return []
+    files = meta.get("files")
+    if not isinstance(files, list):
+        return []
+    out: list[Path] = []
+    for entry in files:
+        if isinstance(entry, dict) and entry.get("abs_path"):
+            out.append(Path(str(entry["abs_path"])))
+    return out
+
+
+def _collect_write_advisories(
+    ctx: GatewayContext,
+    rel_paths: list[str],
+    abs_paths: list[Path],
+    caller: Any | None,
+) -> dict[str, Any]:
+    """Check advisory leases and recent cross-principal writes; never hard-blocks."""
+    if caller is None:
+        return {}
+    pid = str(getattr(caller, "principal_id", "") or "")
+    auth = str(getattr(caller, "author", "") or "")
+    extra: dict[str, Any] = {}
+    if ctx.collab is not None and rel_paths:
+        try:
+            conflicts = ctx.collab.check_write_conflicts(rel_paths, pid)
+            if conflicts:
+                extra["lease_warning"] = conflicts
+        except Exception:
+            pass
+    if abs_paths:
+        try:
+            recent = ctx.check_and_record_recent_write(abs_paths, pid, auth)
+            if recent:
+                extra["concurrent_edit_warning"] = recent
+        except Exception:
+            pass
+    return extra
+
+
 def _decode_file_preserving_meta(raw: bytes) -> tuple[str, str, str, bool]:
     """Decode text file bytes returning `(lf_text, native_eol, encoding, has_utf8_bom)`."""
     if b"\x00" in raw[:4096]:
@@ -857,6 +941,9 @@ async def _execute_multi_file_patch(
     ip: str,
     endpoint: str,
     files_spec: Any,
+    *,
+    caller: Any | None = None,
+    post_hashes_out: dict[Path, str] | None = None,
 ) -> JSONResponse:
     if not isinstance(files_spec, list) or not files_spec:
         return _error_json(ctx, 400, "'files' must be a non-empty list of {path, edits}")
@@ -888,15 +975,7 @@ async def _execute_multi_file_patch(
             plans.append(plan)
         return plans
 
-    plans = await asyncio.to_thread(_plan_all)
-    cp_id = await asyncio.to_thread(
-        _safe_create_checkpoint,
-        ctx,
-        "files_patch_multi",
-        [(p["resolved"], p["rel"]) for p in plans],
-    )
-
-    def _commit_all() -> dict[str, Any] | None:
+    def _commit_all(plans: list[dict[str, Any]]) -> dict[str, Any] | None:
         committed: list[dict[str, Any]] = []
         for p in plans:
             try:
@@ -919,7 +998,41 @@ async def _execute_multi_file_patch(
                 }
         return None
 
-    commit_err = await asyncio.to_thread(_commit_all)
+    def _locked_multi_patch() -> tuple[list[dict[str, Any]], str | None, dict[str, Any] | None, dict[Path, str], dict[str, Any]]:
+        lock_paths: list[Path] = []
+        for f_idx, item in enumerate(files_spec):
+            if not isinstance(item, dict):
+                raise _PatchPlanError(400, f"files[{f_idx}] must be an object with 'path' and 'edits'")
+            raw_p = str(item.get("path", "")).strip()
+            if not raw_p:
+                raise _PatchPlanError(400, f"files[{f_idx}].path is required")
+            res_p, _ = resolve_workspace_path(ctx, raw_p, for_write=True, must_exist=True)
+            lock_paths.append(res_p)
+        with ctx.acquire_path_locks(lock_paths):
+            plans = _plan_all()
+            cp_id = _safe_create_checkpoint(
+                ctx,
+                "files_patch_multi",
+                [(p["resolved"], p["rel"]) for p in plans],
+            )
+            commit_err = _commit_all(plans)
+            post_hashes: dict[Path, str] = {}
+            if commit_err is None:
+                for p in plans:
+                    post_hashes[p["resolved"]] = hashlib.sha256(p["out_bytes"]).hexdigest()
+        advisories: dict[str, Any] = {}
+        if commit_err is None:
+            advisories = _collect_write_advisories(
+                ctx,
+                [str(p["rel"]) for p in plans],
+                [p["resolved"] for p in plans],
+                caller,
+            )
+        return plans, cp_id, commit_err, post_hashes, advisories
+
+    plans, cp_id, commit_err, post_hashes, advisories = await asyncio.to_thread(_locked_multi_patch)
+    if post_hashes_out is not None and post_hashes:
+        post_hashes_out.update(post_hashes)
     if commit_err is not None:
         audit_event(
             ctx,
@@ -959,24 +1072,24 @@ async def _execute_multi_file_patch(
             "total_edits": total_edits,
         },
     )
-    return JSONResponse(
-        {
-            "ok": True,
-            "total_files": len(plans),
-            "total_edits": total_edits,
-            "checkpoint_id": cp_id,
-            "files": [
-                {
-                    "path": p["rel"],
-                    "edits_applied": p["edits_applied"],
-                    "bytes": len(p["out_bytes"]),
-                    "eol": p["eol"],
-                    "encoding": p["encoding"],
-                }
-                for p in plans
-            ],
-        }
-    )
+    resp_body: dict[str, Any] = {
+        "ok": True,
+        "total_files": len(plans),
+        "total_edits": total_edits,
+        "checkpoint_id": cp_id,
+        "files": [
+            {
+                "path": p["rel"],
+                "edits_applied": p["edits_applied"],
+                "bytes": len(p["out_bytes"]),
+                "eol": p["eol"],
+                "encoding": p["encoding"],
+            }
+            for p in plans
+        ],
+    }
+    resp_body.update(advisories)
+    return JSONResponse(resp_body)
 
 
 def _validate_recursive_delete_subtree(ctx: GatewayContext, target_dir: Path, base_root: Path) -> None:
@@ -1330,6 +1443,83 @@ _WIN_NOISY_EPHEMERAL_PROCS = frozenset(
     {"svchost.exe", "services.exe", "lsass.exe", "wininit.exe", "system", "system idle process"}
 )
 
+_NON_DEV_NOISY_PROC_STEMS = frozenset(
+    {
+        "qq",
+        "wechat",
+        "weixin",
+        "dingtalk",
+        "feishu",
+        "lark",
+        "mihomo",
+        "verge-mihomo",
+        "clash",
+        "clash-verge",
+        "clash-meta",
+        "syncthing",
+        "avservice",
+        "avguard",
+        "msmpeng",
+        "sqlservr",
+        "sqlbrowser",
+        "sqlwriter",
+        "chrome",
+        "msedge",
+        "firefox",
+        "brave",
+        "opera",
+        "spotify",
+        "steam",
+        "steamwebhelper",
+        "discord",
+        "telegram",
+        "everything",
+        "ditto",
+        "cloudflared",
+        "tailscaled",
+        "antigravity",
+    }
+)
+
+_DEV_RUNTIME_PROC_STEMS = frozenset(
+    {
+        "node",
+        "bun",
+        "deno",
+        "python",
+        "pythonw",
+        "python3",
+        "uvicorn",
+        "gunicorn",
+        "hypercorn",
+        "go",
+        "cargo",
+        "java",
+        "javaw",
+        "ruby",
+        "php",
+        "dotnet",
+        "postgres",
+        "redis-server",
+        "redis",
+        "mysqld",
+        "mongod",
+        "nginx",
+        "caddy",
+        "vite",
+        "esbuild",
+        "ollama",
+        "dockerd",
+        "com.docker.backend",
+        "lm studio",
+        "lmstudio",
+        "streamlit",
+        "gradio",
+        "hugo",
+        "mkdocs",
+    }
+)
+
 
 def _infer_service_from_process(proc_name: str) -> str:
     if not proc_name:
@@ -1502,7 +1692,9 @@ def _spec_collect_ports(ctx: GatewayContext, eff_shell: bool) -> dict[str, Any]:
     candidates: list[tuple[tuple[int, int], dict[str, Any]]] = []
     for p in sorted(found_ports):
         proc_name = port_procs.get(p, "")
-        if os.name == "nt" and p >= 49152 and proc_name.lower() in _WIN_NOISY_EPHEMERAL_PROCS:
+        proc_low = proc_name.strip().lower()
+        proc_stem = proc_low[:-4] if proc_low.endswith(".exe") else proc_low
+        if os.name == "nt" and p >= 49152 and proc_low in _WIN_NOISY_EPHEMERAL_PROCS:
             continue
         matched_proc_id: str | None = None
         matched_label: str = ""
@@ -1512,6 +1704,15 @@ def _spec_collect_ports(ctx: GatewayContext, eff_shell: bool) -> dict[str, Any]:
                 matched_proc_id = str(pr.get("proc_id") or "")
                 matched_label = str(pr.get("label") or "")
                 break
+        # Filter out non-dev desktop apps, proxies, AV, and random OS listeners (privacy & signal).
+        if not matched_proc_id:
+            if proc_stem and proc_stem in _NON_DEV_NOISY_PROC_STEMS:
+                continue
+            if proc_stem:
+                if p not in _KNOWN_DEV_PORTS and proc_stem not in _DEV_RUNTIME_PROC_STEMS:
+                    continue
+            elif p not in _KNOWN_DEV_PORTS and p >= 49152:
+                continue
         svc = _KNOWN_DEV_PORTS.get(p, "") or _infer_service_from_process(proc_name)
         item: dict[str, Any] = {"port": p, "service": svc}
         if proc_name:

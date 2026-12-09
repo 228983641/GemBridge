@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import collections
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 import logging
 from logging.handlers import RotatingFileHandler
@@ -21,7 +22,8 @@ from pathlib import Path
 import secrets
 import subprocess
 import threading
-from typing import Any, Callable
+import time
+from typing import Any, Callable, Iterator, Sequence
 
 from . import code_tools
 from . import config as cfg
@@ -105,6 +107,7 @@ class RuntimeConfig:
         allow_broad_roots: bool = False,
         allow_desktop_handoff: bool = False,
         allow_clipboard_read: bool = False,
+        builtin_memory_enabled: bool = True,
         public_url: str,
         setup_required: bool,
         api_token: str,
@@ -121,6 +124,7 @@ class RuntimeConfig:
         self._allow_broad_roots = bool(allow_broad_roots)
         self._allow_desktop_handoff = bool(allow_desktop_handoff)
         self._allow_clipboard_read = bool(allow_clipboard_read)
+        self._builtin_memory_enabled = bool(builtin_memory_enabled)
         self._public_url = public_url
         self._setup_required = setup_required
         self._api_token = api_token
@@ -139,6 +143,7 @@ class RuntimeConfig:
                 "allow_broad_roots": self._allow_broad_roots,
                 "allow_desktop_handoff": self._allow_desktop_handoff,
                 "allow_clipboard_read": self._allow_clipboard_read,
+                "builtin_memory_enabled": self._builtin_memory_enabled,
                 "public_url": self._public_url,
                 "setup_required": self._setup_required,
                 "api_token": self._api_token,
@@ -196,6 +201,10 @@ class RuntimeConfig:
         with self._lock:
             return self._allow_clipboard_read
 
+    def is_builtin_memory_enabled(self) -> bool:
+        with self._lock:
+            return self._builtin_memory_enabled
+
     def apply_update(
         self,
         *,
@@ -205,6 +214,7 @@ class RuntimeConfig:
         allow_broad_roots: bool | None = None,
         allow_desktop_handoff: bool | None = None,
         allow_clipboard_read: bool | None = None,
+        builtin_memory_enabled: bool | None = None,
         public_url: str | None = None,
         setup_required: bool | None = None,
         api_token: str | None = None,
@@ -214,6 +224,7 @@ class RuntimeConfig:
             prev_profile = self._security_profile
             prev_setup = self._setup_required
             prev_desktop = self._allow_desktop_handoff
+            prev_builtin_memory = self._builtin_memory_enabled
             if workspace_root is not None:
                 self._workspace_root = workspace_root
             if extra_mounts is not None:
@@ -235,6 +246,8 @@ class RuntimeConfig:
                 self._allow_desktop_handoff = bool(allow_desktop_handoff)
             if allow_clipboard_read is not None:
                 self._allow_clipboard_read = bool(allow_clipboard_read)
+            if builtin_memory_enabled is not None:
+                self._builtin_memory_enabled = bool(builtin_memory_enabled)
             if public_url is not None:
                 self._public_url = public_url.strip()
             if api_token is not None:
@@ -245,6 +258,7 @@ class RuntimeConfig:
                 (self._security_profile != prev_profile)
                 or (self._setup_required != prev_setup)
                 or (self._allow_desktop_handoff != prev_desktop)
+                or (self._builtin_memory_enabled != prev_builtin_memory)
             )
             snap = self.snapshot()
         if callable(self._on_update):
@@ -264,6 +278,8 @@ class GatewayContext:
     bin_dir: Path
     jobs_db: Path
     oauth_db: Path
+    memory_db: Path
+    collab_db: Path
     audit_log: Path
 
     bind_host: str
@@ -277,6 +293,8 @@ class GatewayContext:
     checkpoints: Any
     procs: Any
     mcp_hub: Any
+    memory: Any
+    collab: Any
 
     max_request_body_bytes: int = MAX_REQUEST_BODY_BYTES
     max_read_lines: int = MAX_READ_LINES
@@ -316,6 +334,14 @@ class GatewayContext:
     write_state_lock: threading.Lock = field(default_factory=threading.Lock)
     writes_paused: bool = False
 
+    path_locks: tuple[threading.Lock, ...] = field(
+        default_factory=lambda: tuple(threading.Lock() for _ in range(64))
+    )
+    recent_writes_lock: threading.Lock = field(default_factory=threading.Lock)
+    recent_writes: collections.OrderedDict[str, tuple[str, str, float]] = field(
+        default_factory=collections.OrderedDict
+    )
+
     auth_fails: collections.OrderedDict[str, collections.deque[float]] = field(
         default_factory=collections.OrderedDict
     )
@@ -353,6 +379,76 @@ class GatewayContext:
         with self.write_state_lock:
             self.writes_paused = bool(paused)
             return self.writes_paused
+
+    @contextmanager
+    def acquire_path_locks(self, paths: Sequence[Path]) -> Iterator[None]:
+        """Acquire striped 64-slot path locks in ascending index order to prevent AB-BA deadlocks."""
+        n_locks = len(self.path_locks)
+        indices = sorted({hash(os.path.normcase(str(p))) % n_locks for p in paths})
+        acquired: list[threading.Lock] = []
+        try:
+            for idx in indices:
+                lk = self.path_locks[idx]
+                lk.acquire()
+                acquired.append(lk)
+            yield
+        finally:
+            for lk in reversed(acquired):
+                lk.release()
+
+    def _display_recent_write_path(self, p: Path) -> str:
+        ws = self.get_workspace_root()
+        rp = p.resolve(strict=False)
+        try:
+            rel = rp.relative_to(ws).as_posix()
+            return rel if rel else "."
+        except ValueError:
+            pass
+        for al, root in self.runtime.get_extra_roots().items():
+            try:
+                rel = rp.relative_to(root.resolve(strict=False)).as_posix()
+                return f"@{al}/{rel}" if rel and rel != "." else f"@{al}"
+            except ValueError:
+                continue
+        return p.name or str(p)
+
+    def check_and_record_recent_write(
+        self,
+        paths: Sequence[Path],
+        principal_id: str,
+        author: str,
+        window_sec: float = 120.0,
+    ) -> list[dict[str, Any]]:
+        """Warn on recent cross-principal writes within `window_sec`, then update bounded 256-entry LRU."""
+        now = time.time()
+        pid = str(principal_id or "")
+        auth = str(author or "")
+        warnings: list[dict[str, Any]] = []
+        seen_keys: set[str] = set()
+        with self.recent_writes_lock:
+            for p in paths:
+                key = os.path.normcase(str(p))
+                if key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                prev = self.recent_writes.get(key)
+                if prev is not None:
+                    prev_pid, prev_author, prev_ts = prev
+                    age = now - prev_ts
+                    if prev_pid != pid and 0.0 <= age <= window_sec:
+                        warnings.append(
+                            {
+                                "path": self._display_recent_write_path(p) if isinstance(p, Path) else str(p),
+                                "last_author": prev_author,
+                                "last_principal_id": prev_pid,
+                                "seconds_ago": round(age, 1),
+                            }
+                        )
+                self.recent_writes[key] = (pid, auth, now)
+                self.recent_writes.move_to_end(key)
+            while len(self.recent_writes) > 256:
+                self.recent_writes.popitem(last=False)
+        return warnings
 
     def get_sync_semaphore(self) -> asyncio.Semaphore:
         try:
@@ -490,9 +586,11 @@ def init_context(
 ) -> GatewayContext:
     """Instantiate a completely isolated GatewayContext bound to `home_dir`."""
     # Deferred sibling imports to keep module import graph strictly acyclic.
+    from . import collab_store
     from . import exec_policy
     from . import file_ops
     from . import jobs_store
+    from . import memory_store
 
     explicit_home = home_dir is not None
     resolved_home = (
@@ -512,6 +610,8 @@ def init_context(
     bin_dir = resolved_home / "bin"
     jobs_db = state_dir / "task_jobs.db"
     oauth_db = state_dir / "oauth.db"
+    memory_db = state_dir / "memory.db"
+    collab_db = state_dir / "collab.db"
     audit_log = log_dir / "task_gateway_audit.jsonl"
 
     state_dir.mkdir(parents=True, exist_ok=True)
@@ -574,6 +674,8 @@ def init_context(
     init_allow_broad_roots = _get_bool("TASK_GATEWAY_ALLOW_BROAD_ROOTS", False)
     init_allow_desktop_handoff = _get_bool("TASK_GATEWAY_ALLOW_DESKTOP_HANDOFF", False)
     init_allow_clipboard_read = _get_bool("TASK_GATEWAY_ALLOW_CLIPBOARD_READ", False)
+    raw_builtin_memory = get_setting("TASK_GATEWAY_BUILTIN_MEMORY", "1").strip().lower()
+    init_builtin_memory_enabled = raw_builtin_memory not in ("0", "false", "off", "no")
 
     ws_raw = get_setting("TASK_GATEWAY_WORKSPACE_ROOT", "") or get_setting("LSM_WORKSPACE_ROOT", "")
     init_workspace = Path(ws_raw).expanduser().resolve() if ws_raw else Path.cwd().resolve()
@@ -598,6 +700,7 @@ def init_context(
         allow_broad_roots=init_allow_broad_roots,
         allow_desktop_handoff=init_allow_desktop_handoff,
         allow_clipboard_read=init_allow_clipboard_read,
+        builtin_memory_enabled=init_builtin_memory_enabled,
         public_url=init_public_url,
         setup_required=init_setup_required,
         api_token=init_token,
@@ -617,6 +720,8 @@ def init_context(
         bin_dir=bin_dir,
         jobs_db=jobs_db,
         oauth_db=oauth_db,
+        memory_db=memory_db,
+        collab_db=collab_db,
         audit_log=audit_log,
         bind_host=BIND_HOST,
         bind_port=bind_port,
@@ -628,6 +733,8 @@ def init_context(
         checkpoints=None,
         procs=None,
         mcp_hub=None,
+        memory=None,
+        collab=None,
         max_file_write_bytes=max_file_write_bytes,
         trusted_proxy_hops=trusted_proxy_hops,
         protect_subdir_governance=protect_subdir_governance,
@@ -659,6 +766,21 @@ def init_context(
         redact_fn=ctx.redact,
         kill_tree_fn=exec_policy._kill_proc_tree,
         on_tools_changed=ctx.notify_hub.notify_tools_changed,
+    )
+
+    def _extra_secrets_fn() -> list[str]:
+        cur_tok = ctx.runtime.get_api_token()
+        return [cur_tok] if cur_tok else []
+
+    ctx.memory = memory_store.MemoryStore(
+        memory_db,
+        redact_fn=ctx.redact,
+        extra_secrets_fn=_extra_secrets_fn,
+    )
+    ctx.collab = collab_store.CollabStore(
+        collab_db,
+        redact_fn=ctx.redact,
+        extra_secrets_fn=_extra_secrets_fn,
     )
 
     jobs_store._init_jobs_db(ctx)

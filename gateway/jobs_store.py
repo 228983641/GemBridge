@@ -171,6 +171,7 @@ def _run_job_worker(
     cwd_resolved: Path,
     timeout_sec: int,
     base_root: Path | None = None,
+    caller_author: str = "",
 ) -> None:
     if not ctx.job_semaphore.acquire(timeout=30.0):
         _db_exec(
@@ -190,7 +191,12 @@ def _run_job_worker(
             "stdout": subprocess.PIPE,
             "stderr": subprocess.PIPE,
             "bufsize": 0,
-            "env": _safe_subprocess_env(ctx, for_internal_tool=tool in ("session_sync", "wt"), base_root=base_root),
+            "env": _safe_subprocess_env(
+                ctx,
+                for_internal_tool=tool in ("session_sync", "wt"),
+                base_root=base_root,
+                caller_author=caller_author,
+            ),
         }
         if os.name == "nt":
             kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -368,14 +374,14 @@ def _get_active_wait_targets(ctx: GatewayContext) -> tuple[list[dict[str, Any]],
     active_jobs = (
         _db_exec(
             ctx,
-            "SELECT job_id, tool, cwd, status FROM jobs WHERE status IN ('queued','running') ORDER BY created_at DESC LIMIT 10",
+            "SELECT job_id, tool, status FROM jobs WHERE status IN ('queued','running') ORDER BY created_at DESC LIMIT 10",
             (),
             fetchall=True,
         )
         or []
     )
     active_procs = [
-        {"proc_id": p.get("proc_id"), "label": p.get("label"), "cwd": p.get("cwd"), "status": p.get("status")}
+        {"proc_id": p.get("proc_id"), "label": p.get("label"), "status": p.get("status")}
         for p in ctx.procs.list_procs()
         if p.get("status") == "running"
     ]

@@ -107,6 +107,18 @@ def _is_within(path: Path, root: Path) -> bool:
         return False
 
 
+def _allowed_gateway_roots() -> list[Path]:
+    ws_root = WORKSPACE_ROOT.resolve()
+    roots: list[Path] = [ws_root]
+    if _is_gateway_mode():
+        raw_wt_root = os.environ.get("LAGK_WT_BASE_ROOT", "").strip()
+        if raw_wt_root:
+            wt_root = Path(raw_wt_root).expanduser().resolve(strict=False)
+            if os.path.normcase(str(wt_root)) != os.path.normcase(str(ws_root)):
+                roots.append(wt_root)
+    return roots
+
+
 def _has_bad_win_segments(raw_path: str) -> bool:
     if os.name != "nt":
         return False
@@ -153,7 +165,8 @@ def _validate_workspace_path(
     if _has_bad_win_segments(cleaned):
         raise PermissionError(f"Invalid path segment in {label}: {raw_path}")
 
-    ws_root = WORKSPACE_ROOT.resolve()
+    allowed_roots = _allowed_gateway_roots()
+    ws_root = allowed_roots[0]
     rel_base = (base_dir or ws_root).resolve()
     if cleaned == ".":
         cand = rel_base
@@ -162,28 +175,38 @@ def _validate_workspace_path(
     else:
         cand = rel_base / cleaned
 
-    # Pre-resolve symlink / junction inspection for components inside workspace
+    # Pre-resolve symlink / junction inspection for components inside allowed roots
     if require_file and (cand.is_symlink() or (hasattr(cand, "is_junction") and cand.is_junction())):
         raise PermissionError(f"Refusing symlink/junction in {label}: {raw_path}")
-    try:
-        rel_raw = cand.relative_to(ws_root)
-    except ValueError:
-        rel_raw = None
-    if rel_raw is not None:
-        cur = ws_root
+    matched_raw_root: Path | None = None
+    rel_raw: Path | None = None
+    for root in allowed_roots:
+        try:
+            rel_raw = cand.relative_to(root)
+            matched_raw_root = root
+            break
+        except ValueError:
+            continue
+    if rel_raw is not None and matched_raw_root is not None:
+        cur = matched_raw_root
         for seg in rel_raw.parts:
             cur = cur / seg
             if cur.is_symlink() or (hasattr(cur, "is_junction") and cur.is_junction()):
-                if not _is_within(cur, ws_root):
+                if not _is_within(cur, matched_raw_root):
                     raise PermissionError(f"Symlink/junction escapes workspace root in {label}: {raw_path}")
                 if require_file:
                     raise PermissionError(f"Refusing symlink/junction in {label}: {raw_path}")
 
     resolved = cand.resolve(strict=False)
-    try:
-        rel = resolved.relative_to(ws_root)
-    except ValueError as exc:
-        raise PermissionError(f"{label} escapes workspace root: {raw_path}") from exc
+    rel: Path | None = None
+    for root in allowed_roots:
+        try:
+            rel = resolved.relative_to(root)
+            break
+        except ValueError:
+            continue
+    if rel is None:
+        raise PermissionError(f"{label} escapes workspace root: {raw_path}")
 
     rel_posix = rel.as_posix() if str(rel) != "." else ""
     if _is_sensitive_path(resolved, rel_posix):
@@ -460,7 +483,7 @@ def _git_snapshot(target_dir: str) -> dict[str, str]:
         p = (WORKSPACE_ROOT / p).resolve()
     else:
         p = p.resolve()
-    if _is_gateway_mode() and not _is_within(p, WORKSPACE_ROOT):
+    if _is_gateway_mode() and not any(_is_within(p, r) for r in _allowed_gateway_roots()):
         result["note"] = "skipped git snapshot: stored path is outside workspace root"
         return result
     if not p.exists() or not p.is_dir():
@@ -508,7 +531,7 @@ def _read_text_arg(positional: list[str] | None, use_stdin: bool, file_path: str
     if file_path:
         if _is_gateway_mode():
             cwd_base = Path.cwd().resolve()
-            base_dir = cwd_base if _is_within(cwd_base, WORKSPACE_ROOT) else WORKSPACE_ROOT
+            base_dir = cwd_base if any(_is_within(cwd_base, r) for r in _allowed_gateway_roots()) else WORKSPACE_ROOT
             fp = _validate_workspace_path(file_path, base_dir=base_dir, must_exist=True, require_file=True, label="--file")
         else:
             fp = Path(file_path)

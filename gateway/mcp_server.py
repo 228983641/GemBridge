@@ -18,6 +18,7 @@ with zero extra runtime dependencies beyond Starlette + Python stdlib:
 from __future__ import annotations
 
 import asyncio
+import collections
 import inspect
 import json
 import logging
@@ -50,6 +51,7 @@ from .oauth_server import (
     OAUTH_REFRESH_TTL_S,
     OAUTH_ROTATED_REPLAY_RETENTION_S,
     PAIRING_CODE_ALPHABET,
+    RESERVED_ALIASES,
     OAuthStore,
     _FORBIDDEN_REDIRECT_SCHEMES,
     _PAIRING_CODE_RE,
@@ -77,13 +79,15 @@ SUPPORTED_MCP_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"
 DEFAULT_MCP_VERSION = SUPPORTED_MCP_VERSIONS[0]
 MCP_SERVER_NAME = "gembridge"
 log = logging.getLogger("gembridge.mcp")
-MCP_SERVER_VERSION = str(_PKG_VERSION or "0.8.0")
+MCP_SERVER_VERSION = str(_PKG_VERSION or "0.9.0")
 
 SSE_MAX_GLOBAL_STREAMS = 8
 SSE_MAX_SESSION_STREAMS = 2
 SSE_PING_INTERVAL_S = 15.0
 
 _SAFE_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+_SAFE_CLIENT_HDR_RE = re.compile(r"^[A-Za-z0-9._-]{1,48}$")
+MAX_SESSION_CLIENT_NAMES = 256
 
 
 class MCPNotificationHub:
@@ -226,21 +230,25 @@ class _ManagedSSEResponse(StreamingResponse):
 MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "workspace_spec",
-        "description": "Return workspace root, OS/shell dialect, active search engine ('rg' or built-in 'python'), allowlisted tools, and size/timeout limits. Pass include=['tree','git','runtime','ports','hub'] for 1-shot cold-start orientation.",
+        "description": "Return workspace root, OS/shell dialect, active search engine ('rg' or built-in 'python'), allowlisted tools, and size/timeout limits. Pass include=['tree','git','runtime','ports','hub','memory'] for 1-shot cold-start orientation.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "include": {
                     "type": "array",
-                    "maxItems": 5,
-                    "items": {"type": "string", "enum": ["tree", "git", "runtime", "ports", "hub"]},
-                    "description": "Optional extra orientation sections gathered concurrently (bounded 1.5s/section): 'tree' (BFS shallow listing; depth 1 on broad drive roots, depth 2 on project roots), 'git' (branch/status/commits), 'runtime' (active procs, recent jobs & desktop CLIs), 'ports' (safe loopback dev listeners excluding gateway port), 'hub' (enabled bridged MCP servers).",
+                    "maxItems": 6,
+                    "items": {"type": "string", "enum": ["tree", "git", "runtime", "ports", "hub", "memory"]},
+                    "description": "Optional extra orientation sections gathered concurrently (bounded 1.5s/section): 'tree' (BFS shallow listing; depth 1 on broad drive roots, depth 2 on project roots), 'git' (branch/status/commits), 'runtime' (active procs, recent jobs & desktop CLIs), 'ports' (safe loopback dev listeners excluding gateway port), 'hub' (enabled bridged MCP servers), 'memory' (pinned rules, recent memory index & active collab board/leases summary).",
                 },
                 "tree_max_entries": {
                     "type": "integer",
                     "minimum": 10,
                     "maximum": 120,
                     "description": "Optional max entries for the 'tree' section (default 60, range 10..120).",
+                },
+                "project": {
+                    "type": "string",
+                    "description": "Optional project name/scope for the 'memory' section (defaults to workspace folder name on project roots; pass explicitly on broad drive roots).",
                 },
             },
             "additionalProperties": False,
@@ -249,7 +257,7 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "files_list",
-        "description": "List directories and files inside the jailed workspace or an @mount alias (excludes .git, secrets, and heavy build dirs).",
+        "description": "List directories and files inside the jailed workspace or an @mount alias. Excludes git internals, secrets, caches, and heavy build directories.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -262,7 +270,7 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "files_glob",
-        "description": "Fast recursive filename/path glob search inside the workspace or @mount alias (e.g. '**/*.py', 'src/**/*.{ts,tsx}'; excludes .git, secrets, and heavy build dirs).",
+        "description": "Recursively match file paths by glob pattern inside the workspace or an @mount alias. Supports patterns like '**/*.py' or 'src/**/*.{ts,tsx}' while skipping git internals, secrets, and heavy build dirs.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -277,14 +285,15 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "files_search",
-        "description": "Regex search across workspace files (uses ripgrep when installed, or built-in pure-Python fallback automatically; excludes .git and secrets). Supports output_mode ('content', 'files_with_matches', 'count') and context_lines (0..3). Prefer files_search_batch for multiple queries.",
+        "description": "Search workspace text files by regular expression with ripgrep or built-in Python fallback. Supports case_sensitive, output_mode ('content', 'files_with_matches', 'count'), and context_lines (0..3); prefer files_search_batch for multiple queries.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "pattern": {"type": "string", "description": "Regular expression pattern to search for."},
+                "pattern": {"type": "string", "description": "Regular expression pattern to search for (leading/trailing spaces preserved)."},
                 "path": {"type": "string", "description": "Relative directory or file inside workspace or '@mount/...' (default '.').", "default": "."},
                 "glob": {"type": "string", "description": "Optional filename/path glob filter (e.g. '*.py', 'src/**/*.{ts,tsx}').", "default": ""},
                 "max_results": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50},
+                "case_sensitive": {"type": "boolean", "default": True, "description": "Set false for case-insensitive regex matching (default true)."},
                 "output_mode": {
                     "type": "string",
                     "enum": ["content", "files_with_matches", "count"],
@@ -306,7 +315,7 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "files_search_batch",
-        "description": "Run 1..8 workspace search, glob, or outline queries concurrently in a single MCP roundtrip with per-item error isolation, secret redaction, and a shared output budget. Prefer this over sequential files_search/files_glob/files_outline calls.",
+        "description": "Run 1 to 8 concurrent workspace search, glob, or outline queries in one MCP roundtrip. Provides per-item error isolation, secret redaction, and a shared output budget.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -541,7 +550,7 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "local_http_check",
-        "description": "Probe a local loopback dev server strictly at http://127.0.0.1:<port><path> (ports 1024..65535 excluding the gateway port itself; no redirects, SSRF-proof, redacted output).",
+        "description": "Probe a local loopback HTTP dev server on localhost (ports 1024 to 65535). Blocks gateway and protected browser/proxy control ports, disables redirects, and redacts sensitive output.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -672,6 +681,109 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
         },
         "annotations": {"title": "Manage File Checkpoints", "readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False},
     },
+    {
+        "name": "memory_manage",
+        "description": "Search, fetch, save, delete, or inspect stats of persistent local memory across sessions and clients ('global' or 'project:<name>' scope). Save only durable, user-approved project rules, architecture decisions, or pitfalls (never casual chat or raw secrets). Human-pinned rules are read-only for agents.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["search", "get", "save", "delete", "stats"],
+                    "description": "search: query compact memory index; get: fetch full content by ids; save: create/update/supersede entry; delete: archive/remove agent entry; stats: counts & scopes.",
+                },
+                "query": {"type": "string", "description": "Search query text (for action='search')."},
+                "ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "minItems": 1,
+                    "maxItems": 20,
+                    "description": "Memory IDs to fetch full content for (for action='get').",
+                },
+                "id": {"type": "string", "description": "Memory ID (optional update target for action='save'; required for action='delete')."},
+                "title": {"type": "string", "description": "Short memory title (required for action='save')."},
+                "content": {"type": "string", "description": "Full memory content (required for action='save'; must not contain raw secrets)."},
+                "summary": {"type": "string", "description": "Optional compact 1-line summary (for action='save')."},
+                "scope": {"type": "string", "description": "Memory scope: 'global' or 'project:<name>'."},
+                "kind": {
+                    "type": "string",
+                    "enum": ["rule", "preference", "decision", "fact", "pitfall"],
+                    "description": "Entry classification.",
+                },
+                "tags": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional list of short tags (for action='save').",
+                },
+                "tag": {"type": "string", "description": "Optional tag filter (for action='search')."},
+                "author": {"type": "string", "description": "Optional author filter (for action='search' only)."},
+                "pinned": {"type": "boolean", "description": "Filter pinned entries only (for action='search')."},
+                "since_seq": {"type": "integer", "minimum": 0, "description": "Return entries with seq > since_seq (for action='search')."},
+                "status": {
+                    "type": "string",
+                    "enum": ["active", "archived", "superseded", "all"],
+                    "default": "active",
+                    "description": "Status filter (for action='search').",
+                },
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20, "description": "Max items returned (for action='search')."},
+                "include_content": {"type": "boolean", "default": False, "description": "Include full content in search results (default false returns compact summaries)."},
+                "max_total_chars": {"type": "integer", "minimum": 500, "maximum": 64000, "default": 16000, "description": "Character cap for action='get'."},
+                "supersede_id": {"type": "string", "description": "Optional existing agent memory ID to supersede (for action='save')."},
+                "ttl_hours": {"type": "number", "minimum": 0.1, "maximum": 8760, "description": "Optional expiry TTL in hours (for action='save')."},
+                "hard": {"type": "boolean", "default": False, "description": "Hard delete instead of archive (for action='delete')."},
+            },
+            "required": ["action"],
+            "additionalProperties": False,
+        },
+        "annotations": {"title": "Manage Persistent Memory", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
+    },
+    {
+        "name": "collab_board",
+        "description": "Multi-account / multi-client coordination board and advisory file leases: read or post handoffs/findings/questions/claims, resume a thread with recent checkpoints and pinned rules, list threads, and claim/release advisory file leases. Stay quiet during routine solo work; post a concise handoff or finding before switching accounts/clients or after multi-model reviews.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["read", "post", "resume", "threads", "claim_lease", "release_lease", "leases"],
+                    "description": "read: list board posts; post: publish update; resume: get latest handoff + directives + recent posts + leases + checkpoints + pinned rules; threads: list active threads; claim_lease/release_lease/leases: manage advisory file locks.",
+                },
+                "body": {"type": "string", "description": "Message body (required for action='post')."},
+                "scope": {"type": "string", "description": "Scope filter or target ('global' or 'project:<name>')."},
+                "thread_id": {"type": "string", "description": "Thread identifier (default 'default' for post)."},
+                "kind": {
+                    "type": "string",
+                    "enum": ["handoff", "finding", "question", "directive", "claim", "done"],
+                    "description": "Post kind ('directive' is reserved for local /ui human overseer on post).",
+                },
+                "to_author": {"type": "string", "description": "Optional target peer alias (for action='post')."},
+                "refs": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional list of file/commit/checkpoint references (for action='post').",
+                },
+                "worktree_path": {"type": "string", "description": "Optional worktree path metadata (for post or claim_lease)."},
+                "branch": {"type": "string", "description": "Optional git branch name (for action='post')."},
+                "ttl_hours": {"type": "number", "minimum": 0.1, "maximum": 720, "description": "Optional post expiry TTL in hours (for action='post')."},
+                "since_seq": {"type": "integer", "minimum": 0, "description": "Return posts with seq > since_seq (for action='read')."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 30, "description": "Max posts/threads to return."},
+                "paths": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Relative workspace paths or directory prefixes (for claim_lease or release_lease).",
+                },
+                "ttl_sec": {"type": "integer", "minimum": 30, "maximum": 3600, "default": 600, "description": "Advisory lease TTL in seconds (for action='claim_lease')."},
+                "note": {"type": "string", "description": "Optional lease reason/note (for action='claim_lease')."},
+                "takeover": {"type": "boolean", "default": False, "description": "Explicitly take over an existing advisory lease (for action='claim_lease')."},
+                "lease_id": {"type": "string", "description": "Specific lease ID to release (for action='release_lease')."},
+                "all_mine": {"type": "boolean", "default": False, "description": "Release all active leases owned by caller (for action='release_lease')."},
+                "include_expired": {"type": "boolean", "default": False, "description": "Include recently expired leases (for action='leases')."},
+            },
+            "required": ["action"],
+            "additionalProperties": False,
+        },
+        "annotations": {"title": "Multi-Agent Collab Board", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
+    },
 ]
 
 MCP_SHELL_TOOL_DEFINITION: dict[str, Any] = {
@@ -784,8 +896,14 @@ def list_effective_tool_names(
     allow_shell: bool = False,
     read_only: bool = False,
     allow_desktop_handoff: bool = False,
+    builtin_memory: bool = True,
 ) -> list[str]:
-    names = [t["name"] for t in MCP_TOOL_DEFINITIONS if (not read_only or t["name"] not in _MUTATING_MCP_TOOLS)]
+    names = [
+        t["name"]
+        for t in MCP_TOOL_DEFINITIONS
+        if (not read_only or t["name"] not in _MUTATING_MCP_TOOLS)
+        and (builtin_memory or t["name"] != "memory_manage")
+    ]
     if allow_shell and not read_only:
         names.append(MCP_SHELL_TOOL_DEFINITION["name"])
         names.append(MCP_PROC_TOOL_DEFINITION["name"])
@@ -807,6 +925,7 @@ def build_mcp_and_oauth_routes(
     trusted_proxy_hops: int,
     api_token: str | Callable[[], str],
     check_auth: Callable[[Request], tuple[bool, JSONResponse | None]],
+    check_auth_async: Callable[[Request], Awaitable[tuple[bool, JSONResponse | None]]] | None = None,
     record_auth_failure: Callable[[str], None],
     is_ip_rate_limited: Callable[[str], bool],
     client_ip: Callable[[Request], str],
@@ -836,6 +955,65 @@ def build_mcp_and_oauth_routes(
             except Exception:
                 pass
 
+    _session_clients_lock = threading.Lock()
+    _session_clients: collections.OrderedDict[tuple[str, str], str] = collections.OrderedDict()
+
+    def _extract_token_fp(request: Request) -> str:
+        raw_auth = (request.headers.get("authorization") or "").strip()
+        if len(raw_auth) >= 7 and raw_auth[:6].lower() == "bearer" and raw_auth[6].isspace():
+            tok = raw_auth[7:].strip()
+            if tok:
+                return _sha256_hex(tok)[:16]
+        return ""
+
+    def _attach_session_client_name(request: Request) -> None:
+        raw_sid = (request.headers.get("mcp-session-id") or "").strip()
+        if not raw_sid or not _SAFE_SESSION_ID_RE.match(raw_sid):
+            return
+        tfp = _extract_token_fp(request)
+        if not tfp:
+            return
+        key = (tfp, raw_sid)
+        with _session_clients_lock:
+            cname = _session_clients.get(key)
+            if cname:
+                _session_clients.move_to_end(key)
+        if cname and hasattr(request, "state"):
+            request.state.mcp_session_client_name = cname
+
+    def _remember_session_client_name(request: Request, session_id: str, params: dict[str, Any]) -> None:
+        if not session_id or not _SAFE_SESSION_ID_RE.match(session_id):
+            return
+        cinfo = params.get("clientInfo")
+        if not isinstance(cinfo, dict):
+            return
+        raw_cname = str(cinfo.get("name") or "").strip()
+        if not raw_cname or not _SAFE_CLIENT_HDR_RE.match(raw_cname) or raw_cname.lower() in RESERVED_ALIASES:
+            return
+        tfp = _extract_token_fp(request)
+        if not tfp:
+            return
+        key = (tfp, session_id)
+        with _session_clients_lock:
+            _session_clients[key] = raw_cname
+            _session_clients.move_to_end(key)
+            while len(_session_clients) > MAX_SESSION_CLIENT_NAMES:
+                _session_clients.popitem(last=False)
+
+    def _forget_session_client_name(request: Request, session_id: str) -> None:
+        if not session_id:
+            return
+        tfp = _extract_token_fp(request)
+        if not tfp:
+            return
+        with _session_clients_lock:
+            _session_clients.pop((tfp, session_id), None)
+
+    async def _run_check_auth(request: Request) -> tuple[bool, JSONResponse | None]:
+        if check_auth_async is not None:
+            return await check_auth_async(request)
+        return await asyncio.to_thread(check_auth, request)
+
     def _runtime_state() -> dict[str, Any]:
         raw: dict[str, Any] = {}
         if get_runtime_state is not None:
@@ -859,6 +1037,7 @@ def build_mcp_and_oauth_routes(
         eff_paused = bool(raw.get("writes_paused", False))
         eff_allowed = raw.get("allowed_tools", allowed_tools)
         eff_setup = bool(raw.get("setup_required", False))
+        eff_builtin_memory = bool(raw.get("builtin_memory_enabled", True))
         return {
             "workspace_root": eff_ws,
             "public_url": eff_pub,
@@ -869,8 +1048,11 @@ def build_mcp_and_oauth_routes(
             "writes_paused": eff_paused,
             "allowed_tools": eff_allowed,
             "setup_required": eff_setup,
+            "builtin_memory_enabled": eff_builtin_memory,
+            "external_memory_servers": raw.get("external_memory_servers"),
             "mount_aliases": raw.get("mount_aliases"),
             "hub_summary": raw.get("hub_summary"),
+            "handoff_beacon": raw.get("handoff_beacon"),
             "shell_dialect": raw.get("shell_dialect"),
             "desktop_clis": raw.get("desktop_clis"),
             "is_broad_workspace": bool(raw.get("is_broad_workspace", False)),
@@ -880,12 +1062,14 @@ def build_mcp_and_oauth_routes(
         eff_ro = bool(state["read_only"])
         eff_shell = bool(state["allow_shell"]) and not eff_ro
         eff_desktop = bool(state.get("allow_desktop_handoff", False)) and not eff_ro
+        eff_builtin_memory = bool(state.get("builtin_memory_enabled", True))
         eff_allowed = state.get("allowed_tools")
 
         defs = [
             json.loads(json.dumps(t))
             for t in MCP_TOOL_DEFINITIONS
             if (not eff_ro or t["name"] not in _MUTATING_MCP_TOOLS)
+            and (eff_builtin_memory or t["name"] != "memory_manage")
         ]
         if eff_ro:
             ro_tools = ["git", "rg", "session_sync", "wt"]
@@ -897,6 +1081,16 @@ def build_mcp_and_oauth_routes(
                     td["annotations"]["idempotentHint"] = True
                 elif td["name"] == "local_http_check":
                     td["inputSchema"]["properties"]["method"]["enum"] = ["GET", "HEAD"]
+                    td["annotations"]["readOnlyHint"] = True
+                    td["annotations"]["destructiveHint"] = False
+                    td["annotations"]["idempotentHint"] = True
+                elif td["name"] == "memory_manage":
+                    td["inputSchema"]["properties"]["action"]["enum"] = ["search", "get", "stats"]
+                    td["annotations"]["readOnlyHint"] = True
+                    td["annotations"]["destructiveHint"] = False
+                    td["annotations"]["idempotentHint"] = True
+                elif td["name"] == "collab_board":
+                    td["inputSchema"]["properties"]["action"]["enum"] = ["read", "resume", "threads", "leases"]
                     td["annotations"]["readOnlyHint"] = True
                     td["annotations"]["destructiveHint"] = False
                     td["annotations"]["idempotentHint"] = True
@@ -978,7 +1172,15 @@ def build_mcp_and_oauth_routes(
             return {"type": "http.request", "body": b"", "more_body": False}
 
         headers: list[tuple[bytes, bytes]] = []
-        for k in ("authorization", "x-forwarded-for", "host", "x-forwarded-host", "x-forwarded-proto"):
+        for k in (
+            "authorization",
+            "x-forwarded-for",
+            "host",
+            "x-forwarded-host",
+            "x-forwarded-proto",
+            "x-gembridge-client",
+            "mcp-session-id",
+        ):
             v = orig_request.headers.get(k)
             if v is not None:
                 headers.append((k.encode("latin-1"), v.encode("latin-1", errors="ignore")))
@@ -1001,7 +1203,16 @@ def build_mcp_and_oauth_routes(
             "path_params": path_params or {},
             "_orig_request": orig_request,
         }
-        resp = await handlers[handler_key](Request(scope, _recv))
+        sub_req = Request(scope, _recv)
+        orig_state = getattr(orig_request, "state", None)
+        if orig_state is not None:
+            sess_cname = getattr(orig_state, "mcp_session_client_name", None)
+            if sess_cname:
+                sub_req.state.mcp_session_client_name = sess_cname
+            caller_ident = getattr(orig_state, "caller_identity", None)
+            if caller_ident is not None:
+                sub_req.state.caller_identity = caller_ident
+        resp = await handlers[handler_key](sub_req)
         raw = bytes(resp.body)
         try:
             parsed = json.loads(raw.decode("utf-8"))
@@ -1020,9 +1231,10 @@ def build_mcp_and_oauth_routes(
         eff_shell = bool(state["allow_shell"]) and not eff_ro
         eff_desktop = bool(state.get("allow_desktop_handoff", False)) and not eff_ro
         eff_paused = bool(state["writes_paused"])
+        eff_builtin_memory = bool(state.get("builtin_memory_enabled", True))
 
         if name == "workspace_spec":
-            qp_spec: dict[str, Any] = {}
+            qp_spec: dict[str, Any] = {"caller": "mcp"}
             raw_inc = arguments.get("include")
             if isinstance(raw_inc, list):
                 inc_clean = [str(x).strip() for x in raw_inc if str(x).strip()]
@@ -1032,6 +1244,10 @@ def build_mcp_and_oauth_routes(
                 qp_spec["include"] = raw_inc.strip()
             if "tree_max_entries" in arguments and arguments["tree_max_entries"] is not None:
                 qp_spec["tree_max_entries"] = arguments["tree_max_entries"]
+            if "project" in arguments and arguments["project"] is not None:
+                proj_val = str(arguments["project"]).strip()
+                if proj_val:
+                    qp_spec["project"] = proj_val
             st, data = await _dispatch_internal(orig_request, "spec", "GET", "/v1/spec", query_params=qp_spec or None)
         elif name == "files_list":
             qp: dict[str, Any] = {}
@@ -1215,6 +1431,153 @@ def build_mcp_and_oauth_routes(
                 )
             else:
                 return _tool_err({"ok": False, "error": f"Invalid checkpoints_manage action: {act!r} (expected list, diff, or restore)"})
+        elif name == "memory_manage":
+            if not eff_builtin_memory:
+                return _tool_err(
+                    {
+                        "ok": False,
+                        "error": "Built-in memory is disabled (TASK_GATEWAY_BUILTIN_MEMORY=0)",
+                        "hint": "Enable Built-in Memory in /ui -> Memory & Board or set TASK_GATEWAY_BUILTIN_MEMORY=1 in gateway.env.",
+                    }
+                )
+            act = str(arguments.get("action") or "").strip().lower()
+            if act == "search":
+                if "memory_list" not in handlers:
+                    return _tool_err({"ok": False, "error": "memory_list handler not registered"})
+                qp_mem: dict[str, Any] = {}
+                q_val = arguments.get("query") if "query" in arguments else arguments.get("q")
+                if q_val is not None and str(q_val).strip():
+                    qp_mem["q"] = str(q_val).strip()
+                for k in ("scope", "kind", "tag", "author", "status"):
+                    if k in arguments and arguments[k] is not None and str(arguments[k]).strip():
+                        qp_mem[k] = str(arguments[k]).strip()
+                if "pinned" in arguments and arguments["pinned"] is not None:
+                    qp_mem["pinned"] = "1" if arguments["pinned"] else "0"
+                if "since_seq" in arguments and arguments["since_seq"] is not None:
+                    qp_mem["since_seq"] = arguments["since_seq"]
+                if "limit" in arguments and arguments["limit"] is not None:
+                    qp_mem["limit"] = arguments["limit"]
+                if "include_content" in arguments and arguments["include_content"] is not None:
+                    qp_mem["include_content"] = "1" if arguments["include_content"] else "0"
+                st, data = await _dispatch_internal(orig_request, "memory_list", "GET", "/v1/memory", query_params=qp_mem)
+            elif act == "stats":
+                if "memory_list" not in handlers:
+                    return _tool_err({"ok": False, "error": "memory_list handler not registered"})
+                st, data = await _dispatch_internal(orig_request, "memory_list", "GET", "/v1/memory", query_params={"stats": "1"})
+            elif act == "get":
+                if "memory_get" not in handlers:
+                    return _tool_err({"ok": False, "error": "memory_get handler not registered"})
+                raw_ids = arguments.get("ids")
+                if raw_ids is None and arguments.get("id"):
+                    raw_ids = [str(arguments["id"])]
+                body_get: dict[str, Any] = {"ids": raw_ids}
+                if "max_total_chars" in arguments and arguments["max_total_chars"] is not None:
+                    body_get["max_total_chars"] = arguments["max_total_chars"]
+                st, data = await _dispatch_internal(orig_request, "memory_get", "POST", "/v1/memory/get", json_body=body_get)
+            elif act == "save":
+                if eff_ro:
+                    return _tool_err({"ok": False, "error": "Gateway is in read-only mode (memory_manage action='save' disabled)"})
+                if "memory_save" not in handlers:
+                    return _tool_err({"ok": False, "error": "memory_save handler not registered"})
+                body_save = {
+                    k: arguments[k]
+                    for k in ("title", "content", "summary", "scope", "kind", "tags", "id", "supersede_id", "ttl_hours", "pinned")
+                    if k in arguments and arguments[k] is not None
+                }
+                st, data = await _dispatch_internal(orig_request, "memory_save", "POST", "/v1/memory", json_body=body_save)
+            elif act == "delete":
+                if eff_ro:
+                    return _tool_err({"ok": False, "error": "Gateway is in read-only mode (memory_manage action='delete' disabled)"})
+                if "memory_delete" not in handlers:
+                    return _tool_err({"ok": False, "error": "memory_delete handler not registered"})
+                mid = str(arguments.get("id") or "").strip()
+                if not mid:
+                    return _tool_err({"ok": False, "error": "'id' is required for action='delete'"})
+                qp_del = {"hard": "1"} if arguments.get("hard") else {}
+                st, data = await _dispatch_internal(
+                    orig_request,
+                    "memory_delete",
+                    "DELETE",
+                    f"/v1/memory/{mid}",
+                    path_params={"mem_id": mid},
+                    query_params=qp_del or None,
+                )
+            else:
+                return _tool_err({"ok": False, "error": f"Invalid memory_manage action: {act!r} (expected search, get, save, delete, or stats)"})
+        elif name == "collab_board":
+            act = str(arguments.get("action") or "").strip().lower()
+            if act == "read":
+                if "collab_posts_list" not in handlers:
+                    return _tool_err({"ok": False, "error": "collab_posts_list handler not registered"})
+                qp_c: dict[str, Any] = {}
+                for k in ("scope", "thread_id", "kind"):
+                    if k in arguments and arguments[k] is not None and str(arguments[k]).strip():
+                        qp_c[k] = str(arguments[k]).strip()
+                if "since_seq" in arguments and arguments["since_seq"] is not None:
+                    qp_c["since_seq"] = arguments["since_seq"]
+                if "limit" in arguments and arguments["limit"] is not None:
+                    qp_c["limit"] = arguments["limit"]
+                st, data = await _dispatch_internal(orig_request, "collab_posts_list", "GET", "/v1/collab/posts", query_params=qp_c)
+            elif act == "threads":
+                if "collab_posts_list" not in handlers:
+                    return _tool_err({"ok": False, "error": "collab_posts_list handler not registered"})
+                qp_t: dict[str, Any] = {"threads_only": "1"}
+                if arguments.get("scope"):
+                    qp_t["scope"] = str(arguments["scope"]).strip()
+                if arguments.get("limit") is not None:
+                    qp_t["limit"] = arguments["limit"]
+                st, data = await _dispatch_internal(orig_request, "collab_posts_list", "GET", "/v1/collab/posts", query_params=qp_t)
+            elif act == "resume":
+                if "collab_resume" not in handlers:
+                    return _tool_err({"ok": False, "error": "collab_resume handler not registered"})
+                qp_r: dict[str, Any] = {}
+                if arguments.get("scope"):
+                    qp_r["scope"] = str(arguments["scope"]).strip()
+                if arguments.get("thread_id"):
+                    qp_r["thread_id"] = str(arguments["thread_id"]).strip()
+                st, data = await _dispatch_internal(orig_request, "collab_resume", "GET", "/v1/collab/resume", query_params=qp_r)
+            elif act == "leases":
+                if "collab_leases_list" not in handlers:
+                    return _tool_err({"ok": False, "error": "collab_leases_list handler not registered"})
+                qp_l = {"include_expired": "1"} if arguments.get("include_expired") else {}
+                st, data = await _dispatch_internal(orig_request, "collab_leases_list", "GET", "/v1/collab/leases", query_params=qp_l or None)
+            elif act == "post":
+                if eff_ro:
+                    return _tool_err({"ok": False, "error": "Gateway is in read-only mode (collab_board action='post' disabled)"})
+                if "collab_posts_create" not in handlers:
+                    return _tool_err({"ok": False, "error": "collab_posts_create handler not registered"})
+                body_p = {
+                    k: arguments[k]
+                    for k in ("body", "scope", "thread_id", "kind", "to_author", "refs", "worktree_path", "branch", "ttl_hours")
+                    if k in arguments and arguments[k] is not None
+                }
+                st, data = await _dispatch_internal(orig_request, "collab_posts_create", "POST", "/v1/collab/posts", json_body=body_p)
+            elif act == "claim_lease":
+                if eff_ro:
+                    return _tool_err({"ok": False, "error": "Gateway is in read-only mode (collab_board action='claim_lease' disabled)"})
+                if "collab_leases_claim" not in handlers:
+                    return _tool_err({"ok": False, "error": "collab_leases_claim handler not registered"})
+                body_cl = {
+                    k: arguments[k]
+                    for k in ("paths", "ttl_sec", "thread_id", "worktree_path", "note", "takeover")
+                    if k in arguments and arguments[k] is not None
+                }
+                st, data = await _dispatch_internal(orig_request, "collab_leases_claim", "POST", "/v1/collab/leases", json_body=body_cl)
+            elif act == "release_lease":
+                if eff_ro:
+                    return _tool_err({"ok": False, "error": "Gateway is in read-only mode (collab_board action='release_lease' disabled)"})
+                if "collab_leases_release" not in handlers:
+                    return _tool_err({"ok": False, "error": "collab_leases_release handler not registered"})
+                body_rl = {
+                    k: arguments[k]
+                    for k in ("lease_id", "paths", "all_mine")
+                    if k in arguments and arguments[k] is not None
+                }
+                st, data = await _dispatch_internal(orig_request, "collab_leases_release", "POST", "/v1/collab/leases/release", json_body=body_rl)
+            else:
+                return _tool_err(
+                    {"ok": False, "error": f"Invalid collab_board action: {act!r} (expected read, post, resume, threads, claim_lease, release_lease, or leases)"}
+                )
         else:
             if mcp_hub is not None:
                 call_args = dict(arguments)
@@ -1274,6 +1637,7 @@ def build_mcp_and_oauth_routes(
         eff_ro = bool(st["read_only"])
         eff_shell = bool(st["allow_shell"]) and not eff_ro
         eff_desktop = bool(st.get("allow_desktop_handoff", False)) and not eff_ro
+        eff_builtin_memory = bool(st.get("builtin_memory_enabled", True))
 
         raw_dialect = str(st.get("shell_dialect") or "").strip()
         if raw_dialect and any(tok in raw_dialect.lower() for tok in ("powershell", "pwsh", "bash", "zsh", "sh", ";")):
@@ -1353,12 +1717,62 @@ def build_mcp_and_oauth_routes(
                     hub_text = f"MCP Hub: {', '.join(descs)}{extra}{cat_hint}."
         if hub_text:
             parts.append(hub_text)
+            parts.append(
+                "All bridged MCP Hub calls (both direct tools and mcp_hub_call) auto-promote to background hub_* jobs if they exceed 40s without cancelling the child call; "
+                "poll via job_status(job_id, wait_sec=25) or pass wait_sec=0 to mcp_hub_call for immediate async submission."
+            )
 
+        spec_includes = "['tree','git','runtime','ports','hub','memory']" if eff_builtin_memory else "['tree','git','runtime','ports','hub']"
         parts.append(
-            "Web-speed discipline: orient in 1 call via workspace_spec(include=['tree','git','runtime','ports','hub']); "
+            f"Web-speed discipline: orient in 1 call via workspace_spec(include={spec_includes}); "
             "batch searches/globs/outlines with files_search_batch (1-8 queries) and reads with files_read_batch (up to 10 slices / 2000 lines); "
             "use files_outline before reading large files and files_read_image for visuals."
         )
+        ext_mem_raw = st.get("external_memory_servers")
+        ext_mem = [str(x).strip() for x in ext_mem_raw if str(x).strip()] if isinstance(ext_mem_raw, list) else []
+        ext_mem_label = ", ".join(ext_mem[:3])
+        if eff_builtin_memory:
+            if ext_mem:
+                parts.append(
+                    f"External memory server(s) detected in MCP Hub ({ext_mem_label}): avoid split-brain dual writes (keep personal/cross-project memory there and use memory_manage only for repo-shared rules, or disable built-in memory in /ui). "
+                    "For collab_board, stay quiet during routine solo work, and post a concise finding/handoff before switching accounts/clients or after multi-model reviews."
+                )
+            else:
+                parts.append(
+                    "Use memory_manage to persist durable, user-approved project rules, architecture decisions, and pitfalls across sessions/accounts (not casual chat). "
+                    "For collab_board, stay quiet during routine solo work, and post a concise finding/handoff before switching accounts/clients or after multi-model reviews; use advisory leases when editing concurrently."
+                )
+        else:
+            if ext_mem:
+                parts.append(
+                    f"Built-in memory_manage is disabled (delegated to external memory MCP: {ext_mem_label}). "
+                    "Use collab_board for cross-account handoff, multi-model findings, and advisory file leases (stay quiet during routine solo work; post a concise finding/handoff at handoff or review milestones)."
+                )
+            else:
+                parts.append(
+                    "Use collab_board for cross-account handoff, multi-model findings, and advisory file leases (stay quiet during routine solo work; post a concise finding/handoff at handoff or review milestones)."
+                )
+        beacon = st.get("handoff_beacon")
+        if isinstance(beacon, dict):
+            if beacon.get("has_handoff") and beacon.get("handoff_seq"):
+                h_seq = beacon["handoff_seq"]
+                h_auth = str(beacon.get("handoff_author") or "agent")[:48]
+                h_scope = str(beacon.get("handoff_scope") or "global")[:64]
+                h_age = int(beacon.get("handoff_age_min") or 0)
+                act_n = int(beacon.get("recent_activity_count") or 0)
+                parts.append(
+                    f"Active handoff available (#{h_seq} by {h_auth} on {h_scope}, {h_age}m ago; {act_n} recent actions): "
+                    "if the user asks to continue prior work, call collab_board(action='resume') first."
+                )
+            elif int(beacon.get("recent_activity_count") or 0) > 0:
+                act_n = int(beacon.get("recent_activity_count") or 0)
+                l_actor = str(beacon.get("last_actor") or "agent")[:48]
+                l_scope = str(beacon.get("last_scope") or "global")[:64]
+                l_age = int(beacon.get("last_age_min") or 0)
+                parts.append(
+                    f"Recent local activity detected ({act_n} actions, latest by {l_actor} on {l_scope}, {l_age}m ago): "
+                    "if the user asks to continue prior work, call collab_board(action='resume') first."
+                )
         if eff_ro:
             parts.append("Running in READ-ONLY audit mode (file writes, shell, and desktop handoff disabled).")
         else:
@@ -1369,9 +1783,14 @@ def build_mcp_and_oauth_routes(
                 "probe dev servers with local_http_check; run <=30s tools via exec_tool(compact=true) and long commands via job_submit(wait_sec=25, compact=true) + job_status(wait_sec=25, stdout_offset=...)."
             )
             if st.get("is_broad_workspace"):
-                parts.append(
-                    "Workspace is a broad drive root; when calling memory tools with a project scope, ALWAYS pass the explicit sub-project folder path (never the bare drive root)."
-                )
+                if eff_builtin_memory:
+                    parts.append(
+                        "Workspace is a broad drive root; when calling memory_manage or collab_board with a project scope, ALWAYS pass an explicit 'project:<repo>' scope or 'project' param (never the bare drive root)."
+                    )
+                else:
+                    parts.append(
+                        "Workspace is a broad drive root; when calling collab_board with a project scope, ALWAYS pass an explicit 'project:<repo>' scope (never the bare drive root)."
+                    )
             if eff_shell:
                 parts.append(
                     "Power mode enabled: shell_exec (<=30s), job_submit(tool='shell', wait_sec=25), and proc_manage(wait_sec=25, wait_pattern=...) for dev servers/REPLs. "
@@ -1411,6 +1830,7 @@ def build_mcp_and_oauth_routes(
             req_ver = str(params.get("protocolVersion") or "").strip()
             neg_ver = req_ver if req_ver in SUPPORTED_MCP_VERSIONS else SUPPORTED_MCP_VERSIONS[0]
             session_id = f"lagk_mcp_{secrets.token_hex(12)}"
+            _remember_session_client_name(orig_request, session_id, params)
             st = _runtime_state()
             result = {
                 "protocolVersion": neg_ver,
@@ -1504,7 +1924,8 @@ def build_mcp_and_oauth_routes(
         # WWW-Authenticate WITHOUT calling check_auth/record_auth_failure so clients never self-429.
         if not request.headers.get("authorization", "").strip():
             return _unauth_discovery_401(request)
-        ok, err = check_auth(request)
+        _attach_session_client_name(request)
+        ok, err = await _run_check_auth(request)
         if not ok:
             assert err is not None
             return _mcp_auth_challenge(request, err)
@@ -1715,7 +2136,8 @@ def build_mcp_and_oauth_routes(
     async def handle_mcp_get(request: Request) -> Response:
         if not request.headers.get("authorization", "").strip():
             return _unauth_discovery_401(request, head_only=(request.method == "HEAD"))
-        ok, err = check_auth(request)
+        _attach_session_client_name(request)
+        ok, err = await _run_check_auth(request)
         if not ok:
             assert err is not None
             return _mcp_auth_challenge(request, err)
@@ -1827,12 +2249,15 @@ def build_mcp_and_oauth_routes(
     async def handle_mcp_delete(request: Request) -> Response:
         if not request.headers.get("authorization", "").strip():
             return _unauth_discovery_401(request)
-        ok, err = check_auth(request)
+        _attach_session_client_name(request)
+        ok, err = await _run_check_auth(request)
         if not ok:
             assert err is not None
             return _mcp_auth_challenge(request, err)
         raw_sid = request.headers.get("mcp-session-id", "").strip()
         existing_sid = raw_sid if _SAFE_SESSION_ID_RE.match(raw_sid) else ""
+        if existing_sid:
+            _forget_session_client_name(request, existing_sid)
         closed = notify_hub.close_session(existing_sid) if existing_sid else 0
         audit_event(client_ip(request), "DELETE", "/mcp", 200, {"session_id": existing_sid, "closed_streams": closed})
         return _no_store_json({"ok": True, "closed_streams": closed}, request=request, allow_methods="POST, GET, HEAD, DELETE, OPTIONS")
@@ -1856,6 +2281,7 @@ def build_mcp_and_oauth_routes(
                 allow_shell=sh,
                 read_only=ro,
                 allow_desktop_handoff=desk,
+                builtin_memory=bool(_runtime_state().get("builtin_memory_enabled", True)),
             )
         ),
     )

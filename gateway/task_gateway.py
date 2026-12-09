@@ -182,6 +182,7 @@ def create_app(
         trusted_proxy_hops=ctx.trusted_proxy_hops,
         api_token=ctx.runtime.get_api_token,
         check_auth=functools.partial(security._check_auth, ctx),
+        check_auth_async=functools.partial(security._check_auth_async, ctx),
         record_auth_failure=functools.partial(security._record_auth_failure, ctx),
         is_ip_rate_limited=functools.partial(security._is_ip_rate_limited, ctx),
         client_ip=functools.partial(security._client_ip, ctx),
@@ -215,6 +216,10 @@ def create_app(
             for p in running_jobs:
                 if p.poll() is None:
                     await asyncio.to_thread(exec_policy._kill_proc_tree, p.pid)
+            if ctx.memory is not None:
+                await asyncio.to_thread(ctx.memory.close)
+            if ctx.collab is not None:
+                await asyncio.to_thread(ctx.collab.close)
             ctx.flush_and_close_log_handles()
 
     routes = [*rest_routes_list, *mcp_oauth_routes, *ui_routes_list]
@@ -314,6 +319,8 @@ _LAZY_CTX_ATTRS: dict[str, str] = {
     "BIN_DIR": "bin_dir",
     "JOBS_DB": "jobs_db",
     "OAUTH_DB": "oauth_db",
+    "MEMORY_DB": "memory_db",
+    "COLLAB_DB": "collab_db",
     "AUDIT_LOG": "audit_log",
     "BIND_PORT": "bind_port",
     "RUNTIME": "runtime",
@@ -322,6 +329,8 @@ _LAZY_CTX_ATTRS: dict[str, str] = {
     "CHECKPOINTS": "checkpoints",
     "PROCS": "procs",
     "MCP_HUB": "mcp_hub",
+    "MEMORY": "memory",
+    "COLLAB": "collab",
     "SHUTDOWN_EVENT": "shutdown_event",
     "MAX_FILE_WRITE_BYTES": "max_file_write_bytes",
     "TRUSTED_PROXY_HOPS": "trusted_proxy_hops",

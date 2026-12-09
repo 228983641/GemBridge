@@ -63,6 +63,11 @@ __CONSOLE_CSS__
         <span class="nav-label" id="nav-lbl-hub">MCP 聚合</span>
         <span class="nav-badge" id="nav-badge-hub" hidden>0</span>
       </button>
+      <button type="button" class="nav-btn" data-view="memory">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/><path d="M8 7h8"/><path d="M8 11h6"/></svg>
+        <span class="nav-label" id="nav-lbl-memory">记忆与协作</span>
+        <span class="nav-badge" id="nav-badge-memory" hidden>0</span>
+      </button>
       <button type="button" class="nav-btn" data-view="runtime">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 10 3 2-3 2"/><path d="M13 14h4"/></svg>
         <span class="nav-label" id="nav-lbl-runtime">进程与任务</span>
@@ -180,10 +185,12 @@ __CONSOLE_CSS__
               <div class="pairing-active" id="pairing-active" hidden>
                 <code class="pairing-code" id="pairing-code-val">----</code>
                 <span class="pill mono" id="pairing-countdown">2:00</span>
+                <span class="pill accent mono" id="pairing-alias-tag" hidden></span>
                 <span class="pairing-sub-hint" id="pairing-active-hint">粘贴到 OAuth 授权页即可，一次性有效。</span>
               </div>
             </div>
-            <div class="endpoint-btns">
+            <div class="endpoint-btns pairing-controls">
+              <input type="text" class="input mono pairing-alias-input" id="pairing-alias-input" maxlength="48" placeholder="可选别名如 gemini-pro1" aria-label="客户端别名">
               <button type="button" class="btn btn-primary btn-sm" id="btn-copy-pair" data-action="copy-pairing-code" hidden>复制配对码</button>
               <button type="button" class="btn btn-sm" id="btn-gen-pair" data-action="gen-pairing-code">生成 2 分钟配对码</button>
             </div>
@@ -352,6 +359,143 @@ __CONSOLE_CSS__
 
         <div id="hub-summary-bar" class="hub-toolbar"></div>
         <div id="hub-wrap"></div>
+      </section>
+
+      <!-- View 4: Memory & Collab Board -->
+      <section class="view-section stack" id="view-memory" hidden aria-labelledby="mem-title">
+        <div class="view-head">
+          <div>
+            <h1 class="view-title" id="mem-title">记忆与协作</h1>
+          </div>
+          <div class="view-actions">
+            <div class="mem-toggle-box" id="mem-toggle-box">
+              <span class="mem-toggle-lbl" id="mem-toggle-lbl">内置记忆</span>
+              <button type="button" class="switch sm" role="switch" id="mem-enabled-switch" aria-checked="true" aria-labelledby="mem-toggle-lbl" data-action="toggle-builtin-memory"></button>
+            </div>
+            <button type="button" class="btn btn-primary btn-sm" id="btn-mem-add" data-action="open-memory-add">+ 新增记忆</button>
+            <button type="button" class="btn btn-sm" id="btn-refresh-mem" data-action="refresh-memory-view">刷新</button>
+          </div>
+        </div>
+
+        <div class="mem-disabled-banner" id="mem-disabled-banner" hidden role="note">
+          <span id="mem-disabled-note">内置记忆已关闭，MCP 不再暴露 memory_manage；协作板、自动黑匣子轨迹与文件租约继续运行。</span>
+          <button type="button" class="btn btn-xs" id="btn-mem-reenable" data-action="enable-builtin-memory">重新开启内置记忆</button>
+        </div>
+
+        <div class="mem-conflict-banner" id="mem-ext-conflict-banner" hidden role="note">
+          <span id="mem-ext-conflict-note"></span>
+          <button type="button" class="btn btn-xs" id="btn-mem-yield-ext" data-action="disable-builtin-memory">一键关闭内置记忆</button>
+        </div>
+
+        <div class="mem-subnav">
+          <div class="seg" role="group" id="mem-subview-seg" aria-label="记忆与协作视图">
+            <button type="button" data-mem-tab="memory" aria-pressed="true" id="mem-tab-memory">
+              <span id="mem-tab-memory-lbl">长期记忆</span>
+              <span class="seg-badge" id="mem-tab-memory-badge" hidden>0</span>
+            </button>
+            <button type="button" data-mem-tab="board" aria-pressed="false" id="mem-tab-board">
+              <span id="mem-tab-board-lbl">协作板</span>
+              <span class="seg-badge" id="mem-tab-board-badge" hidden>0</span>
+            </button>
+          </div>
+          <span class="meta-tag" id="mem-summary-meta"></span>
+        </div>
+
+        <!-- Sub-view 1: Long-Term Memory -->
+        <div class="stack" id="mem-panel-memory">
+          <div class="panel">
+            <div class="toolbar mem-toolbar">
+              <div class="mem-filters">
+                <input type="search" class="input mem-search-input" id="mem-search" placeholder="搜索记忆标题、摘要或标签...">
+                <select class="select mem-select" id="mem-filter-scope" aria-label="作用域">
+                  <option value="" id="mem-scope-opt-all">全部范围</option>
+                  <option value="global">global</option>
+                </select>
+                <select class="select mem-select" id="mem-filter-kind" aria-label="类型">
+                  <option value="" id="mem-kind-opt-all">全部类型</option>
+                  <option value="rule" id="mem-kind-opt-rule">规则 (rule)</option>
+                  <option value="preference" id="mem-kind-opt-preference">偏好 (preference)</option>
+                  <option value="decision" id="mem-kind-opt-decision">决策 (decision)</option>
+                  <option value="fact" id="mem-kind-opt-fact">事实 (fact)</option>
+                  <option value="pitfall" id="mem-kind-opt-pitfall">避坑 (pitfall)</option>
+                </select>
+                <label class="check-line mem-pin-check">
+                  <input type="checkbox" id="mem-filter-pinned">
+                  <span id="mem-filter-pinned-lbl">仅看置顶</span>
+                </label>
+              </div>
+              <button type="button" class="btn btn-xs" id="btn-mem-export" data-action="mem-export">导出 Markdown</button>
+            </div>
+            <div id="mem-list-wrap"></div>
+          </div>
+        </div>
+
+        <!-- Sub-view 2: Multi-Account Collab Board -->
+        <div class="stack" id="mem-panel-board" hidden>
+          <div class="panel lease-panel" id="collab-leases-panel" hidden>
+            <div class="lease-head">
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                <span class="lease-head-title" id="collab-leases-title">活跃文件租约</span>
+                <span class="pill warn mono" id="collab-leases-count">0</span>
+              </div>
+            </div>
+            <div id="collab-leases-wrap"></div>
+          </div>
+
+          <form class="panel collab-composer" id="collab-post-form">
+            <div class="collab-form-row">
+              <div class="collab-field-inline">
+                <label for="collab-post-scope" id="collab-form-scope-lbl">作用域</label>
+                <input type="text" class="input mono collab-in-sm" id="collab-post-scope" value="global" list="mem-scope-datalist" maxlength="64">
+              </div>
+              <div class="collab-field-inline">
+                <label for="collab-post-thread" id="collab-form-thread-lbl">线程</label>
+                <input type="text" class="input mono collab-in-sm" id="collab-post-thread" value="default" list="collab-thread-datalist" maxlength="64">
+              </div>
+              <div class="collab-field-inline">
+                <label for="collab-post-kind" id="collab-form-kind-lbl">类型</label>
+                <select class="select collab-in-sm" id="collab-post-kind">
+                  <option value="directive" id="collab-opt-directive" selected>指令 (directive)</option>
+                  <option value="handoff" id="collab-opt-handoff">交接 (handoff)</option>
+                  <option value="finding" id="collab-opt-finding">发现 (finding)</option>
+                  <option value="question" id="collab-opt-question">提问 (question)</option>
+                </select>
+              </div>
+              <div class="collab-field-inline">
+                <label for="collab-post-to" id="collab-form-to-lbl">定向 @对象 (可选)</label>
+                <input type="text" class="input mono collab-in-sm" id="collab-post-to" maxlength="48" placeholder="例如 gemini-pro2">
+              </div>
+            </div>
+            <div class="collab-form-body-row">
+              <textarea class="textarea full collab-textarea" id="collab-post-body" rows="2" placeholder="发布人类监工指令、交接上下文或审阅结论... (Ctrl+Enter 发送)"></textarea>
+              <button type="submit" class="btn btn-primary btn-sm collab-submit-btn" id="collab-post-submit">发送指令</button>
+            </div>
+          </form>
+
+          <div class="panel">
+            <div class="toolbar collab-toolbar">
+              <div class="thread-pills" id="collab-thread-pills" role="group" aria-label="线程筛选"></div>
+              <div class="collab-toolbar-right">
+                <select class="select mem-select" id="collab-filter-kind" aria-label="消息类型筛选">
+                  <option value="" id="collab-fkind-all">全部消息</option>
+                  <option value="directive" id="collab-fkind-directive">指令</option>
+                  <option value="handoff" id="collab-fkind-handoff">交接</option>
+                  <option value="finding" id="collab-fkind-finding">发现</option>
+                  <option value="question" id="collab-fkind-question">提问</option>
+                </select>
+                <button type="button" class="btn btn-xs" id="btn-copy-handoff" data-action="copy-handoff-prompt">复制接力提示词</button>
+              </div>
+            </div>
+            <div id="collab-posts-wrap"></div>
+          </div>
+        </div>
+
+        <datalist id="mem-scope-datalist">
+          <option value="global"></option>
+        </datalist>
+        <datalist id="collab-thread-datalist">
+          <option value="default"></option>
+        </datalist>
       </section>
 
       <!-- View 4: Processes & Jobs -->
@@ -615,6 +759,68 @@ __CONSOLE_CSS__
     <button type="button" class="btn" id="job-log-copy" data-action="job-log-copy">复制日志</button>
     <button type="button" class="btn btn-danger" id="job-log-cancel" data-action="job-log-cancel" hidden>终止任务</button>
     <button type="button" class="btn btn-primary" id="job-log-close" data-action="close-dialog" data-dialog="job-log-dialog" autofocus>关闭</button>
+  </div>
+</dialog>
+
+<!-- Dialog 9: OAuth Grant Alias -->
+<dialog id="grant-alias-dialog" closedby="any" aria-labelledby="ga-title">
+  <h2 id="ga-title">设置客户端别名</h2>
+  <p class="dlg-sub" id="ga-sub">为 OAuth 授权客户端指定易读别名，便于在协作板与记忆中识别账号。</p>
+  <div class="dlg-err" id="ga-err"></div>
+  <div class="field">
+    <label for="ga-alias-input" id="ga-alias-lbl">客户端别名</label>
+    <input type="text" class="input mono full" id="ga-alias-input" maxlength="48" placeholder="例如 gemini-pro1（留空清除别名）">
+  </div>
+  <div class="dlg-actions">
+    <button type="button" class="btn" id="ga-cancel" data-action="close-dialog" data-dialog="grant-alias-dialog" autofocus>取消</button>
+    <button type="button" class="btn btn-primary" id="ga-save" data-action="save-grant-alias">保存</button>
+  </div>
+</dialog>
+
+<!-- Dialog 10: Create / Edit / Promote Memory -->
+<dialog id="memory-dialog" class="dlg-wide" closedby="any" aria-labelledby="mem-dlg-title">
+  <h2 id="mem-dlg-title">新增长期记忆</h2>
+  <p class="dlg-sub" id="mem-dlg-sub">由本地人类保存的记忆默认标记为人类可信层级。</p>
+  <div class="dlg-err" id="mem-dlg-err"></div>
+  <div class="field-row">
+    <div class="field">
+      <label for="mem-dlg-scope" id="mem-dlg-scope-lbl">作用域 (scope)</label>
+      <input type="text" class="input mono full" id="mem-dlg-scope" list="mem-scope-datalist" value="global" maxlength="64" placeholder="global 或 project:名称">
+    </div>
+    <div class="field">
+      <label for="mem-dlg-kind" id="mem-dlg-kind-lbl">类型 (kind)</label>
+      <select class="select" id="mem-dlg-kind">
+        <option value="rule" id="mem-dlg-opt-rule">规则 (rule)</option>
+        <option value="preference" id="mem-dlg-opt-preference">偏好 (preference)</option>
+        <option value="decision" id="mem-dlg-opt-decision">决策 (decision)</option>
+        <option value="fact" id="mem-dlg-opt-fact">事实 (fact)</option>
+        <option value="pitfall" id="mem-dlg-opt-pitfall">避坑 (pitfall)</option>
+      </select>
+    </div>
+  </div>
+  <div class="field">
+    <label for="mem-dlg-title-in" id="mem-dlg-title-lbl">标题</label>
+    <input type="text" class="input full" id="mem-dlg-title-in" maxlength="160" placeholder="简明概括该条规则或事实...">
+  </div>
+  <div class="field" id="mem-dlg-summary-field">
+    <label for="mem-dlg-summary" id="mem-dlg-summary-lbl">摘要 (可选)</label>
+    <input type="text" class="input full" id="mem-dlg-summary" maxlength="280" placeholder="一句话摘要，用于快速预览...">
+  </div>
+  <div class="field">
+    <label for="mem-dlg-content" id="mem-dlg-content-lbl">正文内容</label>
+    <textarea class="textarea full" id="mem-dlg-content" style="min-height:124px" placeholder="输入完整记忆正文..."></textarea>
+  </div>
+  <div class="field" id="mem-dlg-tags-field">
+    <label for="mem-dlg-tags" id="mem-dlg-tags-lbl">标签 (可选，逗号分隔)</label>
+    <input type="text" class="input mono full" id="mem-dlg-tags" maxlength="200" placeholder="例如 deploy, python, style">
+  </div>
+  <label class="check-line" style="margin-top:4px">
+    <input type="checkbox" id="mem-dlg-pinned">
+    <span id="mem-dlg-pinned-lbl">置顶（优先注入 Turn-0 摘要）</span>
+  </label>
+  <div class="dlg-actions">
+    <button type="button" class="btn" id="mem-dlg-cancel" data-action="close-dialog" data-dialog="memory-dialog" autofocus>取消</button>
+    <button type="button" class="btn btn-primary" id="mem-dlg-save" data-action="save-memory-dialog">保存</button>
   </div>
 </dialog>
 

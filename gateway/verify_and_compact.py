@@ -13,6 +13,7 @@ Zero external dependencies (Python 3.11+ stdlib + internal gateway modules).
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 import re
 import shlex
@@ -43,7 +44,12 @@ def _clean_lines(raw: str) -> list[str]:
 
 def _detect_framework(tool: str, combined: str) -> str:
     t = (tool or "").strip().lower()
-    if t == "pytest" or "=== test session starts ===" in combined or re.search(r"(?m)^=+ .*passed.* in [0-9.]+s =+$", combined):
+    if (
+        t == "pytest"
+        or "=== test session starts ===" in combined
+        or re.search(r"(?m)^=+ .*passed.* in [0-9.]+s =+$", combined)
+        or re.search(r"(?m)^\d+\s+(?:passed|failed|error|errors|skipped)\b.*\bin\s+[0-9.]+s\b", combined)
+    ):
         return "pytest"
     if t == "go_test" or re.search(r"(?m)^(ok|\?|FAIL)\s+\S+\s+([0-9.]+s|\(cached\))", combined) or "--- FAIL:" in combined:
         return "go_test"
@@ -196,11 +202,28 @@ def _compact_tsc_or_npm(lines: list[str], exit_code: int, max_chars: int) -> str
     return _join_bounded(kept or non_empty[-35:], max_chars)
 
 
-def _compact_generic(lines: list[str], exit_code: int, max_chars: int) -> str:
+def _compact_generic(lines: list[str], exit_code: int, max_chars: int, raw_combined: str = "") -> str:
+    stripped = (raw_combined or "").strip()
+    # Preserve structured JSON payloads (never slice off the top of valid JSON!)
+    if stripped and stripped[0] in ("{", "["):
+        try:
+            parsed = json.loads(stripped)
+            minified = json.dumps(parsed, ensure_ascii=False, separators=(",", ":"))
+            if len(minified) <= max_chars:
+                return minified
+            notice = f"\n... [json truncated: {len(minified)} chars > max_chars={max_chars}; rerun with compact=false]"
+            head_budget = max(80, max_chars - len(notice))
+            return minified[:head_budget] + notice
+        except Exception:
+            pass
+
     non_empty = [ln for ln in lines if ln.strip()]
     if not non_empty:
         return ""
     if exit_code == 0:
+        # Never chop short healthy outputs that already fit comfortably within the budget.
+        if stripped and len(stripped) <= min(max_chars, 2400):
+            return stripped
         return _join_bounded(non_empty[-10:], min(max_chars, 1600))
 
     signal_re = re.compile(r"(error|exception|failed|traceback|assertion|fatal|denied|refused|cannot|invalid)", re.I)
@@ -257,7 +280,7 @@ def compact_command_output(
     elif fw in ("tsc", "npm"):
         summary = _compact_tsc_or_npm(lines, exit_code, cap)
     else:
-        summary = _compact_generic(lines, exit_code, cap)
+        summary = _compact_generic(lines, exit_code, cap, raw_combined=combined)
 
     if not summary and combined:
         summary = combined[-cap:]
@@ -295,6 +318,8 @@ def _try_parse_standard_verify_string(cmd: str) -> tuple[str, list[str]] | None:
 
     head = Path(tokens[0]).name.lower()
     rest = tokens[1:]
+    if head in ("python_check", "go_test", "cargo_check", "npm_test", "bun_test"):
+        return head, rest
     if head in ("pytest", "pytest.exe"):
         return "pytest", rest
     if head in ("ruff", "ruff.exe"):
@@ -412,12 +437,29 @@ def validate_verify_spec(
                 "timeout_sec": timeout_s,
             }
 
+        # Power mode: if caller used a GemBridge allowlist alias (e.g. 'python_check py_compile foo.py'),
+        # resolve via allowlisted argv builder so Power and Standard modes behave consistently.
+        mapped_hint = _try_parse_standard_verify_string(cmd)
+        first_tok = cmd.split(None, 1)[0].lower() if cmd else ""
+        if mapped_hint is not None and first_tok in ("python_check", "go_test", "cargo_check", "npm_test", "bun_test"):
+            tool, args = mapped_hint
+            argv, eff_cwd, eff_root = exec_policy._build_allowlisted_argv(
+                ctx, tool, args, cwd_resolved, base_root=base_root, root_prefix=root_prefix
+            )
+            return {
+                "tool": tool,
+                "display": cmd,
+                "argv": argv,
+                "cwd": eff_cwd,
+                "cwd_rel": _format_display_rel(ctx, eff_cwd),
+                "base_root": eff_root,
+                "for_internal_tool": False,
+                "timeout_sec": timeout_s,
+            }
+
         # Power mode: execute via hardened shell argv builder
         argv = exec_policy._build_shell_argv(ctx, cmd)
-        inferred_tool = ""
-        mapped_hint = _try_parse_standard_verify_string(cmd)
-        if mapped_hint is not None:
-            inferred_tool = mapped_hint[0]
+        inferred_tool = mapped_hint[0] if mapped_hint is not None else ""
         return {
             "tool": inferred_tool or "shell",
             "display": cmd,

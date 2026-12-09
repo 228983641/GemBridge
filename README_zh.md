@@ -17,10 +17,11 @@ GemBridge 是一个本地远程 MCP 服务器（`/mcp`，支持 OAuth 2.1 与 Be
 ## 主要能力
 
 - **原生远程 MCP（`/mcp`）**：内置 MCP Streamable HTTP（`2025-11-25`，支持带 `progressToken` 的 `notifications/progress` SSE 进度保活流）、OAuth 2.1（PKCE S256、动态客户端注册、2 分钟一次性配对码、Refresh Token 家族吊销）以及静态 Bearer 鉴权。
-- **面向云端网页的交互提速**：支持单轮改代码 + 内联测试验证 + 失败自动回滚（`files_patch(..., verify="pytest ...", rollback_on_fail=true)`）、框架感知测试/构建日志智能压缩（`compact=true`）、批量检索（`files_search_batch`，单次并发 1 到 8 个 search/glob/outline 查询）、单轮环境定向（`workspace_spec(include=["tree", "git", "runtime", "ports", "hub"])`）、事件驱动智能长等待（`job_submit`/`job_status`/`proc_manage` 最长 25 秒阻塞等待与增量日志游标），并自动拦截无意义的纯 `sleep` 空等命令。
-- **本机控制面板（`/ui`）**：仅限本机回环访问（`http://127.0.0.1:8787/ui`，任何公网代理请求一律返回 `404`），支持可视化切换工作区、热切权限档位、签发 2 分钟配对码、管理扩展目录、查看后台进程和回滚文件改动。
-- **本地 MCP 聚合**：支持扫描并导入 Claude Desktop、Claude Code、Cursor、Antigravity、Gemini CLI、VS Code、Windsurf 与 Codex CLI 中已有的 `stdio` MCP 服务，提供一键桌面/浏览器预设（`chrome-devtools` 自动探测 `127.0.0.1:9222` CDP、`playwright`、`context7`、`memory`、`sequential-thinking`），支持 `直出`/`目录` 分流及 48 KB 输出预算截断。
-- **自动快照与边界隔离**：每次文件修改前自动留存快照并支持查看 Diff 与回滚；默认隔离 `.env`、`.ssh`、私钥证书、系统核心目录与 `~/.local-agent-gateway`，并对工具输出自动脱敏。
+- **面向云端网页的交互提速**：支持单轮改代码 + 内联测试验证 + 失败自动回滚（`files_patch(..., verify="pytest ...", rollback_on_fail=true)`，自动探测项目 `.venv` 并带 `sha256` 并发守卫）、框架感知测试/构建日志智能压缩（`compact=true`）、批量检索（`files_search_batch`，单次并发 1 到 8 个查询）、单轮环境定向（`workspace_spec(include=["tree", "git", "runtime", "ports", "hub", "memory"])`）、事件驱动智能长等待（最长 25 秒）并拦截纯 `sleep` 空等。
+- **内置零依赖长期记忆与多账号秒切接力**：内置纯标准库 SQLite WAL + FTS5 共享记忆（`memory_manage`，3 层渐进读取、人类置顶铁律、防密钥写入；检测到本机已有 `magpie-memory`/`mem0` 等外置记忆 MCP 时自动提示一键让位防分裂），并提供多账号协作板（`collab_board`）、建议性文件租约、OAuth 多账号别名及后台自动黑匣子轨迹（`activity_trail`）。
+- **本机控制面板（`/ui`）**：仅限本机回环访问（`http://127.0.0.1:8787/ui`，任何公网代理请求一律返回 `404`），支持可视化切换工作区、热切权限档位、管理 OAuth 账号别名与 2 分钟配对码、发布人类监工置顶指令、查看后台进程和回滚文件改动。
+- **本地 MCP 聚合与 40 秒无感升格后台**：支持扫描并导入主流编辑器中的 `stdio` MCP 服务，补齐子 MCP `roots/list` 能力，提供一键预设与 `直出`/`目录` 分流；超过 40 秒的慢调用自动无感升格为 `hub_*` 后台任务并通过统一 `job_status` 单份去重取回，彻底告别 60 秒网页超时。
+- **自动快照与边界隔离**：每次文件修改前自动留存快照并支持查看 Diff 与回滚；默认隔离 `.env`、`.ssh`、私钥证书、系统核心目录、本机高危控制端口（CDP/代理/GUI）与 `~/.local-agent-gateway`，并对工具输出与 `Set-Cookie`/`Authorization` 响应头强制脱敏。
 
 ## 快速开始
 
@@ -35,9 +36,9 @@ uvx gembridge up --workspace /path/to/your/code
 # 或通过 pip / uv tool 持久化安装（日常使用与注册系统后台服务推荐）
 pip install gembridge
 gembridge up                                            # 首次无配置时打开本机 /ui 初始化引导
-gembridge up --workspace /path/to/your/code             # 全能开发模式（默认，22 工具）
-gembridge up --workspace /path/to/your/code --standard  # 标准平衡模式（20 工具，无自由终端）
-gembridge up --workspace /path/to/your/code --read-only # 只读审计模式（13 个只读工具）
+gembridge up --workspace /path/to/your/code             # 全能开发模式（默认，24 工具）
+gembridge up --workspace /path/to/your/code --standard  # 标准平衡模式（22 工具，无自由终端）
+gembridge up --workspace /path/to/your/code --read-only # 只读审计模式（15 个只读工具）
 ```
 
 首次运行 `gembridge up` 会自动初始化 `~/.local-agent-gateway`、生成权限收紧的 64-hex `TASK_GATEWAY_TOKEN`，在同一终端拉起网关和 HTTPS 隧道（`--tunnel auto` 优先 Tailscale Funnel，其次 `cloudflared`），将实时隧道地址热同步到 `/ui`（不会把临时 `trycloudflare.com` 地址污染写回 `gateway.env`），并输出 `/mcp` 地址与 `http://127.0.0.1:8787/ui`。
@@ -86,9 +87,9 @@ gembridge up --workspace /path/to/your/code --read-only # 只读审计模式（1
 
 | 模式 | 原生 MCP 工具数 | 开放能力 |
 | :--- | :--- | :--- |
-| `power` *（默认）* | 22 | 完整文件读写、批量检索（`files_search_batch`）、原子快照回滚（`checkpoints_manage`）、终端命令（`shell_exec`）、常驻进程管理（`proc_manage`）、受保护 `git push` |
-| `standard` | 20 | 工作区读写、批量检索、原子快照回滚（`checkpoints_manage`）与 10 个白名单开发工具（`git`、`rg`、`pytest`、`python_check`、`npm_test`、`bun_test`、`go_test`、`cargo_check`、`session_sync`、`wt`），禁用自由终端 |
-| `readonly` | 13 | 仅放行目录列表、搜索、批量搜索、大纲、文件/图片读取、`workspace_spec`、只读 `git` 与回环 `GET` 探测 |
+| `power` *（默认）* | 24 | 完整文件读写、批量检索（`files_search_batch`）、原子快照回滚（`checkpoints_manage`）、内置记忆与协作板（`memory_manage`/`collab_board`）、终端命令（`shell_exec`）、常驻进程管理（`proc_manage`）、受保护 `git push` |
+| `standard` | 22 | 工作区读写、批量检索、原子快照回滚、内置记忆与协作板，以及 10 个白名单开发工具（`git`、`rg`、`pytest`、`python_check`、`npm_test`、`bun_test`、`go_test`、`cargo_check`、`session_sync`、`wt`），禁用自由终端 |
+| `readonly` | 15 | 仅放行目录列表、搜索、批量搜索、大纲、文件/图片读取、只读版 `memory_manage`/`collab_board`、`workspace_spec`、只读 `git` 与回环 `GET` 探测 |
 
 - **扩展目录（`@mount`）**：可在 `/ui` 可视化添加，或配置 `TASK_GATEWAY_EXTRA_ROOTS=docs:ro=/path/to/docs;libs:rw=/path/to/libs`，通过 `@docs/...`、`@libs/...` 访问并独立控制只读/读写。
 - **整盘与根目录权限（按需开启，默认关闭）**：默认关闭以防误扫系统盘。在 `/ui` 开启 `TASK_GATEWAY_ALLOW_BROAD_ROOTS` 后可挂载全部本地磁盘或选择盘符根目录；控制目录、密钥文件及系统核心目录（`C:\Windows`、`Program Files`、`/proc`、`/sys`、`/dev`、`/etc`、`/usr`、`/System`、`/Library`）始终保持隔离。

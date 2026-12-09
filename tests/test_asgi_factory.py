@@ -491,7 +491,7 @@ class TestAsgiFactory(unittest.TestCase):
                     self.assertTrue(app2.state.ctx.oauth_store.consume_pairing_code(pair2))
                     self.assertFalse(app2.state.ctx.oauth_store.consume_pairing_code(pair2))
 
-                    # 4. Isolated /mcp initialize + tools/list (power 22 vs readonly 13)
+                    # 4. Isolated /mcp initialize + tools/list (power 24 vs readonly 15)
                     init_req = {
                         "jsonrpc": "2.0",
                         "id": 1,
@@ -522,12 +522,16 @@ class TestAsgiFactory(unittest.TestCase):
                     self.assertEqual(st2, 200)
                     names1 = [t["name"] for t in tl1["result"]["tools"]]
                     names2 = [t["name"] for t in tl2["result"]["tools"]]
-                    self.assertEqual(len(names1), 22, f"Expected 22 power tools, got {len(names1)}: {names1}")
-                    self.assertEqual(len(names2), 13, f"Expected 13 readonly tools, got {len(names2)}: {names2}")
+                    self.assertEqual(len(names1), 24, f"Expected 24 power tools, got {len(names1)}: {names1}")
+                    self.assertEqual(len(names2), 15, f"Expected 15 readonly tools, got {len(names2)}: {names2}")
                     self.assertIn("files_write", names1)
                     self.assertIn("checkpoints_manage", names1)
+                    self.assertIn("memory_manage", names1)
+                    self.assertIn("collab_board", names1)
                     self.assertNotIn("files_write", names2)
                     self.assertNotIn("checkpoints_manage", names2)
+                    self.assertIn("memory_manage", names2)
+                    self.assertIn("collab_board", names2)
 
                     # Readonly app2 refuses files_write; ws2 remains untouched
                     st, _, ro_wr = await _asgi_json(

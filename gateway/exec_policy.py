@@ -7,6 +7,7 @@ allowlisted command builders, process-tree cleanup, and output formatting.
 from __future__ import annotations
 
 import base64
+import collections
 import json
 import os
 from pathlib import Path
@@ -16,6 +17,7 @@ import subprocess
 import sys
 import threading
 from typing import Any
+import weakref
 
 from starlette.responses import JSONResponse
 
@@ -145,6 +147,7 @@ def _safe_subprocess_env(
     *,
     for_internal_tool: bool = False,
     base_root: Path | None = None,
+    caller_author: str = "",
 ) -> dict[str, str]:
     ws = ctx.get_workspace_root()
     eff_root = base_root if base_root is not None else ws
@@ -179,10 +182,15 @@ def _safe_subprocess_env(
     if for_internal_tool:
         env["LAGK_HOME"] = str(ctx.home_dir)
         env["LAGK_GATEWAY_MODE"] = "1"
+        env["LAGK_WT_BASE_ROOT"] = str(eff_root.resolve())
         git_bin = cfg.find_executable_safe(("git.exe", "git") if os.name == "nt" else ("git",), exclude_dirs=(ws,))
         if git_bin:
             env["LAGK_GIT_BIN"] = git_bin
             env["LAGK_GIT_EXE"] = git_bin
+
+    clean_author = str(caller_author or "").strip()
+    if clean_author and not any(ch in clean_author for ch in ("\x00", "\r", "\n")):
+        env["LAGK_CALLER_AUTHOR"] = clean_author[:64]
 
     real_rg = cfg.find_real_rg(ctx.bin_dir)
     if real_rg:
@@ -194,6 +202,79 @@ def _safe_subprocess_env(
     if rg_cfg.is_file():
         env["RIPGREP_CONFIG_PATH"] = str(rg_cfg)
     return env
+
+
+MAX_REPO_MERGE_LOCKS = 256
+_REPO_MERGE_LOCKS_GUARD = threading.Lock()
+_REPO_MERGE_LOCKS: collections.OrderedDict[tuple[int, str], threading.Lock] = collections.OrderedDict()
+_REPO_MERGE_LOCK_FINALIZERS: dict[int, weakref.finalize] = {}
+
+
+def _cleanup_ctx_merge_locks(ctx_id: int) -> None:
+    with _REPO_MERGE_LOCKS_GUARD:
+        _REPO_MERGE_LOCK_FINALIZERS.pop(ctx_id, None)
+        stale = [k for k in _REPO_MERGE_LOCKS if k[0] == ctx_id]
+        for k in stale:
+            _REPO_MERGE_LOCKS.pop(k, None)
+
+
+def get_repo_merge_lock(ctx: GatewayContext | None, repo_path: Path | str) -> threading.Lock:
+    """Return a bounded per-(ctx, repo) Lock to serialize concurrent `wt merge` operations."""
+    p = repo_path if isinstance(repo_path, Path) else Path(str(repo_path))
+    norm_repo = os.path.normcase(str(p.resolve(strict=False)))
+    ctx_id = id(ctx) if ctx is not None else 0
+    key = (ctx_id, norm_repo)
+    with _REPO_MERGE_LOCKS_GUARD:
+        if ctx is not None and ctx_id not in _REPO_MERGE_LOCK_FINALIZERS:
+            try:
+                _REPO_MERGE_LOCK_FINALIZERS[ctx_id] = weakref.finalize(ctx, _cleanup_ctx_merge_locks, ctx_id)
+            except TypeError:
+                pass
+        lock = _REPO_MERGE_LOCKS.get(key)
+        if lock is not None:
+            _REPO_MERGE_LOCKS.move_to_end(key)
+            return lock
+        lock = threading.Lock()
+        _REPO_MERGE_LOCKS[key] = lock
+        if len(_REPO_MERGE_LOCKS) > MAX_REPO_MERGE_LOCKS:
+            for old_key in list(_REPO_MERGE_LOCKS.keys()):
+                if len(_REPO_MERGE_LOCKS) <= MAX_REPO_MERGE_LOCKS:
+                    break
+                if old_key == key:
+                    continue
+                old_lock = _REPO_MERGE_LOCKS.get(old_key)
+                if old_lock is not None and not old_lock.locked():
+                    _REPO_MERGE_LOCKS.pop(old_key, None)
+        return lock
+
+
+def extract_wt_merge_repo_from_argv(argv: list[str]) -> Path | None:
+    """Extract the resolved repository Path from a built `wt merge` argv (or None if not `wt merge`)."""
+    if len(argv) < 4:
+        return None
+    if Path(argv[1]).name.lower() != "wt.py" or argv[2] != "merge":
+        return None
+    i = 3
+    after_dd = False
+    while i < len(argv):
+        tok = argv[i]
+        if after_dd:
+            return Path(tok)
+        if tok == "--":
+            after_dd = True
+            i += 1
+            continue
+        if tok == "--session":
+            i += 2
+            continue
+        if tok.startswith("--session=") or tok in ("--abort-on-conflict", "--force"):
+            i += 1
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        return Path(tok)
+    return None
 
 
 def _is_tool_call_readonly(tool: str, args: list[str]) -> bool:
@@ -1493,7 +1574,12 @@ def _build_session_sync_argv(ctx: GatewayContext, args: list[str], cwd_resolved:
     return [py_exe, str(ctx.script_dir / "session_sync.py"), *args]
 
 
-def _build_wt_argv(ctx: GatewayContext, args: list[str], cwd_resolved: Path, py_exe: str) -> list[str]:
+def _build_wt_argv(
+    ctx: GatewayContext,
+    args: list[str],
+    cwd_resolved: Path,
+    py_exe: str,
+) -> tuple[list[str], Path, Path]:
     if not args or args[0] not in ("list", "create", "diff", "merge", "clean"):
         raise GatewayPermissionError(
             "wt subcommand not allowed",
@@ -1501,12 +1587,14 @@ def _build_wt_argv(ctx: GatewayContext, args: list[str], cwd_resolved: Path, py_
         )
     sub = args[0]
     pos: list[str] = []
+    pos_indices: list[int] = []
     i = 1
     after_dd = False
     while i < len(args):
         tok = args[i]
         if after_dd:
             pos.append(tok)
+            pos_indices.append(i)
             i += 1
             continue
         if tok == "--":
@@ -1530,19 +1618,38 @@ def _build_wt_argv(ctx: GatewayContext, args: list[str], cwd_resolved: Path, py_
                 hint="Allowed wt flags: --session, --abort-on-conflict (merge), --force (clean).",
             )
         pos.append(tok)
+        pos_indices.append(i)
         i += 1
 
     if not pos:
-        raise ValueError("wt requires a repository path inside WORKSPACE_ROOT")
-    repo_res, _ = _resolve_relative_to_cwd(ctx, pos[0], cwd_resolved, for_write=False, must_exist=True, reject_links=True)
+        if sub == "list":
+            pos = ["."]
+            pos_indices = []
+        else:
+            raise ValueError(
+                "wt requires a repository path inside WORKSPACE_ROOT (e.g. args=['list', '.'] or args=['create', '.', 'task-name'])"
+            )
+    repo_res, _, repo_root, repo_prefix = _resolve_relative_to_cwd_with_root(
+        ctx, pos[0], cwd_resolved, for_write=False, must_exist=True, reject_links=True
+    )
     if not repo_res.is_dir():
         raise ValueError(f"wt repo path is not a directory: {pos[0]}")
+    if repo_prefix and _get_mount_mode(ctx, repo_prefix) == "ro" and not _is_tool_call_readonly("wt", args):
+        raise GatewayPermissionError(
+            f"Mount {repo_prefix} is read-only (:ro); mutating wt '{sub}' is blocked",
+            hint=f"Switch {repo_prefix} to Read-Write (:rw) in /ui -> Workspace to run 'wt {sub}' there.",
+        )
     if sub == "create" and len(pos) >= 3 and pos[2].startswith("-"):
         raise GatewayPermissionError(
             f"wt create base branch cannot start with '-': {pos[2]}",
             hint="Pass a valid branch or commit ref without a leading '-'.",
         )
-    return [py_exe, str(ctx.script_dir / "wt.py"), *args]
+    rewritten = list(args)
+    if pos_indices:
+        rewritten[pos_indices[0]] = str(repo_res)
+    else:
+        rewritten.append(str(repo_res))
+    return [py_exe, str(ctx.script_dir / "wt.py"), *rewritten], cwd_resolved, repo_root
 
 
 def _build_shell_argv(ctx: GatewayContext, command: str, *, interactive_stdin: bool = False) -> list[str]:
@@ -1595,6 +1702,43 @@ def _build_shell_argv(ctx: GatewayContext, command: str, *, interactive_stdin: b
     return [sh_bin, "-c", command]
 
 
+def _resolve_project_python(cwd_resolved: Path, base_root: Path) -> str:
+    """Walk upward from cwd_resolved to base_root looking for a local .venv/venv Python interpreter."""
+    try:
+        root_res = base_root.resolve(strict=False)
+        cur = cwd_resolved.resolve(strict=False)
+    except OSError:
+        return sys.executable
+    rel_candidates = (
+        (Path("Scripts") / "python.exe",)
+        if os.name == "nt"
+        else (Path("bin") / "python3", Path("bin") / "python")
+    )
+    visited = 0
+    while visited < 16:
+        visited += 1
+        if not cfg._paths_same_or_inside(cur, root_res):
+            break
+        for venv_name in (".venv", "venv"):
+            venv_dir = cur / venv_name
+            try:
+                if not venv_dir.is_dir() or _is_link_or_junction(venv_dir):
+                    continue
+            except OSError:
+                continue
+            for rel_py in rel_candidates:
+                cand = venv_dir / rel_py
+                try:
+                    if cand.is_file() and cand.stat().st_size > 0 and (os.name == "nt" or os.access(cand, os.X_OK)):
+                        return str(cand)
+                except OSError:
+                    continue
+        if cur == root_res or cur.parent == cur:
+            break
+        cur = cur.parent
+    return sys.executable
+
+
 def _build_allowlisted_argv(
     ctx: GatewayContext,
     tool: str,
@@ -1635,9 +1779,11 @@ def _build_allowlisted_argv(
     if tool == "rg":
         return _build_rg_argv(ctx, args, cwd_resolved), cwd_resolved, eff_root
     if tool == "pytest":
-        return _build_pytest_argv(ctx, args, cwd_resolved, py_exe), cwd_resolved, eff_root
+        proj_py = _resolve_project_python(cwd_resolved, eff_root)
+        return _build_pytest_argv(ctx, args, cwd_resolved, proj_py), cwd_resolved, eff_root
     if tool == "python_check":
-        return _build_python_check_argv(ctx, args, cwd_resolved, py_exe), cwd_resolved, eff_root
+        proj_py = _resolve_project_python(cwd_resolved, eff_root)
+        return _build_python_check_argv(ctx, args, cwd_resolved, proj_py), cwd_resolved, eff_root
     if tool in ("npm_test", "bun_test"):
         return _build_npm_bun_argv(ctx, tool, args, cwd_resolved), cwd_resolved, eff_root
     if tool == "go_test":
@@ -1647,7 +1793,7 @@ def _build_allowlisted_argv(
     if tool == "session_sync":
         return _build_session_sync_argv(ctx, args, cwd_resolved, py_exe), cwd_resolved, eff_root
     if tool == "wt":
-        return _build_wt_argv(ctx, args, cwd_resolved, py_exe), cwd_resolved, eff_root
+        return _build_wt_argv(ctx, args, cwd_resolved, py_exe)
 
     allowed_list = "git, rg, pytest, python_check, npm_test, bun_test, go_test, cargo_check, session_sync, wt"
     if ctx.runtime.is_allow_shell() and not ctx.runtime.is_read_only():
