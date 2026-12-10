@@ -877,6 +877,14 @@ class TestOfficeOptionalSupport(unittest.TestCase):
                 b'<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.com/&#10;x" TargetMode="External"/></Relationships>',
             ),
             (
+                "javascript_hyperlink",
+                b'<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="javascript:alert(1)" TargetMode="External"/></Relationships>',
+            ),
+            (
+                "wrong_root_tag",
+                b'<NotRelationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.com" TargetMode="External"/></NotRelationships>',
+            ),
+            (
                 "charref_obfuscated_external",
                 b'<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/attachedTemplate" Target="https://evil.example/t.dotm" TargetMode="&#69;xternal"/></Relationships>',
             ),
@@ -1101,6 +1109,20 @@ class TestOfficeOptionalSupport(unittest.TestCase):
                     create_if_missing=True,
                     redact_fn=lambda s: s,
                 )
+            # append_rows exceeding Excel's 1,048,576 max row limit is rejected
+            max_row_xlsx, _ = office_ops._apply_xlsx_edits(
+                None,
+                {"cells": {"A1048576": "tail"}},
+                create_if_missing=True,
+                redact_fn=lambda s: s,
+            )
+            with self.assertRaises(office_ops.OfficeValidationError):
+                office_ops._apply_xlsx_edits(
+                    max_row_xlsx,
+                    {"append_rows": [["overflow"]]},
+                    create_if_missing=False,
+                    redact_fn=lambda s: s,
+                )
 
             # Truncation bug fix: ["X"*500] + [12345]*20 with char_limit=500 must truncate
             xlsx_trunc, _ = office_ops._apply_xlsx_edits(
@@ -1177,6 +1199,147 @@ class TestOfficeOptionalSupport(unittest.TestCase):
                 )
             self.assertNotIn(secret_tok, str(ctx_err.exception))
             self.assertIn("[REDACTED]", str(ctx_err.exception))
+
+    def test_06_office_read_benign_hyperlinks_and_audit_redaction(self) -> None:
+        """Verify end-to-end office_read accepts benign https/mailto hyperlinks and redacts audit/activity paths."""
+
+        def _inject_benign_hyperlink_rels(ooxml_bytes: bytes, rels_member: str) -> bytes:
+            hyperlinks_xml = (
+                b'<Relationship Id="rIdLinkHttps" '
+                b'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" '
+                b'Target="https://example.com/docs?ref=1" TargetMode="External"/>'
+                b'<Relationship Id="rIdLinkMailto" '
+                b'Type="http://purl.oclc.org/ooxml/officeDocument/relationships/hyperlink" '
+                b'Target="mailto:team@example.com?subject=Hello" TargetMode="External"/>'
+            )
+            out_buf = io.BytesIO()
+            replaced = False
+            with zipfile.ZipFile(io.BytesIO(ooxml_bytes), "r") as zin, zipfile.ZipFile(
+                out_buf, "w", compression=zipfile.ZIP_DEFLATED
+            ) as zout:
+                for info in zin.infolist():
+                    data = zin.read(info.filename)
+                    if info.filename.replace("\\", "/").lstrip("/").lower() == rels_member.lower():
+                        close_tag = b"</Relationships>"
+                        idx = data.rfind(close_tag)
+                        self.assertGreater(idx, 0)
+                        data = data[:idx] + hyperlinks_xml + data[idx:]
+                        replaced = True
+                    zout.writestr(info, data)
+                if not replaced:
+                    zout.writestr(
+                        rels_member,
+                        b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                        b'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                        + hyperlinks_xml
+                        + b"</Relationships>",
+                    )
+            return out_buf.getvalue()
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory(prefix="lagk_off_lnk_aud_") as td:
+                root = Path(td)
+                ws = root / "ws"
+                tok = "tok_" + secrets.token_hex(24)
+                sec_tok = "sk-" + "proj-" + "auditread0123456789abcdef"
+                rel_secret_xlsx = f"reports/{sec_tok}.xlsx"
+                app = _make_app(root / "home", ws, tok, port=18946)
+                auth = {"Authorization": f"Bearer {tok}"}
+
+                async with _asgi_lifespan(app):
+                    # 1. Benign https:// and mailto: hyperlinks must succeed end-to-end through /v1/office/read
+                    if office_ops.has_docx():
+                        raw_docx, _ = office_ops._apply_docx_edits(
+                            None, {"paragraphs": ["Doc with benign links"]}, create_if_missing=True
+                        )
+                        linked_docx = _inject_benign_hyperlink_rels(raw_docx, "word/_rels/document.xml.rels")
+                        (ws / "linked.docx").write_bytes(linked_docx)
+                        st_dr, _, dr = await _asgi_json(
+                            app, "POST", "/v1/office/read", {"path": "linked.docx"}, headers=auth, port=18946
+                        )
+                        self.assertEqual(st_dr, 200, dr)
+                        self.assertTrue(dr["ok"])
+                        self.assertEqual([p["text"] for p in dr["paragraphs"]], ["Doc with benign links"])
+
+                    if office_ops.has_openpyxl():
+                        raw_xlsx, _ = office_ops._apply_xlsx_edits(
+                            None,
+                            {"values": [["Site", "Contact"], ["Docs", "Team"]]},
+                            create_if_missing=True,
+                            redact_fn=lambda s: s,
+                        )
+                        linked_xlsx = _inject_benign_hyperlink_rels(raw_xlsx, "xl/worksheets/_rels/sheet1.xml.rels")
+                        (ws / "linked.xlsx").write_bytes(linked_xlsx)
+                        st_xr, _, xr = await _asgi_json(
+                            app, "POST", "/v1/office/read", {"path": "linked.xlsx"}, headers=auth, port=18946
+                        )
+                        self.assertEqual(st_xr, 200, xr)
+                        self.assertTrue(xr["ok"])
+                        self.assertEqual(xr["rows"], [["Site", "Contact"], ["Docs", "Team"]])
+
+                    # 2. handle_office_read (and handle_office_write) audit/activity path redaction
+                    if office_ops.has_openpyxl():
+                        st_w, _, w_res = await _asgi_json(
+                            app,
+                            "POST",
+                            "/v1/office/write",
+                            {"path": rel_secret_xlsx, "create_if_missing": True, "cells": {"A1": "ok"}},
+                            headers=auth,
+                            port=18946,
+                        )
+                        self.assertEqual(st_w, 200, w_res)
+                        self.assertNotIn(sec_tok, json.dumps(w_res))
+                        st_r, _, r_res = await _asgi_json(
+                            app, "POST", "/v1/office/read", {"path": rel_secret_xlsx}, headers=auth, port=18946
+                        )
+                        self.assertEqual(st_r, 200, r_res)
+                        self.assertNotIn(sec_tok, json.dumps(r_res))
+                    else:
+                        fake_doc = {
+                            "ok": True,
+                            "format": "xlsx",
+                            "path": "reports/[REDACTED].xlsx",
+                            "bytes": 64,
+                            "rows": [["ok"]],
+                            "row_count": 1,
+                            "truncated": False,
+                        }
+                        with (
+                            mock.patch.object(office_ops, "_has_module", return_value=True),
+                            mock.patch.object(office_ops, "read_office_document", return_value=fake_doc),
+                        ):
+                            st_r, _, r_res = await _asgi_json(
+                                app, "POST", "/v1/office/read", {"path": rel_secret_xlsx}, headers=auth, port=18946
+                            )
+                            self.assertEqual(st_r, 200, r_res)
+
+                    for h in app.state.ctx.audit_logger.handlers:
+                        h.flush()
+                    audit_text = app.state.ctx.audit_log.read_text(encoding="utf-8")
+                    self.assertNotIn(sec_tok, audit_text)
+                    events = [json.loads(ln) for ln in audit_text.splitlines() if ln.strip()]
+                    read_events = [
+                        ev for ev in events if ev.get("path") == "/v1/office/read" and ev.get("status") == 200
+                    ]
+                    self.assertTrue(read_events, f"Expected /v1/office/read 200 audit event in {events}")
+                    self.assertTrue(
+                        any("[REDACTED" in str(ev.get("detail", {}).get("path", "")) for ev in read_events),
+                        f"Expected redacted path in /v1/office/read audit event: {read_events}",
+                    )
+                    if office_ops.has_openpyxl():
+                        write_events = [
+                            ev for ev in events if ev.get("path") == "/v1/office/write" and ev.get("status") == 200
+                        ]
+                        self.assertTrue(write_events, f"Expected /v1/office/write 200 audit event in {events}")
+                        self.assertTrue(
+                            any("[REDACTED" in str(ev.get("detail", {}).get("path", "")) for ev in write_events),
+                            f"Expected redacted path in /v1/office/write audit event: {write_events}",
+                        )
+                        activity_rows = app.state.ctx.collab.get_recent_activity(limit=20)
+                        self.assertTrue(activity_rows)
+                        self.assertNotIn(sec_tok, json.dumps(activity_rows))
+
+        asyncio.run(_run())
 
 
 if __name__ == "__main__":
