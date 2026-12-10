@@ -619,6 +619,8 @@ async def handle_files_read(ctx: GatewayContext, request: Request) -> JSONRespon
             else selected
         )
         content = ctx.redact("\n".join(formatted_lines))
+        etag = hashlib.sha256(content.encode("utf-8")).hexdigest()[:16]
+        known_etag = body.get("known_etag")
         audit_meta: dict[str, Any] = {"path": rel, "lines": f"{start_line}-{actual_end}"}
         if matched_symbol is not None:
             audit_meta["symbol"] = matched_symbol.get("name")
@@ -631,8 +633,13 @@ async def handle_files_read(ctx: GatewayContext, request: Request) -> JSONRespon
             "end_line": actual_end,
             "has_more": has_more,
             "next_start_line": next_start,
-            "content": content,
+            "etag": etag,
         }
+        if isinstance(known_etag, str) and known_etag == etag:
+            resp_payload["unchanged"] = True
+            resp_payload["saved_chars"] = len(content)
+        else:
+            resp_payload["content"] = content
         if matched_symbol is not None:
             resp_payload["matched_symbol"] = matched_symbol
             sym_saved = max(0, sym_full_chars - len(content))

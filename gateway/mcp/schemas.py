@@ -140,6 +140,7 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "start_line": {"type": "integer", "minimum": 1, "default": 1},
                 "end_line": {"type": "integer", "minimum": 1, "default": 200},
                 "line_numbers": {"type": "boolean", "default": False, "description": "Prefix lines with 'L<n>: '."},
+                "known_etag": {"type": "string", "description": "Optional ETag from a prior files_read; unchanged slices return a receipt without content."},
             },
             "required": ["path"],
             "additionalProperties": False,

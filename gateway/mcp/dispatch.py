@@ -142,6 +142,10 @@ def emit_tool_metrics(
             sym_saved = int(raw_data.get("symbol_saved_chars") or 0)
             if sym_saved > 0:
                 output_saved_chars += sym_saved
+            if raw_data.get("unchanged"):
+                cond_saved = int(raw_data.get("saved_chars") or 0)
+                if cond_saved > 0:
+                    output_saved_chars += cond_saved
             batch_res = raw_data.get("results")
             if isinstance(batch_res, list):
                 for item in batch_res:
