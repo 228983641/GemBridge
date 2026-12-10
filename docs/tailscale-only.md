@@ -4,6 +4,8 @@
 
 下面的做法改启动方式，不动代码：关掉 Funnel，改用 `tailscale serve`，只对同一个 tailnet 开放。
 
+> 适用范围：仅适用于加入同一个 tailnet 的客户端（如另一台设备上的 Cursor、Claude Code、Antigravity 等）。Gemini Web、Claude Web 等云端网页连接器从公网回连，无法访问 tailnet 内网地址，仍需使用 Tailscale Funnel。
+
 ## 做法
 
 ```bash
