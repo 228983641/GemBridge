@@ -640,6 +640,9 @@ def _get_mcp_capability_state(ctx: GatewayContext) -> dict[str, Any]:
         "builtin_memory_enabled": bool(snap.get("builtin_memory_enabled", True)),
         "allowed_tools": allowed,
         "setup_required": bool(snap["setup_required"]),
+        "max_read_lines": ctx.max_read_lines,
+        "max_batch_read_total_lines": ctx.max_batch_read_total_lines,
+        "max_output_chars": ctx.max_output_chars,
     }
 
 
@@ -679,6 +682,9 @@ def _get_mcp_runtime_state(ctx: GatewayContext) -> dict[str, Any]:
         "os": sys.platform,
         "allowed_tools": allowed,
         "setup_required": bool(snap["setup_required"]),
+        "max_read_lines": ctx.max_read_lines,
+        "max_batch_read_total_lines": ctx.max_batch_read_total_lines,
+        "max_output_chars": ctx.max_output_chars,
     }
 
 

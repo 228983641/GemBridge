@@ -846,6 +846,18 @@ MCP_SHELL_TOOL_DEFINITION: dict[str, Any] = {
             "command": {"type": "string", "description": "Shell command string to execute inside cwd."},
             "cwd": {"type": "string", "default": ".", "description": "Relative working directory inside workspace."},
             "timeout_sec": {"type": "integer", "minimum": 1, "maximum": 30, "default": 20},
+            "compact": {
+                "type": "boolean",
+                "default": False,
+                "description": "When true, distill verbose stdout/stderr using the built-in post-redaction compactor (default false is lossless).",
+            },
+            "max_compact_chars": {
+                "type": "integer",
+                "minimum": 300,
+                "maximum": 16000,
+                "default": 4000,
+                "description": "Maximum character budget when compact=true.",
+            },
         },
         "required": ["command"],
         "additionalProperties": False,
@@ -1223,6 +1235,9 @@ def build_mcp_and_oauth_routes(
             "shell_dialect": raw.get("shell_dialect"),
             "desktop_clis": raw.get("desktop_clis"),
             "is_broad_workspace": bool(raw.get("is_broad_workspace", False)),
+            "max_read_lines": int(raw.get("max_read_lines") or 800),
+            "max_batch_read_total_lines": int(raw.get("max_batch_read_total_lines") or 2000),
+            "max_output_chars": int(raw.get("max_output_chars") or 32000),
         }
 
     def _runtime_state() -> dict[str, Any]:
@@ -1260,11 +1275,26 @@ def build_mcp_and_oauth_routes(
         eff_desktop = bool(state.get("allow_desktop_handoff", False)) and not eff_ro
         eff_builtin_memory = bool(state.get("builtin_memory_enabled", True))
         eff_allowed = state.get("allowed_tools")
+        eff_max_read_lines = int(state.get("max_read_lines") or 800)
+        eff_max_batch_lines = int(state.get("max_batch_read_total_lines") or 2000)
+        eff_max_output_chars = int(state.get("max_output_chars") or 32000)
         off_r = office_ops.has_office_read_support()
         off_w = (not eff_ro) and office_ops.has_office_write_support()
         hub_gen = _hub_cache_token()
         cache_key = (
-            (eff_ro, eff_shell, eff_desktop, eff_builtin_memory, tuple(eff_allowed) if eff_allowed else None, off_r, off_w, hub_gen)
+            (
+                eff_ro,
+                eff_shell,
+                eff_desktop,
+                eff_builtin_memory,
+                tuple(eff_allowed) if eff_allowed else None,
+                off_r,
+                off_w,
+                hub_gen,
+                eff_max_read_lines,
+                eff_max_batch_lines,
+                eff_max_output_chars,
+            )
             if (mcp_hub is None or hub_gen is not None) else None
         )
         if cache_key is not None:
@@ -1325,8 +1355,31 @@ def build_mcp_and_oauth_routes(
             if eff_desktop:
                 defs.append(copy.deepcopy(MCP_DESKTOP_HANDOFF_TOOL_DEFINITION))
 
+        for td in defs:
+            tname = td.get("name")
+            if tname == "files_read":
+                td["description"] = (
+                    f"Read a line slice of a text file inside the workspace (up to {eff_max_read_lines} lines/call, "
+                    "with pagination cursors, optional line_numbers prefixing, and secret redaction)."
+                )
+            elif tname == "files_read_batch":
+                td["description"] = (
+                    f"Read up to 10 workspace file slices in a single MCP roundtrip (total {eff_max_batch_lines} lines budget, "
+                    "per-item error isolation, optional line_numbers, & secret redaction). Prefer this when inspecting multiple files."
+                )
+            elif tname == "job_status":
+                tail_prop = td.get("inputSchema", {}).get("properties", {}).get("tail_chars")
+                if isinstance(tail_prop, dict):
+                    tail_prop["maximum"] = eff_max_output_chars
+
         if office_ops.has_office_read_support():
-            defs.append(copy.deepcopy(MCP_OFFICE_READ_TOOL_DEFINITION))
+            off_read_def = copy.deepcopy(MCP_OFFICE_READ_TOOL_DEFINITION)
+            mc_prop = off_read_def.get("inputSchema", {}).get("properties", {}).get("max_chars")
+            if isinstance(mc_prop, dict):
+                mc_prop["maximum"] = eff_max_output_chars
+                mc_prop["default"] = eff_max_output_chars
+                mc_prop["description"] = f"Maximum total extracted characters (<={eff_max_output_chars})."
+            defs.append(off_read_def)
         if not eff_ro and office_ops.has_office_write_support():
             defs.append(copy.deepcopy(MCP_OFFICE_WRITE_TOOL_DEFINITION))
 

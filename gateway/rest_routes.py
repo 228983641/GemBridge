@@ -164,7 +164,7 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
             "POST /v1/files/search": "JSON: {pattern, path='.', glob='', max_results=50, output_mode='content', context_lines=0, case_sensitive=true}",
             "POST /v1/files/search_batch": "JSON: {queries:[{type:'search'|'glob'|'outline', ...}], max_total_chars=60000} -> 1..8 concurrent queries in 1 roundtrip",
             "POST /v1/files/outline": "JSON: {path, max_symbols=200} -> zero-dep AST/regex code symbol & heading outline",
-            "POST /v1/files/read": "JSON: {path, start_line=1, end_line=200, line_numbers=false} -> returns has_more & next_start_line (up to 800 lines)",
+            "POST /v1/files/read": f"JSON: {{path, start_line=1, end_line=200, line_numbers=false}} -> returns has_more & next_start_line (up to {ctx.max_read_lines} lines)",
             "POST /v1/files/read_batch": "JSON: {items:[{path, start_line=1, end_line=120, line_numbers?}], line_numbers=false} -> read up to 10 slices / 2000 total lines",
             "POST /v1/files/read_image": "JSON: {path} -> read PNG/JPEG/WebP/GIF inside workspace (<=4 MiB, magic-byte verified)",
             "POST /v1/net/local_http": "JSON: {port, path='/', method='GET', headers={}, body=null, timeout_sec=5} -> loopback-only local dev server probe (SSRF-proof)",
@@ -226,7 +226,7 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
             mcp_tool_names = mcp_server.list_effective_tool_names(allow_shell=eff_shell, read_only=eff_ro)
         bridged_names = [t["name"] for t in ctx.mcp_hub.list_exposed_tools(read_only=eff_ro)]
         if eff_shell:
-            endpoints["POST /v1/shell"] = "Sync workspace-jailed shell command (<=30s; pure sleep rejected): {command, cwd='.', timeout_sec=20}"
+            endpoints["POST /v1/shell"] = "Sync workspace-jailed shell command (<=30s; pure sleep rejected): {command, cwd='.', timeout_sec=20, compact=false, max_compact_chars=4000}"
             endpoints["POST /v1/procs/start"] = "Start persistent dev server / interactive process: {command, cwd='.', label='', ready_pattern='', wait_port=0, wait_timeout_sec=0}"
             endpoints["POST /v1/procs/read"] = "Read incremental output by monotonic cursor: {proc_id, cursor=0, max_chars=16000, wait_sec=0..25, wait_pattern=''}"
             endpoints["POST /v1/procs/write"] = "Write stdin or send Ctrl+C to a persistent process: {proc_id, input='', send_ctrl_c=false, wait_sec=0..15, wait_pattern=''}"
@@ -236,7 +236,7 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
         if eff_desktop:
             endpoints["POST /v1/desktop/handoff"] = "Opt-in local desktop handoff: {action:'open_url'|'open_file'|'notify'|'clipboard_write'|'clipboard_read', ...}"
         if office_ops.has_office_read_support():
-            endpoints["POST /v1/office/read"] = "Read Office/PDF document (.xlsx, .docx, .pdf; <=20 MiB, redacted): {path, sheet?, cell_range?, start_page?, end_page?, max_chars=32000}"
+            endpoints["POST /v1/office/read"] = f"Read Office/PDF document (.xlsx, .docx, .pdf; <=20 MiB, redacted): {{path, sheet?, cell_range?, start_page?, end_page?, max_chars={ctx.max_output_chars}}}"
         if not eff_ro and office_ops.has_office_write_support():
             endpoints["POST /v1/office/write"] = "Create or edit Office document (.xlsx, .docx; <=10 MiB, atomic + binary checkpoint): {path, create_if_missing=false, ...}"
 
@@ -2020,6 +2020,25 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
             elapsed = round(time.monotonic() - t0, 2)
             out_s, tr1 = _format_proc_output(ctx, out_b)
             err_s, tr2 = _format_proc_output(ctx, err_b)
+            compact_flag = _parse_bool_flag(body.get("compact"), False)
+            shell_resp: dict[str, Any] = {
+                "ok": rc == 0,
+                "cwd": rel_cwd,
+                "exit_code": rc,
+                "elapsed_sec": elapsed,
+                "truncated": bool(tr1 or tr2),
+                "stdout": out_s,
+                "stderr": err_s,
+            }
+            if compact_flag:
+                max_c = max(300, min(16000, int(body.get("max_compact_chars", MAX_COMPACT_OUTPUT_CHARS) or MAX_COMPACT_OUTPUT_CHARS)))
+                comp = compact_command_output(out_s, err_s, tool="shell", exit_code=rc, max_chars=max_c)
+                shell_resp["stdout"] = comp["summary"]
+                shell_resp["stderr"] = ""
+                shell_resp["compacted"] = comp["compacted"]
+                shell_resp["framework"] = comp["framework"]
+                shell_resp["saved_pct"] = comp["saved_pct"]
+                shell_resp["original_chars"] = comp["original_chars"]
             sanitized_cmd = _sanitize_args_for_audit(ctx, [command])
             audit_event(
                 ctx,
@@ -2043,17 +2062,7 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
                 summary=f"shell({rel_cwd}) rc={rc}: {command[:120]}",
                 ok=(rc == 0),
             )
-            return JSONResponse(
-                {
-                    "ok": rc == 0,
-                    "cwd": rel_cwd,
-                    "exit_code": rc,
-                    "elapsed_sec": elapsed,
-                    "truncated": bool(tr1 or tr2),
-                    "stdout": out_s,
-                    "stderr": err_s,
-                }
-            )
+            return JSONResponse(shell_resp)
         except BodyTooLargeError as e:
             return _error_json(ctx, 413, str(e), hint=f"Keep request JSON body under {ctx.max_request_body_bytes // (1024 * 1024)} MiB.")
         except subprocess.TimeoutExpired as exc:
