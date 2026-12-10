@@ -595,6 +595,7 @@ def _build_local_ui_overview(ctx: GatewayContext) -> dict[str, Any]:
         "hub_chars": hub_chars,
         "hub_est_tokens": hub_tok,
         "toolset_costs": mcp_server.get_optional_toolset_schema_costs(),
+        "top_schema_tools": mcp_server.get_tool_schema_costs(native_defs),
         "lite_disabled_toolsets": list(mcp_server.LITE_DISABLED_TOOLSETS),
         **session_metrics,
     }

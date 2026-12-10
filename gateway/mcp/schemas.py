@@ -689,6 +689,36 @@ def compute_schema_saved_chars(
     return slimming + toolsets
 
 
+def get_tool_schema_costs(
+    defs: list[dict[str, Any]], *, limit: int = 8
+) -> list[dict[str, Any]]:
+    """Return the priciest tool schemas first, as a per-turn quota ledger.
+
+    Toolset totals say how much a preset saves; this says *which* tools pay
+    the schema tax every round, so slimming work targets the real offenders
+    instead of guessing. Deterministic order: chars descending, then name.
+    ``limit <= 0`` returns every tool.
+    """
+    rows: list[dict[str, Any]] = []
+    for tdef in defs:
+        if not isinstance(tdef, dict):
+            continue
+        name = str(tdef.get("name") or "").strip()
+        if not name:
+            continue
+        chars, tok = estimate_schema_tokens([tdef])
+        rows.append(
+            {
+                "name": name,
+                "chars": chars,
+                "est_tokens": tok,
+                "toolset": _TOOL_TO_OPTIONAL_TOOLSET.get(name),
+            }
+        )
+    rows.sort(key=lambda r: (-int(r["chars"]), str(r["name"])))
+    return rows if limit <= 0 else rows[:limit]
+
+
 def get_optional_toolset_schema_costs() -> dict[str, dict[str, int]]:
     """Compute exact per-toolset schema char and estimated token savings."""
     by_name: dict[str, dict[str, Any]] = {t["name"]: t for t in MCP_TOOL_DEFINITIONS}

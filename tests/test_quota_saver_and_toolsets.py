@@ -115,6 +115,25 @@ class TestQuotaSaverAndToolsets(unittest.TestCase):
         for ts, info in costs.items():
             self.assertGreater(info["est_tokens"], 0, ts)
 
+        # Per-tool quota ledger: priciest schemas first, capped, deterministic.
+        ledger = mcp_server.get_tool_schema_costs(core_power_24, limit=3)
+        self.assertEqual(len(ledger), 3)
+        self.assertEqual(
+            [r["chars"] for r in ledger],
+            sorted((r["chars"] for r in ledger), reverse=True),
+        )
+        full_ledger = mcp_server.get_tool_schema_costs(core_power_24, limit=0)
+        self.assertEqual(len(full_ledger), len(core_power_24))
+        self.assertEqual(ledger, full_ledger[:3])
+        for row in full_ledger:
+            self.assertGreater(row["est_tokens"], 0, row)
+            self.assertIn("toolset", row)
+        # Malformed entries are skipped, never crash the ledger.
+        self.assertEqual(
+            mcp_server.get_tool_schema_costs([{}, {"name": "  "}, "nope"]),  # type: ignore[list-item]
+            [],
+        )
+
     def test_02_toolsets_hot_reload_enforcement_memory_sync_and_checkpoint_safety(self) -> None:
         with tempfile.TemporaryDirectory(prefix="gb_ts_") as td:
             root = Path(td).resolve()
@@ -147,6 +166,9 @@ class TestQuotaSaverAndToolsets(unittest.TestCase):
                     self.assertFalse(ov["auto_compact_large_outputs"])
                     tb_full = ov["token_budget"]
                     self.assertGreater(tb_full["schema_est_tokens"], 0)
+                    self.assertTrue(tb_full["top_schema_tools"])
+                    self.assertLessEqual(len(tb_full["top_schema_tools"]), 8)
+                    self.assertGreater(tb_full["top_schema_tools"][0]["est_tokens"], 0)
                     self.assertEqual(tb_full["native_tools_count"], tb_full["full_native_tools_count"])
 
                     # 2. Switch to Solo Lite via /_local/api/config -> hides optional toolsets & syncs builtin_memory_enabled
