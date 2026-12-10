@@ -597,7 +597,66 @@ def _resolve_context_security_profile(
     return cfg.get_security_profile(env_map=env_file_map)
 
 
-def _create_isolated_loggers(log_dir: Path, audit_log: Path) -> tuple[logging.Logger, logging.Logger, tuple[str, str]]:
+DEFAULT_LOG_MAX_BYTES = 25 * 1024 * 1024
+_LOG_ROLLOVER_COOLDOWN_SEC = 30.0
+
+
+class _WindowsSafeRotatingFileHandler(RotatingFileHandler):
+    """Size-bounded RotatingFileHandler resilient against transient Windows WinError 32 file locks."""
+
+    def __init__(self, *args: Any, cooldown_sec: float = _LOG_ROLLOVER_COOLDOWN_SEC, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._rollover_cooldown_sec = max(0.0, float(cooldown_sec))
+        self._rollover_blocked_until: float = 0.0
+
+    def shouldRollover(self, record: logging.LogRecord) -> int:
+        if self._rollover_blocked_until > 0.0 and time.monotonic() < self._rollover_blocked_until:
+            return 0
+        return super().shouldRollover(record)
+
+    def doRollover(self) -> None:
+        now = time.monotonic()
+        if self._rollover_blocked_until > 0.0 and now < self._rollover_blocked_until:
+            return
+        try:
+            super().doRollover()
+            self._rollover_blocked_until = 0.0
+        except PermissionError:
+            self._rollover_blocked_until = time.monotonic() + self._rollover_cooldown_sec
+            if self.stream is None and not self.delay:
+                try:
+                    self.stream = self._open()
+                except OSError:
+                    pass
+
+
+def _resolve_log_max_bytes(
+    *,
+    env_file_map: dict[str, str] | None = None,
+    env_overrides: dict[str, str] | None = None,
+) -> int:
+    raw = ""
+    if env_overrides is not None and "TASK_GATEWAY_LOG_MAX_MB" in env_overrides:
+        raw = str(env_overrides.get("TASK_GATEWAY_LOG_MAX_MB") or "").strip()
+    elif env_file_map is not None and "TASK_GATEWAY_LOG_MAX_MB" in env_file_map:
+        raw = str(env_file_map.get("TASK_GATEWAY_LOG_MAX_MB") or "").strip()
+    else:
+        raw = os.environ.get("TASK_GATEWAY_LOG_MAX_MB", "").strip()
+    if raw:
+        try:
+            return max(5, min(100, int(raw))) * 1024 * 1024
+        except ValueError:
+            pass
+    return DEFAULT_LOG_MAX_BYTES
+
+
+def _create_isolated_loggers(
+    log_dir: Path,
+    audit_log: Path,
+    *,
+    max_bytes: int | None = None,
+) -> tuple[logging.Logger, logging.Logger, tuple[str, str]]:
+    cap_bytes = int(max_bytes) if (max_bytes is not None and max_bytes > 0) else _resolve_log_max_bytes()
     ctx_tag = secrets.token_hex(6)
     main_name = f"task-gateway.{ctx_tag}"
     audit_name = f"task-gateway-audit.{ctx_tag}"
@@ -605,12 +664,8 @@ def _create_isolated_loggers(log_dir: Path, audit_log: Path) -> tuple[logging.Lo
     main_log = logging.getLogger(main_name)
     main_log.setLevel(logging.INFO)
     main_log.propagate = False
-    fh = RotatingFileHandler(
-        log_dir / "task_gateway.log",
-        maxBytes=5 * 1024 * 1024,
-        backupCount=3,
-        encoding="utf-8",
-        delay=True,
+    fh = _WindowsSafeRotatingFileHandler(
+        log_dir / "task_gateway.log", maxBytes=cap_bytes, backupCount=3, encoding="utf-8", delay=True,
     )
     fh.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
     main_log.addHandler(fh)
@@ -618,12 +673,8 @@ def _create_isolated_loggers(log_dir: Path, audit_log: Path) -> tuple[logging.Lo
     audit_log_inst = logging.getLogger(audit_name)
     audit_log_inst.setLevel(logging.INFO)
     audit_log_inst.propagate = False
-    afh = RotatingFileHandler(
-        audit_log,
-        maxBytes=5 * 1024 * 1024,
-        backupCount=3,
-        encoding="utf-8",
-        delay=True,
+    afh = _WindowsSafeRotatingFileHandler(
+        audit_log, maxBytes=cap_bytes, backupCount=3, encoding="utf-8", delay=True,
     )
     afh.setFormatter(logging.Formatter("%(message)s"))
     audit_log_inst.addHandler(afh)
@@ -789,7 +840,21 @@ def init_context(
         on_update=on_runtime_update,
     )
 
-    main_log, audit_log_inst, logger_names = _create_isolated_loggers(log_dir, audit_log)
+    log_max_bytes = (
+        _get_int(
+            "TASK_GATEWAY_LOG_MAX_MB",
+            DEFAULT_LOG_MAX_BYTES // (1024 * 1024),
+            5,
+            100,
+        )
+        * 1024
+        * 1024
+    )
+    main_log, audit_log_inst, logger_names = _create_isolated_loggers(
+        log_dir,
+        audit_log,
+        max_bytes=log_max_bytes,
+    )
     oauth_store = mcp_server.OAuthStore(oauth_db, runtime.get_api_token())
     notify_hub = mcp_server.MCPNotificationHub(max_global=sse_max_global, max_per_session=sse_max_per_session)
 

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import copy
 import inspect
 import json
 import logging
@@ -88,6 +89,7 @@ SSE_PING_INTERVAL_S = 15.0
 MAX_ISSUED_SESSIONS = 1024
 UNAUTH_DELETE_RATE_WINDOW_S = 60.0
 UNAUTH_DELETE_MAX_PER_WINDOW = 30
+MAX_NON_STREAM_JOB_WAIT_SEC = 15.0
 
 _SAFE_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 _SERVER_ISSUED_SESSION_ID_RE = re.compile(r"^lagk_mcp_[0-9a-f]{24,32}$")
@@ -648,13 +650,13 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "job_status",
-        "description": "Poll live streaming status and redacted stdout/stderr of an asynchronous background job. Set wait_sec (up to 25) to long-poll and wake immediately when the job finishes instead of sleeping in shell_exec; pass stdout_offset/stderr_offset for incremental delta logs or compact=true on completed test runs.",
+        "description": "Poll live streaming status and redacted stdout/stderr of an asynchronous background job. Set wait_sec (up to 25 with SSE progress, clamped to 15 on non-streaming JSON-RPC) to long-poll and wake immediately when the job finishes instead of sleeping in shell_exec; pass stdout_offset/stderr_offset for incremental delta logs or compact=true on completed test runs.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "job_id": {"type": "string", "description": "Job ID returned by job_submit."},
                 "tail_chars": {"type": "integer", "minimum": 100, "maximum": 32000, "description": "Optional trailing character window for live logs."},
-                "wait_sec": {"type": "number", "minimum": 0, "maximum": 25, "default": 0, "description": "Optional long-poll wait in seconds (0..25). Wakes immediately as soon as the job reaches a terminal state."},
+                "wait_sec": {"type": "number", "minimum": 0, "maximum": 25, "default": 0, "description": "Optional long-poll wait in seconds (0..25; clamped to 15 on non-streaming POST /mcp). Wakes immediately as soon as the job reaches a terminal state."},
                 "stdout_offset": {"type": "integer", "minimum": 0, "description": "Optional character offset to fetch only new stdout delta since the previous poll."},
                 "stderr_offset": {"type": "integer", "minimum": 0, "description": "Optional character offset to fetch only new stderr delta since the previous poll."},
                 "compact": {"type": "boolean", "default": False, "description": "When true on a finished job (without offsets), return a compacted high-signal summary of test/build logs."},
@@ -1060,6 +1062,7 @@ def build_mcp_and_oauth_routes(
     allow_shell: bool = False,
     read_only: bool = False,
     get_runtime_state: Callable[[], dict[str, Any]] | None = None,
+    get_capability_state: Callable[[], dict[str, Any]] | None = None,
     mcp_hub: Any | None = None,
     shutdown_event: asyncio.Event | None = None,
     notification_hub: MCPNotificationHub | None = None,
@@ -1068,13 +1071,21 @@ def build_mcp_and_oauth_routes(
     notify_hub = notification_hub or MCPNotificationHub()
     _issued_sessions_lock = threading.Lock()
     _issued_sessions: collections.OrderedDict[str, float] = collections.OrderedDict()
+    _tools_cache_lock = threading.Lock()
+    _tools_list_cache: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
+
+    def _on_hub_tools_changed() -> int:
+        with _tools_cache_lock:
+            _tools_list_cache.clear()
+        return notify_hub.notify_tools_changed()
+
     if mcp_hub is not None:
         setter = getattr(mcp_hub, "set_on_tools_changed", None)
         if callable(setter):
-            setter(notify_hub.notify_tools_changed)
+            setter(_on_hub_tools_changed)
         elif hasattr(mcp_hub, "on_tools_changed"):
             try:
-                setattr(mcp_hub, "on_tools_changed", notify_hub.notify_tools_changed)
+                setattr(mcp_hub, "on_tools_changed", _on_hub_tools_changed)
             except Exception:
                 pass
 
@@ -1171,15 +1182,7 @@ def build_mcp_and_oauth_routes(
             return await check_auth_async(request)
         return await asyncio.to_thread(check_auth, request)
 
-    def _runtime_state() -> dict[str, Any]:
-        raw: dict[str, Any] = {}
-        if get_runtime_state is not None:
-            try:
-                res = get_runtime_state()
-                if isinstance(res, dict):
-                    raw = res
-            except Exception:
-                raw = {}
+    def _normalize_state_dict(raw: dict[str, Any]) -> dict[str, Any]:
         eff_ws_raw = raw.get("workspace_root", workspace_root)
         eff_ws = eff_ws_raw if isinstance(eff_ws_raw, Path) else Path(str(eff_ws_raw))
         eff_pub = str(
@@ -1215,15 +1218,56 @@ def build_mcp_and_oauth_routes(
             "is_broad_workspace": bool(raw.get("is_broad_workspace", False)),
         }
 
+    def _runtime_state() -> dict[str, Any]:
+        raw: dict[str, Any] = {}
+        if get_runtime_state is not None:
+            try:
+                res = get_runtime_state()
+                if isinstance(res, dict):
+                    raw = res
+            except Exception:
+                raw = {}
+        return _normalize_state_dict(raw)
+
+    def _capability_state() -> dict[str, Any]:
+        if get_capability_state is None:
+            return _runtime_state()
+        raw: dict[str, Any] = {}
+        try:
+            res = get_capability_state()
+            if isinstance(res, dict):
+                raw = res
+        except Exception:
+            raw = {}
+        return _normalize_state_dict(raw)
+
+    def _hub_cache_token() -> Any:
+        if mcp_hub is None:
+            return None
+        gen_fn = getattr(mcp_hub, "get_tools_generation", None)
+        return int(gen_fn()) if callable(gen_fn) else None
+
     def _build_effective_tool_defs(state: dict[str, Any]) -> list[dict[str, Any]]:
         eff_ro = bool(state["read_only"])
         eff_shell = bool(state["allow_shell"]) and not eff_ro
         eff_desktop = bool(state.get("allow_desktop_handoff", False)) and not eff_ro
         eff_builtin_memory = bool(state.get("builtin_memory_enabled", True))
         eff_allowed = state.get("allowed_tools")
+        off_r = office_ops.has_office_read_support()
+        off_w = (not eff_ro) and office_ops.has_office_write_support()
+        hub_gen = _hub_cache_token()
+        cache_key = (
+            (eff_ro, eff_shell, eff_desktop, eff_builtin_memory, tuple(eff_allowed) if eff_allowed else None, off_r, off_w, hub_gen)
+            if (mcp_hub is None or hub_gen is not None) else None
+        )
+        if cache_key is not None:
+            with _tools_cache_lock:
+                hit = _tools_list_cache.get(cache_key)
+                if hit is not None:
+                    return copy.deepcopy(hit)
 
         defs = [
-            json.loads(json.dumps(t))
+            copy.deepcopy(t)
             for t in MCP_TOOL_DEFINITIONS
             if (not eff_ro or t["name"] not in _MUTATING_MCP_TOOLS)
             and (eff_builtin_memory or t["name"] != "memory_manage")
@@ -1269,15 +1313,15 @@ def build_mcp_and_oauth_routes(
                         enum_list = td["inputSchema"]["properties"]["tool"]["enum"]
                         if "shell" not in enum_list:
                             enum_list.append("shell")
-                defs.append(json.loads(json.dumps(MCP_SHELL_TOOL_DEFINITION)))
-                defs.append(json.loads(json.dumps(MCP_PROC_TOOL_DEFINITION)))
+                defs.append(copy.deepcopy(MCP_SHELL_TOOL_DEFINITION))
+                defs.append(copy.deepcopy(MCP_PROC_TOOL_DEFINITION))
             if eff_desktop:
-                defs.append(json.loads(json.dumps(MCP_DESKTOP_HANDOFF_TOOL_DEFINITION)))
+                defs.append(copy.deepcopy(MCP_DESKTOP_HANDOFF_TOOL_DEFINITION))
 
         if office_ops.has_office_read_support():
-            defs.append(json.loads(json.dumps(MCP_OFFICE_READ_TOOL_DEFINITION)))
+            defs.append(copy.deepcopy(MCP_OFFICE_READ_TOOL_DEFINITION))
         if not eff_ro and office_ops.has_office_write_support():
-            defs.append(json.loads(json.dumps(MCP_OFFICE_WRITE_TOOL_DEFINITION)))
+            defs.append(copy.deepcopy(MCP_OFFICE_WRITE_TOOL_DEFINITION))
 
         if mcp_hub is not None:
             list_fn = getattr(mcp_hub, "list_exposed_tools", None)
@@ -1289,7 +1333,7 @@ def build_mcp_and_oauth_routes(
                             if not isinstance(btool, dict):
                                 continue
                             if btool.get("name") == "mcp_hub_search":
-                                bcopy = json.loads(json.dumps(btool))
+                                bcopy = copy.deepcopy(btool)
                                 schema = bcopy.setdefault("inputSchema", {"type": "object", "properties": {}})
                                 props = schema.setdefault("properties", {})
                                 if isinstance(props, dict) and "include_schema" not in props:
@@ -1300,15 +1344,20 @@ def build_mcp_and_oauth_routes(
                                     }
                                 defs.append(bcopy)
                             else:
-                                defs.append(btool)
+                                defs.append(copy.deepcopy(btool))
                 except Exception:
                     pass
+        if cache_key is not None:
+            with _tools_cache_lock:
+                if len(_tools_list_cache) >= 8:
+                    _tools_list_cache.clear()
+                _tools_list_cache[cache_key] = copy.deepcopy(defs)
         return defs
 
     def _public_base_url(request: Request) -> str:
         return _resolve_public_base_url(
             request,
-            public_url=str(_runtime_state().get("public_url") or ""),
+            public_url=str(_capability_state().get("public_url") or ""),
             bind_port=bind_port,
             trusted_proxy_hops=trusted_proxy_hops,
         )
@@ -1388,7 +1437,7 @@ def build_mcp_and_oauth_routes(
         return {"content": [{"type": "text", "text": _compact_json(payload)}], "isError": True}
 
     async def _call_mcp_tool(orig_request: Request, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        state = _runtime_state()
+        state = _capability_state()
         eff_ro = bool(state["read_only"])
         eff_shell = bool(state["allow_shell"]) and not eff_ro
         eff_desktop = bool(state.get("allow_desktop_handoff", False)) and not eff_ro
@@ -1608,7 +1657,16 @@ def build_mcp_and_oauth_routes(
                 if "tail_chars" in arguments:
                     qp["tail_chars"] = arguments["tail_chars"]
                 if "wait_sec" in arguments:
-                    qp["wait_sec"] = arguments["wait_sec"]
+                    raw_ws = arguments["wait_sec"]
+                    has_sse_prog = bool(getattr(getattr(orig_request, "state", None), "mcp_sse_progress", False))
+                    if not has_sse_prog and not isinstance(raw_ws, bool):
+                        try:
+                            ws_val = float(raw_ws)
+                            if ws_val == ws_val and ws_val > MAX_NON_STREAM_JOB_WAIT_SEC:
+                                raw_ws = MAX_NON_STREAM_JOB_WAIT_SEC
+                        except (TypeError, ValueError):
+                            pass
+                    qp["wait_sec"] = raw_ws
                 if "stdout_offset" in arguments:
                     qp["stdout_offset"] = arguments["stdout_offset"]
                 if "stderr_offset" in arguments:
@@ -1945,7 +2003,7 @@ def build_mcp_and_oauth_routes(
         if hub_text:
             parts.append(hub_text)
             parts.append(
-                "Bridged MCP Hub calls >40s auto-promote to background hub_* jobs without cancelling; poll via job_status(wait_sec=25) or pass wait_sec=0 to mcp_hub_call."
+                "Bridged MCP Hub calls >40s auto-promote to background hub_* jobs without cancelling; poll via job_status(wait_sec=15) or pass wait_sec=0 to mcp_hub_call."
             )
 
         spec_includes = "['tree','git','runtime','ports','hub','memory']" if eff_builtin_memory else "['tree','git','runtime','ports','hub']"
@@ -2001,7 +2059,7 @@ def build_mcp_and_oauth_routes(
         else:
             parts.append(
                 "Edit with files_patch(verify='...', rollback_on_fail=true) / files_write / files_move / files_delete; "
-                "roll back via checkpoints_manage; run tools via exec_tool(compact=true) or job_submit/job_status(wait_sec=25)."
+                "roll back via checkpoints_manage; run tools via exec_tool(compact=true) or job_submit(wait_sec=25)/job_status(wait_sec=15)."
             )
             if st.get("is_broad_workspace"):
                 target_lbl = "memory_manage/collab_board" if eff_builtin_memory else "collab_board"
@@ -2086,7 +2144,7 @@ def build_mcp_and_oauth_routes(
             return ({"jsonrpc": "2.0", "id": req_id, "result": result} if has_id else None), session_id, neg_ver
 
         if method == "tools/list":
-            st = _runtime_state()
+            st = _capability_state()
             eff_defs = _build_effective_tool_defs(st)
             return ({"jsonrpc": "2.0", "id": req_id, "result": {"tools": eff_defs}} if has_id else None), None, None
 
@@ -2174,7 +2232,7 @@ def build_mcp_and_oauth_routes(
         if not ok:
             assert err is not None
             return _mcp_auth_challenge(request, err)
-        if _runtime_state().get("setup_required"):
+        if _capability_state().get("setup_required"):
             audit_event(client_ip(request), "POST", "/mcp", 503, {"reason": "setup_required"})
             return _no_store_json(
                 {
@@ -2271,7 +2329,10 @@ def build_mcp_and_oauth_routes(
 
         accept_hdr = (request.headers.get("accept") or "").lower()
         wants_sse = "text/event-stream" in accept_hdr
-        if progress_token is not None and wants_sse:
+        is_sse_progress = bool(progress_token is not None and wants_sse)
+        if hasattr(request, "state"):
+            request.state.mcp_sse_progress = is_sse_progress
+        if is_sse_progress:
             tool_label = str((payload.get("params") or {}).get("name") or "tool")[:64]
             if existing_sid:
                 out_headers["Mcp-Session-Id"] = existing_sid
@@ -2584,13 +2645,13 @@ def build_mcp_and_oauth_routes(
         audit_event=audit_event,
         allow_shell=allow_shell,
         read_only=read_only,
-        get_runtime_state=_runtime_state,
+        get_runtime_state=_capability_state,
         tool_count_fn=lambda sh, ro, desk: len(
             list_effective_tool_names(
                 allow_shell=sh,
                 read_only=ro,
                 allow_desktop_handoff=desk,
-                builtin_memory=bool(_runtime_state().get("builtin_memory_enabled", True)),
+                builtin_memory=bool(_capability_state().get("builtin_memory_enabled", True)),
             )
         ),
     )
