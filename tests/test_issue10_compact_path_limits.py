@@ -208,7 +208,22 @@ class TestIssue10CompactPathLimits(unittest.TestCase):
                 _close_app_ctx(app)
 
     def test_extra_path_validation_rules_and_append_only_order(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="gb_i10_ep_") as td:
+        # On POSIX, /tmp and /var/tmp are intentionally blocked by extra_path validation,
+        # so place this test fixture outside /tmp and /var/tmp.
+        temp_parent: str | None = None
+        if os.name != "nt":
+            posix_tmps = tuple(Path(p).resolve() for p in ("/tmp", "/var/tmp") if Path(p).exists())
+            for cand in (Path.home(), Path(__file__).resolve().parent):
+                try:
+                    cand_res = cand.resolve()
+                    if cand_res.is_dir() and not any(
+                        cand_res == tp or cand_res.is_relative_to(tp) for tp in posix_tmps
+                    ):
+                        temp_parent = str(cand_res)
+                        break
+                except OSError:
+                    continue
+        with tempfile.TemporaryDirectory(prefix="gb_i10_ep_", dir=temp_parent) as td:
             root = Path(td).resolve()
             fake_tmp = root / "fake_tmp"
             fake_tmp.mkdir()
@@ -276,6 +291,8 @@ class TestIssue10CompactPathLimits(unittest.TestCase):
                     str(fake_tmp),
                     str(tmp_sub),
                 ]
+                if os.name != "nt" and Path("/tmp").is_dir():
+                    bad_entries.append("/tmp")
                 if symlinks_created:
                     bad_entries.extend([str(link_to_ws), str(link_in_ws)])
 
