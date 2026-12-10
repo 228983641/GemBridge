@@ -495,6 +495,17 @@ class CollabStore:
             if "\x00" in value or "\r" in value or "\n" in value:
                 raise ValueError(f"'structured.{field}' must be a single-line workspace-relative path")
             text = value.strip().replace("\\", "/")
+            if text.startswith("/"):
+                raise ValueError(
+                    f"'structured.{field}' must be a workspace-relative path "
+                    "(no absolute paths, drive letters, URLs, or '..' segments)"
+                )
+            text = re.sub(r"/{2,}", "/", text)
+            while text.startswith("./"):
+                text = text[2:]
+            text = text.rstrip("/")
+            if not text or text == ".":
+                raise ValueError(f"'structured.{field}' must name a file inside the workspace")
             if (
                 text.startswith("/")
                 or re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", text)
@@ -504,11 +515,6 @@ class CollabStore:
                     f"'structured.{field}' must be a workspace-relative path "
                     "(no absolute paths, drive letters, URLs, or '..' segments)"
                 )
-            while text.startswith("./"):
-                text = text[2:]
-            text = re.sub(r"/{2,}", "/", text).rstrip("/")
-            if not text or text == ".":
-                raise ValueError(f"'structured.{field}' must name a file inside the workspace")
             if len(text) > MAX_STRUCTURED_FIELD_CHARS:
                 raise ValueError(
                     f"'structured.{field}' exceeds max length of {MAX_STRUCTURED_FIELD_CHARS} chars"
