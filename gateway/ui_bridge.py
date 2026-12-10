@@ -109,6 +109,8 @@ def _ui_update_config(ctx: GatewayContext, payload: dict[str, Any]) -> dict[str,
         new_desktop_handoff: bool | None = None
         new_clipboard_read: bool | None = None
         new_builtin_memory: bool | None = None
+        new_disabled_toolsets: tuple[str, ...] | None = None
+        new_auto_compact: bool | None = None
         new_vision_provider: str | None = None
         new_vision_base_url: str | None = None
         new_vision_model: str | None = None
@@ -130,9 +132,27 @@ def _ui_update_config(ctx: GatewayContext, payload: dict[str, Any]) -> dict[str,
             new_clipboard_read = bool(payload["allow_clipboard_read"])
             env_updates["TASK_GATEWAY_ALLOW_CLIPBOARD_READ"] = "1" if new_clipboard_read else "0"
 
+        if "disabled_toolsets" in payload and payload["disabled_toolsets"] is not None:
+            new_disabled_toolsets = mcp_server.normalize_disabled_toolsets(payload["disabled_toolsets"], strict=True)
+            env_updates["TASK_GATEWAY_DISABLED_TOOLSETS"] = ",".join(new_disabled_toolsets) if new_disabled_toolsets else None
+            if "builtin_memory_enabled" not in payload or payload["builtin_memory_enabled"] is None:
+                new_builtin_memory = "memory" not in new_disabled_toolsets
+                env_updates["TASK_GATEWAY_BUILTIN_MEMORY"] = "1" if new_builtin_memory else "0"
+
         if "builtin_memory_enabled" in payload and payload["builtin_memory_enabled"] is not None:
             new_builtin_memory = bool(payload["builtin_memory_enabled"])
             env_updates["TASK_GATEWAY_BUILTIN_MEMORY"] = "1" if new_builtin_memory else "0"
+            base_disabled = new_disabled_toolsets if new_disabled_toolsets is not None else tuple(snap.get("disabled_toolsets") or ())
+            if not new_builtin_memory and "memory" not in base_disabled:
+                new_disabled_toolsets = mcp_server.normalize_disabled_toolsets((*base_disabled, "memory"))
+                env_updates["TASK_GATEWAY_DISABLED_TOOLSETS"] = ",".join(new_disabled_toolsets) if new_disabled_toolsets else None
+            elif new_builtin_memory and "memory" in base_disabled:
+                new_disabled_toolsets = tuple(ts for ts in base_disabled if ts != "memory")
+                env_updates["TASK_GATEWAY_DISABLED_TOOLSETS"] = ",".join(new_disabled_toolsets) if new_disabled_toolsets else None
+
+        if "auto_compact_large_outputs" in payload and payload["auto_compact_large_outputs"] is not None:
+            new_auto_compact = bool(payload["auto_compact_large_outputs"])
+            env_updates["TASK_GATEWAY_AUTO_COMPACT"] = "1" if new_auto_compact else "0"
 
         if "vision_provider" in payload and payload["vision_provider"] is not None:
             new_vision_provider = vision_bridge.normalize_vision_provider(payload["vision_provider"], strict=True)
@@ -281,6 +301,8 @@ def _ui_update_config(ctx: GatewayContext, payload: dict[str, Any]) -> dict[str,
             allow_desktop_handoff=new_desktop_handoff,
             allow_clipboard_read=new_clipboard_read,
             builtin_memory_enabled=new_builtin_memory,
+            disabled_toolsets=new_disabled_toolsets,
+            auto_compact_large_outputs=new_auto_compact,
             vision_provider=new_vision_provider,
             vision_base_url=new_vision_base_url,
             vision_model=new_vision_model,
@@ -303,6 +325,8 @@ def _ui_update_config(ctx: GatewayContext, payload: dict[str, Any]) -> dict[str,
             "allow_desktop_handoff": updated_snap["allow_desktop_handoff"],
             "allow_clipboard_read": updated_snap["allow_clipboard_read"],
             "builtin_memory_enabled": updated_snap["builtin_memory_enabled"],
+            "disabled_toolsets": list(updated_snap["disabled_toolsets"]),
+            "auto_compact_large_outputs": updated_snap["auto_compact_large_outputs"],
             "vision_provider": updated_snap["vision_provider"],
             "vision_base_url": updated_snap["vision_base_url"],
             "vision_model": updated_snap["vision_model"],
@@ -413,7 +437,7 @@ async def _ui_hub_import(ctx: GatewayContext, payload: dict[str, Any]) -> dict[s
 
 async def _ui_hub_batch(ctx: GatewayContext, payload: dict[str, Any]) -> dict[str, Any]:
     action = str(payload.get("action") or "optimize_smart").strip().lower()
-    threshold = int(payload.get("threshold", 10))
+    threshold = int(payload.get("threshold", 5))
     if action == "optimize_smart":
         return ctx.mcp_hub.optimize_modes(strategy="smart", threshold=threshold)
     if action == "all_catalog":
@@ -517,18 +541,62 @@ def _build_local_ui_overview(ctx: GatewayContext) -> dict[str, Any]:
     eff_desktop = bool(snap.get("allow_desktop_handoff", False)) and not eff_ro
     eff_clip_read = bool(snap.get("allow_clipboard_read", False)) and eff_desktop
     eff_builtin_memory = bool(snap.get("builtin_memory_enabled", True))
-    try:
-        native_cnt = len(
-            mcp_server.list_effective_tool_names(
-                allow_shell=eff_shell,
-                read_only=eff_ro,
-                allow_desktop_handoff=eff_desktop,
-                builtin_memory=eff_builtin_memory,
-            )
-        )
-    except TypeError:
-        native_cnt = len(mcp_server.list_effective_tool_names(allow_shell=eff_shell, read_only=eff_ro))
-    bridged_cnt = len(ctx.mcp_hub.list_exposed_tools(read_only=eff_ro))
+    eff_disabled_toolsets = mcp_server.normalize_disabled_toolsets(snap.get("disabled_toolsets"))
+    eff_auto_compact = bool(snap.get("auto_compact_large_outputs", False))
+    native_defs = mcp_server.list_effective_native_tool_defs(
+        allow_shell=eff_shell,
+        read_only=eff_ro,
+        allow_desktop_handoff=eff_desktop,
+        builtin_memory=eff_builtin_memory,
+        disabled_toolsets=eff_disabled_toolsets,
+    )
+    full_native_defs = mcp_server.list_effective_native_tool_defs(
+        allow_shell=eff_shell,
+        read_only=eff_ro,
+        allow_desktop_handoff=eff_desktop,
+        builtin_memory=True,
+        disabled_toolsets=(),
+    )
+    native_cnt = len(native_defs)
+    bridged_tools = ctx.mcp_hub.list_exposed_tools(read_only=eff_ro)
+    bridged_cnt = len(bridged_tools)
+    native_chars, native_tok = mcp_server.estimate_schema_tokens(native_defs)
+    full_native_chars, full_native_tok = mcp_server.estimate_schema_tokens(full_native_defs)
+    hub_chars, hub_tok = mcp_server.estimate_schema_tokens(bridged_tools) if bridged_tools else (0, 0)
+    hub_all_direct_chars = ctx.mcp_hub.estimate_all_direct_schema_chars(read_only=eff_ro)
+    hub_catalog_folded_chars = max(0, hub_all_direct_chars - hub_chars)
+    hub_catalog_folded_tools = sum(
+        int(s.get("tool_count") or len(s.get("cached_tools") or ()))
+        for s in hub_servers
+        if s.get("enabled") is not False and s.get("mode") == "catalog"
+    )
+    schema_saved_per_turn_chars = mcp_server.compute_schema_saved_chars(
+        full_native_count=len(full_native_defs),
+        full_native_chars=full_native_chars,
+        active_native_chars=native_chars,
+    )
+    total_schema_chars = native_chars + hub_chars
+    total_schema_tok = (total_schema_chars + 3) // 4
+    session_metrics = ctx.get_mcp_metrics_snapshot()
+    token_budget = {
+        "schema_tools_count": native_cnt + bridged_cnt,
+        "schema_chars": total_schema_chars,
+        "schema_est_tokens": total_schema_tok,
+        "schema_saved_per_turn_tokens": (schema_saved_per_turn_chars + 3) // 4,
+        "hub_catalog_folded_tools": hub_catalog_folded_tools,
+        "hub_catalog_folded_est_tokens": (hub_catalog_folded_chars + 3) // 4,
+        "native_tools_count": native_cnt,
+        "native_chars": native_chars,
+        "native_est_tokens": native_tok,
+        "full_native_tools_count": len(full_native_defs),
+        "full_native_est_tokens": full_native_tok,
+        "hub_tools_count": bridged_cnt,
+        "hub_chars": hub_chars,
+        "hub_est_tokens": hub_tok,
+        "toolset_costs": mcp_server.get_optional_toolset_schema_costs(),
+        "lite_disabled_toolsets": list(mcp_server.LITE_DISABLED_TOOLSETS),
+        **session_metrics,
+    }
     mem_st = ctx.memory.stats() if ctx.memory is not None else {}
     col_st = ctx.collab.stats() if ctx.collab is not None else {}
     ext_mem_servers = _detect_external_memory_servers(ctx)
@@ -564,6 +632,9 @@ def _build_local_ui_overview(ctx: GatewayContext) -> dict[str, Any]:
         "desktop_handoff_enabled": eff_desktop,
         "clipboard_read_enabled": eff_clip_read,
         "builtin_memory_enabled": eff_builtin_memory,
+        "disabled_toolsets": list(eff_disabled_toolsets),
+        "auto_compact_large_outputs": eff_auto_compact,
+        "token_budget": token_budget,
         "vision_provider": str(snap.get("vision_provider") or "off"),
         "vision_base_url": str(snap.get("vision_base_url") or ""),
         "vision_model": str(snap.get("vision_model") or ""),
@@ -638,6 +709,7 @@ def _get_mcp_capability_state(ctx: GatewayContext) -> dict[str, Any]:
         "allow_desktop_handoff": eff_desktop,
         "allow_clipboard_read": eff_clip_read,
         "builtin_memory_enabled": bool(snap.get("builtin_memory_enabled", True)),
+        "disabled_toolsets": tuple(snap.get("disabled_toolsets") or ()),
         "allowed_tools": allowed,
         "setup_required": bool(snap["setup_required"]),
         "max_read_lines": ctx.max_read_lines,
@@ -672,6 +744,7 @@ def _get_mcp_runtime_state(ctx: GatewayContext) -> dict[str, Any]:
         "allow_desktop_handoff": eff_desktop,
         "allow_clipboard_read": eff_clip_read,
         "builtin_memory_enabled": bool(snap.get("builtin_memory_enabled", True)),
+        "disabled_toolsets": tuple(snap.get("disabled_toolsets") or ()),
         "external_memory_servers": _detect_external_memory_servers(ctx),
         "desktop_clis": desktop_clis,
         "is_broad_workspace": cfg.is_broad_root_dir(snap["workspace_root"]),

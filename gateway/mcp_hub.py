@@ -1295,8 +1295,8 @@ class McpHub:
         self,
         *,
         strategy: str = "smart",
-        threshold: int = 10,
-        max_direct_total: int = 20,
+        threshold: int = 5,
+        max_direct_total: int = 10,
     ) -> dict[str, Any]:
         """Batch-optimize server modes (`smart`, `all_catalog`, or `all_direct`) to prevent cloud tool bloat."""
         strat = str(strategy or "smart").strip().lower()
@@ -1593,6 +1593,40 @@ class McpHub:
             )
 
         return tools
+
+    def estimate_all_direct_schema_chars(self, *, read_only: bool = False) -> int:
+        """Estimate compact JSON schema size if all enabled Hub servers were exposed in direct mode."""
+        direct_items: list[dict[str, Any]] = []
+        with self._config_lock:
+            for server_name in sorted(self._servers.keys()):
+                cfg = self._servers[server_name]
+                if not cfg.get("enabled", False):
+                    continue
+                for tdef in cfg.get("cached_tools", []):
+                    if not isinstance(tdef, dict):
+                        continue
+                    raw_tname = str(tdef.get("name") or "").strip()
+                    if not raw_tname:
+                        continue
+                    if read_only and not _is_bridged_tool_readonly(cfg, tdef):
+                        continue
+                    desc = str(tdef.get("description") or "").strip()
+                    tagged_desc = f"[{server_name}] {desc}" if desc else f"[{server_name}] {raw_tname}"
+                    schema = tdef.get("inputSchema")
+                    if not isinstance(schema, dict):
+                        schema = {"type": "object", "properties": {}}
+                    item: dict[str, Any] = {
+                        "name": make_exposed_tool_name(server_name, raw_tname),
+                        "description": tagged_desc,
+                        "inputSchema": schema,
+                    }
+                    ann = tdef.get("annotations")
+                    if isinstance(ann, dict) and ann:
+                        item["annotations"] = ann
+                    direct_items.append(item)
+        if not direct_items:
+            return 0
+        return len(json.dumps(direct_items, ensure_ascii=False, separators=(",", ":")))
 
     def search_tools(
         self,
@@ -2534,7 +2568,7 @@ class McpHub:
         *,
         timeout_sec: float | None = None,
         auto_catalog: bool = False,
-        auto_catalog_threshold: int = 10,
+        auto_catalog_threshold: int = 5,
     ) -> dict[str, Any]:
         """
         Probe a configured MCP server: spawn temporarily (or reuse running), send
@@ -2641,7 +2675,7 @@ class McpHub:
         *,
         concurrency: int = 4,
         auto_catalog: bool = False,
-        auto_catalog_threshold: int = 10,
+        auto_catalog_threshold: int = 5,
         timeout_sec: float | None = None,
     ) -> dict[str, Any]:
         """Probe multiple configured MCP servers concurrently with bounded parallelism."""

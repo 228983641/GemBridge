@@ -349,6 +349,19 @@ function applyStaticLabels() {
   setText("ws-vision-title", L.wsVisionTitle);
   setText("ws-vision-desc", L.wsVisionDesc);
   setText("ws-vision-config-btn", L.wsVisionConfigBtn);
+  setText("ws-token-sec", L.wsTokenSec);
+  setText("ws-token-sub", L.wsTokenSub);
+  setText("ws-tok-title", L.wsTokTitle);
+  setText("ws-tok-full-btn", L.wsTokFullBtn);
+  setText("ws-tok-lite-btn", L.wsTokLiteBtn);
+  setText("ws-tok-prompt-btn", L.wsTokPromptBtn);
+  const pBtn = document.getElementById("ws-tok-prompt-btn");
+  if (pBtn && L.wsTokPromptTitle) pBtn.title = L.wsTokPromptTitle;
+  setText("ws-tok-hub-jump-btn", L.wsTokHubJumpBtn);
+  setText("ws-toolsets-title", L.wsToolsetsTitle);
+  setText("ws-toolsets-desc", L.wsToolsetsDesc);
+  setText("ws-autocompact-title", L.wsAutoCompactTitle);
+  setText("ws-autocompact-desc", L.wsAutoCompactDesc);
 
   // Vision dialog
   setText("vdlg-title", L.vdlgTitle);
@@ -400,12 +413,22 @@ function applyStaticLabels() {
   setText("hub-presets-title", L.hubPresetsTitle);
   setText("hub-presets-sub", L.hubPresetsSub);
   setText("hub-presets-refresh-btn", L.hubPresetsRefresh);
+  const hubHelpBtn = document.getElementById("hub-help-btn");
+  if (hubHelpBtn) { hubHelpBtn.title = L.hubHelpTitle; hubHelpBtn.setAttribute("aria-label", L.hubHelpTitle); }
+  setText("hub-guide-direct-lbl", L.hubGuideDirectLbl);
+  setText("hub-guide-direct-desc", L.hubGuideDirectDesc);
+  setText("hub-guide-catalog-lbl", L.hubGuideCatalogLbl);
+  setText("hub-guide-catalog-desc", L.hubGuideCatalogDesc);
   setText("hd-title", L.hdTitle);
   setText("hd-sub", L.hdSub);
   setText("hd-cancel", L.cancel);
   setText("hd-import-btn", L.hdImportBtn);
-  document.querySelector('[data-hd-mode="direct"]').textContent = L.haOptDirect;
-  document.querySelector('[data-hd-mode="catalog"]').textContent = L.haOptCatalog;
+  const hdAutoBtn = document.querySelector('[data-hd-mode="auto"]');
+  if (hdAutoBtn) { hdAutoBtn.textContent = L.hdModeAuto; hdAutoBtn.title = L.hdModeAutoTitle; }
+  const hdDirectBtn = document.querySelector('[data-hd-mode="direct"]');
+  if (hdDirectBtn) { hdDirectBtn.textContent = L.hdModeDirect; hdDirectBtn.title = L.hubDirectTitle; }
+  const hdCatalogBtn = document.querySelector('[data-hd-mode="catalog"]');
+  if (hdCatalogBtn) { hdCatalogBtn.textContent = L.hdModeCatalog; hdCatalogBtn.title = L.hubCatalogTitle; }
   setText("ha-title", L.haTitle);
   setText("ha-sub", L.haSub);
   setText("ha-tab-form", L.haTabForm);
@@ -1153,6 +1176,97 @@ function renderWorkspace(d) {
     }
   }
 
+  // Quota & Token Saver (Toolsets + Live Telemetry + Auto-Compact)
+  const tb = d.token_budget || {};
+  const disabledSet = new Set(Array.isArray(d.disabled_toolsets) ? d.disabled_toolsets : []);
+  const tokBadge = document.getElementById("ws-tok-badge");
+  const foldedTools = Number(tb.hub_catalog_folded_tools || 0);
+  const foldedTok = Number(tb.hub_catalog_folded_est_tokens || 0);
+  if (tokBadge) {
+    const estTok = Number(tb.schema_est_tokens || 0);
+    const savePerTurn = Number(tb.schema_saved_per_turn_tokens || 0);
+    tokBadge.textContent = "~" + fmtTok(estTok);
+    tokBadge.className = estTok <= 4000 ? "pill ok" : (estTok <= 7500 ? "pill" : "pill warn");
+    if (typeof L.wsTokBadgeTitle === "function") tokBadge.title = L.wsTokBadgeTitle(estTok, savePerTurn, foldedTools, foldedTok);
+  }
+  const tokStats = document.getElementById("ws-tok-stats");
+  const hubTok = Number(tb.hub_est_tokens || 0);
+  if (tokStats && typeof L.wsTokStats === "function") {
+    const statsObj = {
+      schema_tools_count: Number(tb.schema_tools_count || d.mcp_tools_count || 0),
+      native_est_tokens: Number(tb.native_est_tokens || 0),
+      hub_est_tokens: hubTok,
+      session_tool_calls: Number(tb.session_tool_calls || 0),
+      session_output_est_tokens: Number(tb.session_output_est_tokens || 0),
+      session_saved_est_tokens: Number(tb.session_saved_est_tokens || 0),
+      session_schema_saved_est_tokens: Number(tb.session_schema_saved_est_tokens || 0),
+      session_output_saved_est_tokens: Number(tb.session_output_saved_est_tokens || 0),
+      hub_catalog_folded_tools: foldedTools,
+      hub_catalog_folded_est_tokens: foldedTok
+    };
+    tokStats.textContent = L.wsTokStats(statsObj);
+    if (typeof L.wsTokStatsTitle === "function") tokStats.title = L.wsTokStatsTitle(statsObj);
+  }
+  const hubTip = document.getElementById("ws-tok-hub-tip");
+  const hubTipText = document.getElementById("ws-tok-hub-tip-text");
+  if (hubTip && hubTipText) {
+    if (hubTok > 1500 && typeof L.wsTokHubTip === "function") {
+      hubTipText.textContent = L.wsTokHubTip(hubTok, Math.max(0, hubTok - 200));
+      hubTip.hidden = false;
+      hubTip.style.display = "flex";
+    } else {
+      hubTip.hidden = true;
+      hubTip.style.display = "none";
+    }
+  }
+  const liteList = Array.isArray(tb.lite_disabled_toolsets)
+    ? tb.lite_disabled_toolsets
+    : ["collab", "memory", "procs", "checkpoints", "net", "office"];
+  const isFullPreset = disabledSet.size === 0;
+  const isLitePreset = liteList.length > 0 && liteList.every(x => disabledSet.has(x));
+  const fullBtn = document.getElementById("ws-tok-full-btn");
+  const liteBtn = document.getElementById("ws-tok-lite-btn");
+  if (fullBtn) fullBtn.className = isFullPreset ? "btn btn-sm btn-primary" : "btn btn-sm";
+  if (liteBtn) liteBtn.className = isLitePreset ? "btn btn-sm btn-primary" : "btn btn-sm";
+  const tsPill = document.getElementById("ws-toolsets-summary-pill");
+  if (tsPill) {
+    if (disabledSet.size === 0) {
+      tsPill.className = "pill";
+      tsPill.textContent = L.wsToolsetsAllOn;
+    } else {
+      tsPill.className = "pill ok";
+      tsPill.textContent = typeof L.wsToolsetsHiddenCnt === "function" ? L.wsToolsetsHiddenCnt(disabledSet.size) : String(disabledSet.size);
+    }
+  }
+  const tsWrap = document.getElementById("ws-toolsets-wrap");
+  if (tsWrap) {
+    const costs = tb.toolset_costs || {};
+    const order = ["collab", "memory", "procs", "checkpoints", "net", "office"];
+    const tsSig = currentLang + "|" + JSON.stringify(Array.from(disabledSet).sort()) + "|" + JSON.stringify(costs);
+    if (tsSig !== lastSig.toolsets) {
+      lastSig.toolsets = tsSig;
+      tsWrap.innerHTML = order.map(ts => {
+        const enabled = !disabledSet.has(ts);
+        const c = costs[ts] || {};
+        const tok = Number(c.est_tokens || 0);
+        const lbl = (L.wsToolsetLabels && L.wsToolsetLabels[ts]) || ts;
+        const cls = enabled ? "btn btn-sm btn-primary" : "btn btn-sm";
+        const mark = enabled ? "✓ " : "○ ";
+        return '<button type="button" class="' + cls + '" data-action="toggle-toolset" data-ts="' + esc(ts) + '" aria-pressed="' + String(enabled) + '">' +
+          esc(mark + lbl) + ' <span class="mono" style="opacity:.82;margin-left:4px">~' + esc(fmtTok(tok)) + '</span>' +
+        '</button>';
+      }).join("");
+    }
+  }
+  const acOn = !!d.auto_compact_large_outputs;
+  const acSw = document.getElementById("ws-autocompact-switch");
+  if (acSw) acSw.setAttribute("aria-checked", String(acOn));
+  const acBadge = document.getElementById("ws-autocompact-badge");
+  if (acBadge) {
+    acBadge.className = acOn ? "pill ok" : "pill";
+    acBadge.textContent = acOn ? L.wsAutoCompactOn : L.wsAutoCompactOff;
+  }
+
   const mounts = normalizeMounts(d);
   const bWs = document.getElementById("nav-badge-workspace");
   bWs.hidden = mounts.length === 0;
@@ -1244,12 +1358,13 @@ function renderHubPresets() {
     const hasCdp = !!p.detected_cdp;
     const hasCli = !!p.detected_binary;
     const modeLbl = (p.mode === "direct") ? L.hubDirect : L.hubCatalog;
+    const modeTitle = (p.mode === "direct") ? L.hubDirectTitle : L.hubCatalogTitle;
     const badgeHtml = hasCdp
       ? '<span class="preset-badge-cdp">' + esc(L.hubPresetCdpBadge) + '</span>'
       : (hasCli ? '<span class="preset-badge-cdp">' + esc(L.hubPresetCliBadge) + '</span>' : '');
     const footTag = p.available === false
       ? '<span class="meta-tag err" title="' + esc(L.hubPresetNoNpx) + '">' + esc(L.hubPresetNoNpx) + '</span>'
-      : '<span class="meta-tag">' + esc(modeLbl) + '</span>';
+      : '<span class="meta-tag" title="' + esc(modeTitle) + '">' + esc(modeLbl) + '</span>';
 
     const btnHtml = isAdded
       ? '<button type="button" class="btn btn-xs" disabled>' + esc(L.hubPresetAdded) + '</button>'
@@ -1286,21 +1401,24 @@ function renderHub(d) {
 
   renderHubPresets();
 
-  const hSig = currentLang + "|" + JSON.stringify(hub);
+  const tb = d.token_budget || {};
+  const hubTok = Number(tb.hub_est_tokens || 0);
+  const hSig = currentLang + "|" + hubTok + "|" + JSON.stringify(hub);
   if (hSig === lastSig.hub) return;
   lastSig.hub = hSig;
 
   const sumEl = document.getElementById("hub-summary-bar");
   const totalExposed = typeof d.mcp_tools_count === "number" ? d.mcp_tools_count : (directTools + (servers.some(s => s.enabled !== false && s.mode === "catalog") ? 2 : 0));
+  const warnHeavy = directTools > 10 || hubTok > 2500;
   sumEl.innerHTML = servers.length
     ? '<div class="hub-stats">' +
-        '<span class="mono">' + esc(L.hubSummary(enabledCnt, servers.length, totalExposed, hub.total_bridged_tools)) + '</span>' +
-        (directTools > 40 ? '<span class="pill warn">' + esc(L.hubTooManyWarn) + '</span>' : '') +
+        '<span class="mono">' + esc(L.hubSummary(enabledCnt, servers.length, totalExposed, hub.total_bridged_tools, hubTok)) + '</span>' +
+        (warnHeavy ? '<span class="pill warn">' + esc(L.hubTooManyWarn(hubTok)) + '</span>' : '') +
       '</div>' +
       '<div class="hub-batch-acts">' +
-        '<button type="button" class="btn ' + (directTools > 40 ? 'btn-primary' : '') + ' btn-xs" data-action="hub-batch" data-batch="optimize_smart">' + esc(L.hubOptimizeBtn) + '</button>' +
-        '<button type="button" class="btn btn-xs" data-action="hub-batch" data-batch="all_catalog">' + esc(L.hubAllCatalogBtn) + '</button>' +
-        '<button type="button" class="btn btn-xs" data-action="hub-batch" data-batch="refresh_all">' + esc(L.hubRefreshAllBtn) + '</button>' +
+        '<button type="button" class="btn ' + (warnHeavy ? 'btn-primary' : '') + ' btn-xs" data-action="hub-batch" data-batch="optimize_smart" title="' + esc(L.hubOptimizeTitle) + '">' + esc(L.hubOptimizeBtn) + '</button>' +
+        '<button type="button" class="btn btn-xs" data-action="hub-batch" data-batch="all_catalog" title="' + esc(L.hubAllCatalogTitle) + '">' + esc(L.hubAllCatalogBtn) + '</button>' +
+        '<button type="button" class="btn btn-xs" data-action="hub-batch" data-batch="refresh_all" title="' + esc(L.hubRefreshAllTitle) + '">' + esc(L.hubRefreshAllBtn) + '</button>' +
       '</div>'
     : "";
 
@@ -1333,14 +1451,16 @@ function renderHub(d) {
           '<span class="dot ' + stCls + '" aria-hidden="true"></span>' +
           '<span class="hub-srv-name">' + esc(s.name) + '</span>' +
           '<span class="meta-tag' + (st === "error" ? ' err' : (st === "running" ? ' ok' : '')) + '">' + esc(stText) + '</span>' +
-          '<span class="meta-tag">' + esc(tCount) + ' ' + esc(L.toolsUnit) + '</span>' +
+          ((enabled && mode === "direct" && tCount > 5)
+            ? '<span class="meta-tag warn" title="' + esc(L.hubCatalogRecTitle) + '">' + esc(tCount) + ' ' + esc(L.toolsUnit) + ' · ' + esc(L.hubCatalogRec) + '</span>'
+            : '<span class="meta-tag">' + esc(tCount) + ' ' + esc(L.toolsUnit) + '</span>') +
+          (isRo ? '<span class="meta-tag" title="' + esc(L.hubRoTagTitle) + '">' + esc(L.hubRO) + '</span>' : '') +
         '</div>' +
         '<div class="hub-row-acts">' +
           '<div class="seg" role="group">' +
-            '<button type="button" aria-pressed="' + String(mode === "direct") + '" data-action="hub-set-mode" data-name="' + esc(s.name) + '" data-mode="direct">' + esc(L.hubDirect) + '</button>' +
-            '<button type="button" aria-pressed="' + String(mode === "catalog") + '" data-action="hub-set-mode" data-name="' + esc(s.name) + '" data-mode="catalog">' + esc(L.hubCatalog) + '</button>' +
+            '<button type="button" aria-pressed="' + String(mode === "direct") + '" data-action="hub-set-mode" data-name="' + esc(s.name) + '" data-mode="direct" title="' + esc(L.hubDirectTitle) + '">' + esc(L.hubDirect) + '</button>' +
+            '<button type="button" aria-pressed="' + String(mode === "catalog") + '" data-action="hub-set-mode" data-name="' + esc(s.name) + '" data-mode="catalog" title="' + esc(L.hubCatalogTitle) + '">' + esc(L.hubCatalog) + '</button>' +
           '</div>' +
-          '<button type="button" class="ro-btn" aria-pressed="' + String(isRo) + '" data-action="hub-toggle-ro" data-name="' + esc(s.name) + '" data-next="' + String(!isRo) + '">' + esc(L.hubRO) + '</button>' +
           '<button type="button" class="btn btn-ghost btn-xs" data-action="hub-refresh" data-name="' + esc(s.name) + '">' + esc(L.hubRefresh) + '</button>' +
           '<button type="button" class="btn btn-ghost btn-xs" data-action="hub-delete" data-name="' + esc(s.name) + '">' + esc(L.hubDelete) + '</button>' +
           '<button type="button" class="switch sm" role="switch" aria-checked="' + String(enabled) + '" aria-label="' + esc(s.name) + '" data-action="hub-toggle-enable" data-name="' + esc(s.name) + '" data-next="' + String(!enabled) + '"></button>' +
@@ -1586,7 +1706,7 @@ function renderAuditOnly() {
 
 function render(d) {
   latestData = d;
-  const fallbackVer = (typeof DEFAULT_VERSION === "string" && DEFAULT_VERSION) ? DEFAULT_VERSION : "0.9.6";
+  const fallbackVer = (typeof DEFAULT_VERSION === "string" && DEFAULT_VERSION) ? DEFAULT_VERSION : "0.9.7";
   const fullVer = "v" + (d.version || fallbackVer);
   const shortVer = fullVer.split("-")[0];
   const verEl = document.getElementById("rail-ver");
@@ -2757,6 +2877,11 @@ function buildHandoffPrompt() {
 
 // Central Event Delegation
 document.addEventListener("click", async (ev) => {
+  const hubHelpPop = document.getElementById("hub-mode-guide");
+  if (hubHelpPop && hubHelpPop.open && !hubHelpPop.contains(ev.target)) {
+    hubHelpPop.open = false;
+  }
+
   const themeBtn = ev.target.closest("[data-theme-btn]");
   if (themeBtn) { applyTheme(themeBtn.dataset.themeBtn, true); return; }
 
@@ -2938,6 +3063,41 @@ document.addEventListener("click", async (ev) => {
       refresh(false);
       return;
     }
+    if (act === "toggle-toolset") {
+      const ts = String(actEl.dataset.ts || "").trim().toLowerCase();
+      if (!ts) return;
+      const cur = new Set(Array.isArray(latestData && latestData.disabled_toolsets) ? latestData.disabled_toolsets : []);
+      if (cur.has(ts)) cur.delete(ts);
+      else cur.add(ts);
+      await apiPost("/_local/api/config", { disabled_toolsets: Array.from(cur) });
+      await refresh(false);
+      const tb2 = (latestData && latestData.token_budget) || {};
+      showToast(L.toastToolsetsUpdated(Number(tb2.schema_tools_count || 0), Number(tb2.schema_est_tokens || 0)));
+      return;
+    }
+    if (act === "toolsets-preset") {
+      const preset = String(actEl.dataset.preset || "").trim().toLowerCase();
+      const liteList = (latestData && latestData.token_budget && Array.isArray(latestData.token_budget.lite_disabled_toolsets))
+        ? latestData.token_budget.lite_disabled_toolsets
+        : ["collab", "memory", "procs", "checkpoints", "net", "office"];
+      const nextDisabled = preset === "lite" ? liteList : [];
+      await apiPost("/_local/api/config", { disabled_toolsets: nextDisabled });
+      await refresh(false);
+      const tb2 = (latestData && latestData.token_budget) || {};
+      showToast(L.toastToolsetsUpdated(Number(tb2.schema_tools_count || 0), Number(tb2.schema_est_tokens || 0)));
+      return;
+    }
+    if (act === "toggle-auto-compact") {
+      const next = !(latestData && latestData.auto_compact_large_outputs);
+      await apiPost("/_local/api/config", { auto_compact_large_outputs: next });
+      showToast(next ? L.toastAutoCompactOn : L.toastAutoCompactOff);
+      refresh(false);
+      return;
+    }
+    if (act === "copy-cloud-prompt") {
+      await copyText(L.cloudQuotaPrompt, L.toastCloudPromptCopied);
+      return;
+    }
     if (act === "open-vision-dialog") {
       setDlgErr("vdlg-err", "");
       const d = latestData || {};
@@ -3110,7 +3270,7 @@ document.addEventListener("click", async (ev) => {
       document.getElementById("ha-cwd").value = "";
       document.getElementById("ha-env").value = "";
       document.getElementById("ha-json").value = "";
-      document.getElementById("ha-mode").value = "direct";
+      document.getElementById("ha-mode").value = "catalog";
       document.getElementById("ha-ro").checked = false;
       openModal("hub-add-dialog");
       return;

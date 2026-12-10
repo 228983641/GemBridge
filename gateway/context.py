@@ -15,6 +15,7 @@ import asyncio
 import collections
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+import json
 import logging
 from logging.handlers import RotatingFileHandler
 import os
@@ -118,6 +119,8 @@ class RuntimeConfig:
         allow_desktop_handoff: bool = False,
         allow_clipboard_read: bool = False,
         builtin_memory_enabled: bool = True,
+        disabled_toolsets: tuple[str, ...] = (),
+        auto_compact_large_outputs: bool = False,
         vision_provider: str = "off",
         vision_base_url: str = "",
         vision_model: str = "",
@@ -140,6 +143,12 @@ class RuntimeConfig:
         self._allow_desktop_handoff = bool(allow_desktop_handoff)
         self._allow_clipboard_read = bool(allow_clipboard_read)
         self._builtin_memory_enabled = bool(builtin_memory_enabled)
+        self._disabled_toolsets: tuple[str, ...] = mcp_server.normalize_disabled_toolsets(disabled_toolsets)
+        if not self._builtin_memory_enabled and "memory" not in self._disabled_toolsets:
+            self._disabled_toolsets = mcp_server.normalize_disabled_toolsets((*self._disabled_toolsets, "memory"))
+        elif "memory" in self._disabled_toolsets:
+            self._builtin_memory_enabled = False
+        self._auto_compact_large_outputs = bool(auto_compact_large_outputs)
         self._vision_provider = vision_bridge.normalize_vision_provider(vision_provider)
         self._vision_base_url = vision_bridge.validate_vision_base_url(vision_base_url)
         self._vision_model = vision_bridge.validate_vision_model(vision_model)
@@ -164,6 +173,8 @@ class RuntimeConfig:
                 "allow_desktop_handoff": self._allow_desktop_handoff,
                 "allow_clipboard_read": self._allow_clipboard_read,
                 "builtin_memory_enabled": self._builtin_memory_enabled,
+                "disabled_toolsets": self._disabled_toolsets,
+                "auto_compact_large_outputs": self._auto_compact_large_outputs,
                 "vision_provider": self._vision_provider,
                 "vision_base_url": self._vision_base_url,
                 "vision_model": self._vision_model,
@@ -230,6 +241,18 @@ class RuntimeConfig:
         with self._lock:
             return self._builtin_memory_enabled
 
+    def get_disabled_toolsets(self) -> tuple[str, ...]:
+        with self._lock:
+            return self._disabled_toolsets
+
+    def is_toolset_enabled(self, name: str) -> bool:
+        with self._lock:
+            return name.strip().lower() not in self._disabled_toolsets
+
+    def is_auto_compact_enabled(self) -> bool:
+        with self._lock:
+            return self._auto_compact_large_outputs
+
     def get_vision_api_key(self) -> str:
         with self._lock:
             return self._vision_api_key
@@ -254,6 +277,8 @@ class RuntimeConfig:
         allow_desktop_handoff: bool | None = None,
         allow_clipboard_read: bool | None = None,
         builtin_memory_enabled: bool | None = None,
+        disabled_toolsets: tuple[str, ...] | list[str] | None = None,
+        auto_compact_large_outputs: bool | None = None,
         vision_provider: str | None = None,
         vision_base_url: str | None = None,
         vision_model: str | None = None,
@@ -269,6 +294,7 @@ class RuntimeConfig:
             prev_setup = self._setup_required
             prev_desktop = self._allow_desktop_handoff
             prev_builtin_memory = self._builtin_memory_enabled
+            prev_disabled_toolsets = self._disabled_toolsets
             if workspace_root is not None:
                 self._workspace_root = workspace_root
             if extra_mounts is not None:
@@ -290,8 +316,18 @@ class RuntimeConfig:
                 self._allow_desktop_handoff = bool(allow_desktop_handoff)
             if allow_clipboard_read is not None:
                 self._allow_clipboard_read = bool(allow_clipboard_read)
+            if disabled_toolsets is not None:
+                self._disabled_toolsets = mcp_server.normalize_disabled_toolsets(disabled_toolsets, strict=True)
+                if builtin_memory_enabled is None:
+                    self._builtin_memory_enabled = "memory" not in self._disabled_toolsets
             if builtin_memory_enabled is not None:
                 self._builtin_memory_enabled = bool(builtin_memory_enabled)
+                if not self._builtin_memory_enabled and "memory" not in self._disabled_toolsets:
+                    self._disabled_toolsets = mcp_server.normalize_disabled_toolsets((*self._disabled_toolsets, "memory"))
+                elif self._builtin_memory_enabled and "memory" in self._disabled_toolsets:
+                    self._disabled_toolsets = tuple(ts for ts in self._disabled_toolsets if ts != "memory")
+            if auto_compact_large_outputs is not None:
+                self._auto_compact_large_outputs = bool(auto_compact_large_outputs)
             if vision_provider is not None:
                 self._vision_provider = vision_bridge.normalize_vision_provider(vision_provider, strict=True)
             if vision_base_url is not None:
@@ -313,6 +349,7 @@ class RuntimeConfig:
                 or (self._setup_required != prev_setup)
                 or (self._allow_desktop_handoff != prev_desktop)
                 or (self._builtin_memory_enabled != prev_builtin_memory)
+                or (self._disabled_toolsets != prev_disabled_toolsets)
             )
             snap = self.snapshot()
         if callable(self._on_update):
@@ -420,6 +457,96 @@ class GatewayContext:
     ui_config_lock: threading.Lock = field(default_factory=threading.Lock)
     local_ui_csrf: str = ""
     _logger_names: tuple[str, str] = field(default=("", ""), repr=False)
+    mcp_metrics_lock: threading.Lock = field(default_factory=threading.Lock)
+    mcp_tool_calls: int = 0
+    mcp_output_chars: int = 0
+    mcp_saved_chars: int = 0
+    mcp_schema_saved_chars: int = 0
+    _mcp_metrics_loaded: bool = field(default=False, repr=False)
+    _last_schema_save_mono: float = field(default=0.0, repr=False)
+
+    def _token_stats_path(self) -> Path:
+        return self.state_dir / "token_stats.json"
+
+    def _ensure_metrics_loaded_locked(self) -> None:
+        if self._mcp_metrics_loaded:
+            return
+        self._mcp_metrics_loaded = True
+        p = self._token_stats_path()
+        try:
+            if p.is_file():
+                raw = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    self.mcp_tool_calls = max(0, int(raw.get("tool_calls", 0)))
+                    self.mcp_output_chars = max(0, int(raw.get("output_chars", 0)))
+                    self.mcp_saved_chars = max(0, int(raw.get("output_saved_chars", 0)))
+                    self.mcp_schema_saved_chars = max(0, int(raw.get("schema_saved_chars", 0)))
+        except Exception:
+            pass
+
+    def _save_metrics_locked(self) -> None:
+        p = self._token_stats_path()
+        try:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            payload = json.dumps(
+                {
+                    "tool_calls": self.mcp_tool_calls,
+                    "output_chars": self.mcp_output_chars,
+                    "output_saved_chars": self.mcp_saved_chars,
+                    "schema_saved_chars": self.mcp_schema_saved_chars,
+                },
+                separators=(",", ":"),
+            )
+            tmp = p.with_suffix(".json.tmp")
+            tmp.write_text(payload, encoding="utf-8")
+            os.replace(tmp, p)
+        except Exception:
+            pass
+
+    def record_mcp_tool_call(
+        self,
+        output_chars: int,
+        saved_chars: int = 0,
+        schema_saved_chars: int = 0,
+        *,
+        turn_dedup_sec: float = 2.0,
+    ) -> None:
+        with self.mcp_metrics_lock:
+            self._ensure_metrics_loaded_locked()
+            self.mcp_tool_calls += 1
+            self.mcp_output_chars += max(0, int(output_chars))
+            self.mcp_saved_chars += max(0, int(saved_chars))
+            sc = max(0, int(schema_saved_chars))
+            if sc > 0:
+                now_m = time.monotonic()
+                if (
+                    turn_dedup_sec <= 0.0
+                    or self._last_schema_save_mono <= 0.0
+                    or (now_m - self._last_schema_save_mono) >= turn_dedup_sec
+                ):
+                    self.mcp_schema_saved_chars += sc
+                    self._last_schema_save_mono = now_m
+            self._save_metrics_locked()
+
+    def get_mcp_metrics_snapshot(self) -> dict[str, int]:
+        with self.mcp_metrics_lock:
+            self._ensure_metrics_loaded_locked()
+            calls = self.mcp_tool_calls
+            out_c = self.mcp_output_chars
+            out_saved_c = self.mcp_saved_chars
+            schema_saved_c = self.mcp_schema_saved_chars
+        tot_saved_c = out_saved_c + schema_saved_c
+        return {
+            "session_tool_calls": calls,
+            "session_output_chars": out_c,
+            "session_output_est_tokens": (out_c + 3) // 4,
+            "session_output_saved_chars": out_saved_c,
+            "session_output_saved_est_tokens": (out_saved_c + 3) // 4,
+            "session_schema_saved_chars": schema_saved_c,
+            "session_schema_saved_est_tokens": (schema_saved_c + 3) // 4,
+            "session_saved_chars": tot_saved_c,
+            "session_saved_est_tokens": (tot_saved_c + 3) // 4,
+        }
 
     def get_workspace_root(self) -> Path:
         return self.runtime.get_workspace_root()
@@ -997,6 +1124,14 @@ def init_context(
     init_allow_clipboard_read = _get_bool("TASK_GATEWAY_ALLOW_CLIPBOARD_READ", False)
     raw_builtin_memory = get_setting("TASK_GATEWAY_BUILTIN_MEMORY", "1").strip().lower()
     init_builtin_memory_enabled = raw_builtin_memory not in ("0", "false", "off", "no")
+    init_disabled_toolsets = mcp_server.normalize_disabled_toolsets(
+        get_setting("TASK_GATEWAY_DISABLED_TOOLSETS", "")
+    )
+    if not init_builtin_memory_enabled and "memory" not in init_disabled_toolsets:
+        init_disabled_toolsets = mcp_server.normalize_disabled_toolsets((*init_disabled_toolsets, "memory"))
+    elif "memory" in init_disabled_toolsets:
+        init_builtin_memory_enabled = False
+    init_auto_compact = _get_bool("TASK_GATEWAY_AUTO_COMPACT", False)
     init_vision_provider = vision_bridge.normalize_vision_provider(get_setting("TASK_GATEWAY_VISION_PROVIDER", "off"))
     init_vision_base_url = vision_bridge.validate_vision_base_url(get_setting("TASK_GATEWAY_VISION_BASE_URL", ""))
     init_vision_model = vision_bridge.validate_vision_model(get_setting("TASK_GATEWAY_VISION_MODEL", ""))
@@ -1038,6 +1173,8 @@ def init_context(
         allow_desktop_handoff=init_allow_desktop_handoff,
         allow_clipboard_read=init_allow_clipboard_read,
         builtin_memory_enabled=init_builtin_memory_enabled,
+        disabled_toolsets=init_disabled_toolsets,
+        auto_compact_large_outputs=init_auto_compact,
         vision_provider=init_vision_provider,
         vision_base_url=init_vision_base_url,
         vision_model=init_vision_model,

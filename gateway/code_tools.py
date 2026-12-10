@@ -80,12 +80,15 @@ def _outline_python_ast(text: str, max_symbols: int) -> list[dict[str, Any]] | N
                 return
             if isinstance(node, ast.ClassDef):
                 full_name = f"{parent}.{node.name}" if parent else node.name
+                dec_lines = [getattr(d, "lineno", node.lineno) for d in getattr(node, "decorator_list", ())]
+                start_ln = min([node.lineno, *dec_lines])
                 sig = _trim_sig(lines[node.lineno - 1]) if 1 <= node.lineno <= len(lines) else f"class {node.name}:"
                 symbols.append(
                     {
                         "kind": "class",
                         "name": full_name,
                         "line": node.lineno,
+                        "start_line": start_ln,
                         "end_line": getattr(node, "end_lineno", node.lineno),
                         "signature": sig,
                     }
@@ -93,6 +96,8 @@ def _outline_python_ast(text: str, max_symbols: int) -> list[dict[str, Any]] | N
                 _visit(node.body, full_name, fn_depth=fn_depth)
             elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 full_name = f"{parent}.{node.name}" if parent else node.name
+                dec_lines = [getattr(d, "lineno", node.lineno) for d in getattr(node, "decorator_list", ())]
+                start_ln = min([node.lineno, *dec_lines])
                 is_async = isinstance(node, ast.AsyncFunctionDef)
                 if fn_depth > 0:
                     kind = "nested_async_function" if is_async else "nested_function"
@@ -106,6 +111,7 @@ def _outline_python_ast(text: str, max_symbols: int) -> list[dict[str, Any]] | N
                         "kind": kind,
                         "name": full_name,
                         "line": node.lineno,
+                        "start_line": start_ln,
                         "end_line": getattr(node, "end_lineno", node.lineno),
                         "signature": sig,
                     }
@@ -226,6 +232,163 @@ def extract_code_outline(path: Path, text: str, *, max_symbols: int = 200) -> di
         "count": len(symbols),
         "truncated": len(symbols) >= max_symbols,
         "symbols": symbols,
+    }
+
+
+_BRACE_LANG_EXTS = frozenset(
+    {
+        ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts",
+        ".go", ".rs", ".java", ".cs", ".c", ".cc", ".cpp", ".cxx", ".h", ".hpp",
+        ".swift", ".kt", ".kts", ".dart", ".php", ".sol",
+    }
+)
+
+
+def _scan_brace_block_end(lines: list[str], start_line: int, max_scan_lines: int = 2000) -> int | None:
+    """Find closing '}' line for a brace-delimited symbol starting at 1-based start_line."""
+    n_lines = len(lines)
+    limit_idx = min(n_lines, start_line - 1 + max_scan_lines)
+    depth = 0
+    seen_open = False
+    in_block_comment = False
+    for idx in range(max(0, start_line - 1), limit_idx):
+        ln = lines[idx]
+        i = 0
+        ln_len = len(ln)
+        in_str = ""
+        while i < ln_len:
+            ch = ln[i]
+            nxt = ln[i + 1] if i + 1 < ln_len else ""
+            if in_block_comment:
+                if ch == "*" and nxt == "/":
+                    in_block_comment = False
+                    i += 2
+                    continue
+                i += 1
+                continue
+            if in_str:
+                if ch == "\\":
+                    i += 2
+                    continue
+                if ch == in_str:
+                    in_str = ""
+                i += 1
+                continue
+            if ch == "/" and nxt == "/":
+                break
+            if ch == "/" and nxt == "*":
+                in_block_comment = True
+                i += 2
+                continue
+            if ch in ('"', "'", "`"):
+                in_str = ch
+                i += 1
+                continue
+            if ch == "{":
+                depth += 1
+                seen_open = True
+            elif ch == "}" and seen_open:
+                depth -= 1
+                if depth <= 0:
+                    return idx + 1
+            i += 1
+        if not seen_open and (idx - (start_line - 1)) >= 6:
+            return None
+    return None
+
+
+def resolve_symbol_range(path: Path, text: str, symbol: str) -> dict[str, Any]:
+    """Resolve a symbol name (class, function, method, or heading) to an exact 1-based [start_line, end_line]."""
+    query = str(symbol or "").strip()
+    if not query:
+        return {"ok": False, "code": "invalid_symbol", "error": "'symbol' must be a non-empty string"}
+    outline = extract_code_outline(path, text, max_symbols=500)
+    syms: list[dict[str, Any]] = outline.get("symbols") or []
+    lines = text.splitlines()
+    total_lines = len(lines)
+    parser = str(outline.get("parser") or "regex")
+
+    if not syms:
+        return {
+            "ok": False,
+            "code": "symbol_not_found",
+            "error": f"No symbols extracted from {path.name} ({parser}); use start_line/end_line instead.",
+            "available_symbols": [],
+        }
+
+    # 1. Exact match -> 2. Unique case-insensitive match -> 3. Unique '.suffix' match
+    matches = [s for s in syms if s.get("name") == query]
+    if not matches:
+        q_low = query.lower()
+        ci = [s for s in syms if str(s.get("name") or "").lower() == q_low]
+        if ci:
+            matches = ci
+    if not matches:
+        suffix = f".{query}"
+        suf = [s for s in syms if str(s.get("name") or "").endswith(suffix)]
+        if not suf:
+            suffix_low = suffix.lower()
+            suf = [s for s in syms if str(s.get("name") or "").lower().endswith(suffix_low)]
+        if suf:
+            matches = suf
+
+    if not matches:
+        names = [str(s.get("name") or "") for s in syms if s.get("name")]
+        close = difflib.get_close_matches(query, names, n=8, cutoff=0.45)
+        avail = close if close else names[:12]
+        return {
+            "ok": False,
+            "code": "symbol_not_found",
+            "error": f"Symbol {query!r} not found in {path.name}.",
+            "available_symbols": avail,
+        }
+    if len(matches) > 1:
+        return {
+            "ok": False,
+            "code": "symbol_ambiguous",
+            "error": f"Symbol {query!r} matched {len(matches)} definitions; pass a qualified name or explicit line range.",
+            "matches": [
+                {"name": m.get("name"), "kind": m.get("kind"), "line": m.get("line")}
+                for m in matches[:10]
+            ],
+        }
+
+    hit = matches[0]
+    start_ln = max(1, int(hit.get("start_line") or hit.get("line") or 1))
+    end_ln_raw = hit.get("end_line")
+    if isinstance(end_ln_raw, int) and end_ln_raw >= start_ln:
+        end_ln = min(total_lines, end_ln_raw)
+    else:
+        ext = path.suffix.lower()
+        idx_in_syms = syms.index(hit)
+        end_ln = total_lines
+        if parser == "markdown":
+            lvl = int(str(hit.get("kind") or "h1")[1:] or 1) if str(hit.get("kind") or "").startswith("h") else 1
+            for nxt in syms[idx_in_syms + 1 :]:
+                nk = str(nxt.get("kind") or "")
+                if nk.startswith("h") and nk[1:].isdigit() and int(nk[1:]) <= lvl:
+                    end_ln = max(start_ln, int(nxt["line"]) - 1)
+                    break
+        elif ext in _BRACE_LANG_EXTS:
+            brace_end = _scan_brace_block_end(lines, start_ln)
+            if brace_end is not None and brace_end >= start_ln:
+                end_ln = min(total_lines, brace_end)
+            elif idx_in_syms + 1 < len(syms):
+                end_ln = max(start_ln, int(syms[idx_in_syms + 1]["line"]) - 1)
+        elif idx_in_syms + 1 < len(syms):
+            end_ln = max(start_ln, int(syms[idx_in_syms + 1]["line"]) - 1)
+
+    return {
+        "ok": True,
+        "symbol": {
+            "name": hit.get("name"),
+            "kind": hit.get("kind"),
+            "line": int(hit.get("line") or start_ln),
+            "start_line": start_ln,
+            "end_line": min(total_lines, max(start_ln, end_ln)),
+            "parser": parser,
+        },
+        "total_lines": total_lines,
     }
 
 

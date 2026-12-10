@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.9.7] - 2026-12-10
+
+### Added
+- **Zero-degradation Quota & Token Saver (`gateway/mcp_server.py`, `gateway/code_tools.py`, `gateway/rest_routes.py`, `gateway/context.py`, `/ui`)**:
+  - **Lossless native tool schema slimming (~45% cut in `Power` mode)**: Trimmed repetitive boilerplate in MCP `tools/list` definitions while preserving every parameter, enum, guardrail, and behavior — cutting the 24-tool `Power` schema from `34,914` chars (`~8.73kt/turn`) down to `19,282` chars (`~4.82kt/turn`) with an enforced CI regression budget gate.
+  - **Hot-reloadable Optional Toolsets & Solo Lite preset (`TASK_GATEWAY_DISABLED_TOOLSETS`, `/ui -> Workspace`)**: Hide rarely used optional modules (`collab`, `memory`, `procs`, `checkpoints`, `net`, `office`) once in `/ui` to drop native `Power` schema to `~3.39kt/turn` (~61% cut vs v0.9.6) while keeping automatic pre-mutation file snapshots and `/ui` rollback running unconditionally and syncing cleanly with `builtin_memory_enabled`.
+  - **Zero-dependency Symbol Slicing on `files_read` & `files_read_batch` (`symbol=...`)**: Read an exact Python function/class (decorator-aware via stdlib AST), brace-delimited TS/JS/Go/Rust/Java/C block, or Markdown heading section in 1 round-trip without pulling a whole 2,000-line file, returning actionable `symbol_ambiguous` / `symbol_not_found` suggestions on mismatch.
+  - **Opt-in oversized command log auto-compaction (`TASK_GATEWAY_AUTO_COMPACT`, default OFF)**: Automatically distills `shell_exec` / `exec_tool` outputs exceeding `8,000` chars strictly *after* `ctx.redact()`, exempting `rg` and `git diff/show/log/blame/grep/status/ls-files`, keeping head+tail context on exit-0, and preserving `files_read`/`files_patch` 100% lossless.
+  - **Persistent, honest token telemetry (`state/token_stats.json`, `t` / `kt` / `Mt`)**: Live per-turn Schema footprint, cumulative calls/output, and sober cumulative savings (strictly counting real native schema savings vs v0.9.6 with 2s parallel-call turn dedup plus `symbol`/compaction output savings; Hub `catalog`-folded tools are reported separately in hover tooltips so totals are never inflated).
+- **Clearer MCP Hub Direct vs Catalog UX & tighter smart defaults (`gateway/mcp_hub.py`, `gateway/ui_bridge.py`, `/ui -> MCP Hub`)**:
+  - Tightened `optimize_modes(strategy="smart")` and `auto_catalog` defaults to `threshold=5, max_direct_total=10` (keeping tiny 1–5 tool servers in `direct` and auto-folding larger 6+ tool servers into `catalog`).
+  - Added a clean `?` popover explaining `Direct` vs `Catalog` without cluttering the view, per-server `Catalog rec.` badges when `direct` servers exceed 5 tools, live Hub `~kt/turn` cost and earlier warning threshold (`>10` direct tools or `>2.5kt`), simplified server row controls (removing the misleading row-level `RO` toggle button while retaining quiet read-only tags and Add-dialog opt-in), and `catalog`-first safe defaults on manual add.
+- **Expanded regression tests (`tests/test_quota_saver_and_toolsets.py`)**: Added 5 test groups covering the CI schema budget gate, toolsets hot-reload & checkpoint safety, post-redaction auto-compact & `git diff` exemption, Python/TS/Markdown symbol slicing, tightened Hub smart-optimize defaults, parallel-turn dedup, and persistent `token_stats.json` (126 unit tests + 40 E2E checks).
+
 ## [0.9.6] - 2026-12-10
 
 ### Added
@@ -202,7 +216,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 - Initial public release of `local-agent-gateway-kit`: loopback Starlette/Uvicorn REST task gateway (`/v1/*`, `/jobs`), `session_sync.py` SQLite WAL handoff (`ACTIVE_SESSIONS.md`), `wt.py` worktree manager, `init.py` setup script, Windows/Linux CI, SVG architecture diagram, and English/Chinese READMEs.
 
-[Unreleased]: https://github.com/mingzi206-gh/GemBridge/compare/v0.9.6...HEAD
+[Unreleased]: https://github.com/mingzi206-gh/GemBridge/compare/v0.9.7...HEAD
+[0.9.7]: https://github.com/mingzi206-gh/GemBridge/compare/v0.9.6...v0.9.7
 [0.9.6]: https://github.com/mingzi206-gh/GemBridge/compare/v0.9.5...v0.9.6
 [0.9.5]: https://github.com/mingzi206-gh/GemBridge/compare/v0.9.4...v0.9.5
 [0.9.4]: https://github.com/mingzi206-gh/GemBridge/compare/v0.9.3...v0.9.4

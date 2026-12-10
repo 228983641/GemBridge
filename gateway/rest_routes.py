@@ -16,6 +16,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import socket
@@ -26,6 +27,11 @@ import time
 from typing import Any
 import urllib.error
 import urllib.request
+
+_AUTO_COMPACT_EXEMPT_SHELL_RE = re.compile(
+    r"^\s*(?:git\s+(?:(?:-C|-c)\s+\S+\s+)*(?:diff|show|log|blame|grep|status|ls-files)\b|rg\b)",
+    re.IGNORECASE,
+)
 
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -761,6 +767,36 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
         except Exception as e:
             return _error_json(ctx, 400, str(e))
 
+    def _read_symbol_slice_sync(
+        resolved: Path,
+        symbol_name: str,
+        *,
+        max_span: int,
+    ) -> tuple[bool, int, int, int, list[str], dict[str, Any]]:
+        """Read a symbol's exact line slice safely (binary-refused, size-bounded, 100% lossless)."""
+        st_size = resolved.stat().st_size
+        if st_size > ctx.max_outline_file_bytes:
+            return False, 413, 0, 0, [], {
+                "ok": False,
+                "error": f"File exceeds {ctx.max_outline_file_bytes // (1024 * 1024)} MiB symbol-read limit ({st_size} bytes)",
+            }
+        raw = resolved.read_bytes()
+        if b"\x00" in raw[:8192]:
+            return False, 400, 0, 0, [], {"ok": False, "error": "Binary file refused"}
+        text = raw.decode("utf-8", errors="replace")
+        res = code_tools.resolve_symbol_range(resolved, text, symbol_name)
+        if not res.get("ok"):
+            code = 409 if res.get("code") == "symbol_ambiguous" else 404
+            return False, code, 0, 0, [], res
+        sym = res["symbol"]
+        all_lines = text.splitlines()
+        total = len(all_lines)
+        s_ln = max(1, int(sym["start_line"]))
+        sym_end = min(total, max(s_ln, int(sym["end_line"])))
+        e_ln = min(sym_end, s_ln + max(1, max_span) - 1)
+        selected = all_lines[s_ln - 1 : e_ln]
+        return True, 200, total, s_ln, selected, {"end_line": e_ln, "symbol": sym, "full_file_chars": len(text)}
+
     async def handle_files_read_batch(request: Request) -> JSONResponse:
         ok, err = await _check_auth_async(ctx, request)
         if not ok:
@@ -791,23 +827,38 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
                         results.append({"ok": False, "path": raw_p, "error": f"batch line budget ({ctx.max_batch_read_total_lines}) exhausted"})
                         continue
                     try:
-                        start_line = max(1, int(it.get("start_line", 1)))
-                        req_end = int(it.get("end_line", start_line + 119))
                         item_line_numbers = bool(it.get("line_numbers", default_line_numbers))
                         cap_span = min(ctx.max_read_lines, remaining_lines)
-                        end_line = max(start_line, min(start_line + cap_span - 1, req_end))
+                        sym_q = str(it.get("symbol") or "").strip()
                         resolved, rel = resolve_workspace_path(ctx, raw_p, must_exist=True, reject_links=True)
                         if not resolved.is_file():
                             results.append({"ok": False, "path": rel, "error": "Not a file"})
                             continue
-                        st_size = resolved.stat().st_size
-                        if st_size > ctx.max_read_file_bytes:
-                            results.append({"ok": False, "path": rel, "error": f"File exceeds {ctx.max_read_file_bytes // (1024 * 1024)} MiB limit"})
-                            continue
-                        is_text, total, selected = _stream_read_file_slice(resolved, start_line, end_line)
-                        if not is_text:
-                            results.append({"ok": False, "path": rel, "error": "Binary file refused"})
-                            continue
+                        matched_symbol: dict[str, Any] | None = None
+                        sym_full_chars = 0
+                        if sym_q:
+                            ok_sym, _sc, total, start_line, selected, sym_info = _read_symbol_slice_sync(
+                                resolved, sym_q, max_span=cap_span
+                            )
+                            if not ok_sym:
+                                err_item = {"ok": False, "path": rel, **sym_info}
+                                results.append(err_item)
+                                continue
+                            end_line = int(sym_info["end_line"])
+                            matched_symbol = sym_info["symbol"]
+                            sym_full_chars = int(sym_info.get("full_file_chars") or 0)
+                        else:
+                            start_line = max(1, int(it.get("start_line", 1)))
+                            req_end = int(it.get("end_line", start_line + 119))
+                            end_line = max(start_line, min(start_line + cap_span - 1, req_end))
+                            st_size = resolved.stat().st_size
+                            if st_size > ctx.max_read_file_bytes:
+                                results.append({"ok": False, "path": rel, "error": f"File exceeds {ctx.max_read_file_bytes // (1024 * 1024)} MiB limit"})
+                                continue
+                            is_text, total, selected = _stream_read_file_slice(resolved, start_line, end_line)
+                            if not is_text:
+                                results.append({"ok": False, "path": rel, "error": "Binary file refused"})
+                                continue
                         actual_end = min(end_line, total)
                         has_more = total > actual_end
                         remaining_lines -= len(selected)
@@ -816,18 +867,22 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
                             if item_line_numbers
                             else selected
                         )
-                        results.append(
-                            {
-                                "ok": True,
-                                "path": rel,
-                                "total_lines": total,
-                                "start_line": start_line,
-                                "end_line": actual_end,
-                                "has_more": has_more,
-                                "next_start_line": (actual_end + 1) if has_more else None,
-                                "content": ctx.redact("\n".join(formatted_lines)),
-                            }
-                        )
+                        item_res: dict[str, Any] = {
+                            "ok": True,
+                            "path": rel,
+                            "total_lines": total,
+                            "start_line": start_line,
+                            "end_line": actual_end,
+                            "has_more": has_more,
+                            "next_start_line": (actual_end + 1) if has_more else None,
+                            "content": ctx.redact("\n".join(formatted_lines)),
+                        }
+                        if matched_symbol is not None:
+                            item_res["matched_symbol"] = matched_symbol
+                            sym_saved = max(0, sym_full_chars - len(item_res["content"]))
+                            if sym_saved > 0:
+                                item_res["symbol_saved_chars"] = sym_saved
+                        results.append(item_res)
                     except PermissionError as exc:
                         results.append({"ok": False, "path": raw_p, "error": ctx.redact(str(exc))})
                     except FileNotFoundError as exc:
@@ -1036,23 +1091,36 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
         ip = _client_ip(ctx, request)
         try:
             body = await _read_json_body(request, max_bytes=ctx.max_request_body_bytes)
-            start_line = max(1, int(body.get("start_line", 1)))
-            end_line = max(start_line, min(start_line + ctx.max_read_lines - 1, int(body.get("end_line", start_line + 199))))
+            symbol_q = str(body.get("symbol") or "").strip()
             line_numbers = bool(body.get("line_numbers", False))
             resolved, rel = resolve_workspace_path(ctx, str(body.get("path", "")), must_exist=True, reject_links=True)
             if not resolved.is_file():
                 return _error_json(ctx, 400, "Not a file")
-            st_size = resolved.stat().st_size
-            if st_size > ctx.max_read_file_bytes:
-                return _error_json(
-                    ctx,
-                    413,
-                    f"File exceeds {ctx.max_read_file_bytes // (1024 * 1024)} MiB read limit ({st_size} bytes)",
-                    hint="Use POST /v1/files/search or tool='rg' to inspect targeted lines in large files.",
+            matched_symbol: dict[str, Any] | None = None
+            sym_full_chars = 0
+            if symbol_q:
+                ok_sym, sym_sc, total, start_line, selected, sym_info = await asyncio.to_thread(
+                    _read_symbol_slice_sync, resolved, symbol_q, max_span=ctx.max_read_lines
                 )
-            is_text, total, selected = await asyncio.to_thread(_stream_read_file_slice, resolved, start_line, end_line)
-            if not is_text:
-                return _error_json(ctx, 400, "Binary file refused")
+                if not ok_sym:
+                    return JSONResponse(sym_info, status_code=sym_sc)
+                end_line = int(sym_info["end_line"])
+                matched_symbol = sym_info["symbol"]
+                sym_full_chars = int(sym_info.get("full_file_chars") or 0)
+            else:
+                start_line = max(1, int(body.get("start_line", 1)))
+                end_line = max(start_line, min(start_line + ctx.max_read_lines - 1, int(body.get("end_line", start_line + 199))))
+                st_size = resolved.stat().st_size
+                if st_size > ctx.max_read_file_bytes:
+                    return _error_json(
+                        ctx,
+                        413,
+                        f"File exceeds {ctx.max_read_file_bytes // (1024 * 1024)} MiB read limit ({st_size} bytes)",
+                        hint="Use POST /v1/files/search or tool='rg' to inspect targeted lines in large files.",
+                    )
+                is_text, total, selected = await asyncio.to_thread(_stream_read_file_slice, resolved, start_line, end_line)
+                if not is_text:
+                    return _error_json(ctx, 400, "Binary file refused")
             actual_end = min(end_line, total)
             has_more = total > actual_end
             next_start = (actual_end + 1) if has_more else None
@@ -1062,19 +1130,26 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
                 else selected
             )
             content = ctx.redact("\n".join(formatted_lines))
-            audit_event(ctx, ip, "POST", "/v1/files/read", 200, {"path": rel, "lines": f"{start_line}-{actual_end}"})
-            return JSONResponse(
-                {
-                    "ok": True,
-                    "path": rel,
-                    "total_lines": total,
-                    "start_line": start_line,
-                    "end_line": actual_end,
-                    "has_more": has_more,
-                    "next_start_line": next_start,
-                    "content": content,
-                }
-            )
+            audit_meta: dict[str, Any] = {"path": rel, "lines": f"{start_line}-{actual_end}"}
+            if matched_symbol is not None:
+                audit_meta["symbol"] = matched_symbol.get("name")
+            audit_event(ctx, ip, "POST", "/v1/files/read", 200, audit_meta)
+            resp_payload: dict[str, Any] = {
+                "ok": True,
+                "path": rel,
+                "total_lines": total,
+                "start_line": start_line,
+                "end_line": actual_end,
+                "has_more": has_more,
+                "next_start_line": next_start,
+                "content": content,
+            }
+            if matched_symbol is not None:
+                resp_payload["matched_symbol"] = matched_symbol
+                sym_saved = max(0, sym_full_chars - len(content))
+                if sym_saved > 0:
+                    resp_payload["symbol_saved_chars"] = sym_saved
+            return JSONResponse(resp_payload)
         except BodyTooLargeError as e:
             return _error_json(ctx, 413, str(e), hint=f"Keep request JSON body under {ctx.max_request_body_bytes // (1024 * 1024)} MiB.")
         except PermissionError as e:
@@ -2020,7 +2095,20 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
             elapsed = round(time.monotonic() - t0, 2)
             out_s, tr1 = _format_proc_output(ctx, out_b)
             err_s, tr2 = _format_proc_output(ctx, err_b)
-            compact_flag = _parse_bool_flag(body.get("compact"), False)
+            explicit_compact = "compact" in body and body.get("compact") is not None
+            raw_total_chars = len(out_s) + len(err_s)
+            auto_compacted = False
+            if explicit_compact:
+                compact_flag = _parse_bool_flag(body.get("compact"), False)
+            elif (
+                ctx.runtime.is_auto_compact_enabled()
+                and raw_total_chars > 8000
+                and not _AUTO_COMPACT_EXEMPT_SHELL_RE.match(command)
+            ):
+                compact_flag = True
+                auto_compacted = True
+            else:
+                compact_flag = False
             shell_resp: dict[str, Any] = {
                 "ok": rc == 0,
                 "cwd": rel_cwd,
@@ -2031,14 +2119,23 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
                 "stderr": err_s,
             }
             if compact_flag:
-                max_c = max(300, min(16000, int(body.get("max_compact_chars", MAX_COMPACT_OUTPUT_CHARS) or MAX_COMPACT_OUTPUT_CHARS)))
+                default_mc = 6000 if auto_compacted else MAX_COMPACT_OUTPUT_CHARS
+                max_c = max(300, min(16000, int(body.get("max_compact_chars", default_mc) or default_mc)))
                 comp = compact_command_output(out_s, err_s, tool="shell", exit_code=rc, max_chars=max_c)
-                shell_resp["stdout"] = comp["summary"]
+                summary_text = comp["summary"]
+                if auto_compacted and comp["compacted"]:
+                    summary_text = (
+                        f"{summary_text}\n[auto-compacted: {comp['original_chars']} -> {comp['compacted_chars']} chars; "
+                        "rerun with compact=false for full output]"
+                    )
+                shell_resp["stdout"] = summary_text
                 shell_resp["stderr"] = ""
                 shell_resp["compacted"] = comp["compacted"]
                 shell_resp["framework"] = comp["framework"]
                 shell_resp["saved_pct"] = comp["saved_pct"]
                 shell_resp["original_chars"] = comp["original_chars"]
+                if auto_compacted:
+                    shell_resp["auto_compacted"] = True
             sanitized_cmd = _sanitize_args_for_audit(ctx, [command])
             audit_event(
                 ctx,
@@ -2202,7 +2299,31 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
             if tool == "rg" and out_s:
                 out_s = filter_rg_sensitive_output(ctx, effective_cwd, out_s)
             err_s, tr2 = _format_proc_output(ctx, err_b)
-            compact_flag = _parse_bool_flag(body.get("compact"), False)
+            _EXEMPT_GIT_SUBS = frozenset({"diff", "show", "log", "blame", "grep", "status", "ls-files"})
+            _git_sub = ""
+            if tool == "git":
+                i_g = 0
+                while i_g < len(args):
+                    tok_g = str(args[i_g]).strip()
+                    if tok_g in ("-C", "-c") and i_g + 1 < len(args):
+                        i_g += 2
+                        continue
+                    if tok_g.startswith("-"):
+                        i_g += 1
+                        continue
+                    _git_sub = tok_g.lower()
+                    break
+            exempt_exec = (tool == "rg") or (tool == "git" and _git_sub in _EXEMPT_GIT_SUBS)
+            explicit_compact = "compact" in body and body.get("compact") is not None
+            raw_total_chars = len(out_s) + len(err_s)
+            auto_compacted = False
+            if explicit_compact:
+                compact_flag = _parse_bool_flag(body.get("compact"), False)
+            elif (not exempt_exec) and ctx.runtime.is_auto_compact_enabled() and raw_total_chars > 8000:
+                compact_flag = True
+                auto_compacted = True
+            else:
+                compact_flag = False
             exec_resp: dict[str, Any] = {
                 "ok": rc == 0,
                 "tool": tool,
@@ -2214,14 +2335,23 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
                 "stderr": err_s,
             }
             if compact_flag:
-                max_c = max(300, min(16000, int(body.get("max_compact_chars", MAX_COMPACT_OUTPUT_CHARS) or MAX_COMPACT_OUTPUT_CHARS)))
+                default_mc = 6000 if auto_compacted else MAX_COMPACT_OUTPUT_CHARS
+                max_c = max(300, min(16000, int(body.get("max_compact_chars", default_mc) or default_mc)))
                 comp = compact_command_output(out_s, err_s, tool=tool, exit_code=rc, max_chars=max_c)
-                exec_resp["stdout"] = comp["summary"]
+                summary_text = comp["summary"]
+                if auto_compacted and comp["compacted"]:
+                    summary_text = (
+                        f"{summary_text}\n[auto-compacted: {comp['original_chars']} -> {comp['compacted_chars']} chars; "
+                        "rerun with compact=false for full output]"
+                    )
+                exec_resp["stdout"] = summary_text
                 exec_resp["stderr"] = ""
                 exec_resp["compacted"] = comp["compacted"]
                 exec_resp["framework"] = comp["framework"]
                 exec_resp["saved_pct"] = comp["saved_pct"]
                 exec_resp["original_chars"] = comp["original_chars"]
+                if auto_compacted:
+                    exec_resp["auto_compacted"] = True
             audit_event(
                 ctx,
                 ip,

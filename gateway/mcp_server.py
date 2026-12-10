@@ -81,7 +81,7 @@ SUPPORTED_MCP_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"
 DEFAULT_MCP_VERSION = SUPPORTED_MCP_VERSIONS[0]
 MCP_SERVER_NAME = "gembridge"
 log = logging.getLogger("gembridge.mcp")
-MCP_SERVER_VERSION = str(_PKG_VERSION or "0.9.6")
+MCP_SERVER_VERSION = str(_PKG_VERSION or "0.9.7")
 
 SSE_MAX_GLOBAL_STREAMS = 64
 SSE_MAX_SESSION_STREAMS = 8
@@ -259,7 +259,7 @@ class _ManagedSSEResponse(StreamingResponse):
 MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "workspace_spec",
-        "description": "Return workspace root, OS/shell dialect, active search engine ('rg' or built-in 'python'), allowlisted tools, and size/timeout limits. Pass include=['tree','git','runtime','ports','hub','memory'] for 1-shot cold-start orientation.",
+        "description": "Return workspace root, OS/shell dialect, search engine, tools, and limits; pass include for 1-shot orientation.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -267,18 +267,10 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "type": "array",
                     "maxItems": 6,
                     "items": {"type": "string", "enum": ["tree", "git", "runtime", "ports", "hub", "memory"]},
-                    "description": "Optional extra orientation sections gathered concurrently (bounded 1.5s/section): 'tree' (BFS shallow listing; depth 1 on broad drive roots, depth 2 on project roots), 'git' (branch/status/commits), 'runtime' (active procs, recent jobs & desktop CLIs), 'ports' (safe loopback dev listeners excluding gateway port), 'hub' (enabled bridged MCP servers), 'memory' (pinned rules, recent memory index & active collab board/leases summary).",
+                    "description": "Concurrent sections: tree, git, runtime, ports, hub, memory.",
                 },
-                "tree_max_entries": {
-                    "type": "integer",
-                    "minimum": 10,
-                    "maximum": 120,
-                    "description": "Optional max entries for the 'tree' section (default 60, range 10..120).",
-                },
-                "project": {
-                    "type": "string",
-                    "description": "Optional project name/scope for the 'memory' section (defaults to workspace folder name on project roots; pass explicitly on broad drive roots).",
-                },
+                "tree_max_entries": {"type": "integer", "minimum": 10, "maximum": 120},
+                "project": {"type": "string", "description": "Scope name for memory section."},
             },
             "additionalProperties": False,
         },
@@ -286,12 +278,12 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "files_list",
-        "description": "List directories and files inside the jailed workspace or an @mount alias. Excludes git internals, secrets, caches, and heavy build directories.",
+        "description": "List files and directories inside workspace or @mount (skips git internals, secrets, caches, build dirs).",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "Relative directory path inside workspace or '@mount/...' (default '.').", "default": "."},
-                "depth": {"type": "integer", "minimum": 1, "maximum": 4, "description": "Traversal depth 1..4 (default 2).", "default": 2},
+                "path": {"type": "string", "default": "."},
+                "depth": {"type": "integer", "minimum": 1, "maximum": 4, "default": 2},
             },
             "additionalProperties": False,
         },
@@ -299,12 +291,12 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "files_glob",
-        "description": "Recursively match file paths by glob pattern inside the workspace or an @mount alias. Supports patterns like '**/*.py' or 'src/**/*.{ts,tsx}' while skipping git internals, secrets, and heavy build dirs.",
+        "description": "Recursively match workspace or @mount paths by glob pattern while skipping git internals, secrets, and build dirs.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "pattern": {"type": "string", "description": "Glob pattern such as '**/*.py' or 'src/**/*.{ts,tsx}'."},
-                "path": {"type": "string", "description": "Base directory inside workspace or '@mount' (default '.').", "default": "."},
+                "pattern": {"type": "string", "description": "Glob e.g. '**/*.py' or 'src/**/*.{ts,tsx}'."},
+                "path": {"type": "string", "default": "."},
                 "max_results": {"type": "integer", "minimum": 1, "maximum": 500, "default": 200},
             },
             "required": ["pattern"],
@@ -314,28 +306,17 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "files_search",
-        "description": "Search workspace text files by regular expression with ripgrep or built-in Python fallback. Supports case_sensitive, output_mode ('content', 'files_with_matches', 'count'), and context_lines (0..3); prefer files_search_batch for multiple queries.",
+        "description": "Search workspace text files by regex (rg or Python fallback); prefer files_search_batch for multiple queries.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "pattern": {"type": "string", "description": "Regular expression pattern to search for (leading/trailing spaces preserved)."},
-                "path": {"type": "string", "description": "Relative directory or file inside workspace or '@mount/...' (default '.').", "default": "."},
-                "glob": {"type": "string", "description": "Optional filename/path glob filter (e.g. '*.py', 'src/**/*.{ts,tsx}').", "default": ""},
+                "pattern": {"type": "string", "description": "Regex pattern."},
+                "path": {"type": "string", "default": "."},
+                "glob": {"type": "string", "default": ""},
                 "max_results": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50},
-                "case_sensitive": {"type": "boolean", "default": True, "description": "Set false for case-insensitive regex matching (default true)."},
-                "output_mode": {
-                    "type": "string",
-                    "enum": ["content", "files_with_matches", "count"],
-                    "default": "content",
-                    "description": "Result format: 'content' (matching lines), 'files_with_matches' (matching file paths only), or 'count' (match count per file).",
-                },
-                "context_lines": {
-                    "type": "integer",
-                    "minimum": 0,
-                    "maximum": 3,
-                    "default": 0,
-                    "description": "Optional surrounding context lines (0..3) when output_mode='content'.",
-                },
+                "case_sensitive": {"type": "boolean", "default": True},
+                "output_mode": {"type": "string", "enum": ["content", "files_with_matches", "count"], "default": "content"},
+                "context_lines": {"type": "integer", "minimum": 0, "maximum": 3, "default": 0},
             },
             "required": ["pattern"],
             "additionalProperties": False,
@@ -344,7 +325,7 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "files_search_batch",
-        "description": "Run 1 to 8 concurrent workspace search, glob, or outline queries in one MCP roundtrip. Provides per-item error isolation, secret redaction, and a shared output budget.",
+        "description": "Run 1 to 8 concurrent workspace search, glob, or outline queries in one MCP roundtrip with shared budget.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -352,52 +333,23 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "type": "array",
                     "minItems": 1,
                     "maxItems": 8,
-                    "description": "Ordered batch of 1..8 search, glob, or outline queries executed concurrently.",
                     "items": {
                         "type": "object",
                         "properties": {
-                            "type": {
-                                "type": "string",
-                                "enum": ["search", "glob", "outline"],
-                                "default": "search",
-                                "description": "Query kind: 'search' (regex content search), 'glob' (filename glob), or 'outline' (symbol outline of a file).",
-                            },
-                            "pattern": {"type": "string", "description": "Regex or glob pattern (required for type='search' or 'glob')."},
-                            "path": {"type": "string", "default": ".", "description": "Relative directory or file inside workspace or '@mount/...' (default '.')."},
-                            "glob": {"type": "string", "default": "", "description": "Optional filename/path glob filter for type='search'."},
+                            "type": {"type": "string", "enum": ["search", "glob", "outline"], "default": "search"},
+                            "pattern": {"type": "string"},
+                            "path": {"type": "string", "default": "."},
+                            "glob": {"type": "string", "default": ""},
                             "max_results": {"type": "integer", "minimum": 1, "maximum": 200, "default": 30},
-                            "max_symbols": {
-                                "type": "integer",
-                                "minimum": 1,
-                                "maximum": 500,
-                                "default": 200,
-                                "description": "Optional max symbols for type='outline'.",
-                            },
-                            "case_sensitive": {"type": "boolean", "description": "Optional case-sensitivity toggle for type='search'."},
-                            "output_mode": {
-                                "type": "string",
-                                "enum": ["content", "files_with_matches", "count"],
-                                "default": "content",
-                                "description": "Result format for type='search'.",
-                            },
-                            "context_lines": {
-                                "type": "integer",
-                                "minimum": 0,
-                                "maximum": 3,
-                                "default": 0,
-                                "description": "Optional surrounding context lines (0..3) for type='search' with output_mode='content'.",
-                            },
+                            "max_symbols": {"type": "integer", "minimum": 1, "maximum": 500, "default": 200},
+                            "case_sensitive": {"type": "boolean"},
+                            "output_mode": {"type": "string", "enum": ["content", "files_with_matches", "count"], "default": "content"},
+                            "context_lines": {"type": "integer", "minimum": 0, "maximum": 3, "default": 0},
                         },
                         "additionalProperties": False,
                     },
                 },
-                "max_total_chars": {
-                    "type": "integer",
-                    "minimum": 2000,
-                    "maximum": 120000,
-                    "default": 60000,
-                    "description": "Shared maximum character budget across all query results in the batch.",
-                },
+                "max_total_chars": {"type": "integer", "minimum": 2000, "maximum": 120000, "default": 60000},
             },
             "required": ["queries"],
             "additionalProperties": False,
@@ -406,11 +358,11 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "files_outline",
-        "description": "Extract classes, functions, methods, headings, or top-level keys with exact line numbers from a workspace file (Python AST + TS/JS/Go/Rust/Markdown/JSON/YAML). Use before files_read on large files to save roundtrips.",
+        "description": "Extract classes, functions, methods, headings, or keys with exact line numbers before reading large files.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "Relative file path inside workspace or '@mount/...'."},
+                "path": {"type": "string"},
                 "max_symbols": {"type": "integer", "minimum": 1, "maximum": 500, "default": 200},
             },
             "required": ["path"],
@@ -420,14 +372,15 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "files_read",
-        "description": "Read a line slice of a text file inside the workspace (up to 800 lines/call, with pagination cursors, optional line_numbers prefixing, and secret redaction).",
+        "description": "Read a text line slice or exact symbol inside workspace or @mount (up to 800 lines/call; paginated, lossless, redacted).",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "Relative file path inside workspace or '@mount/...'."},
+                "path": {"type": "string"},
+                "symbol": {"type": "string", "description": "Optional class/function/heading name."},
                 "start_line": {"type": "integer", "minimum": 1, "default": 1},
                 "end_line": {"type": "integer", "minimum": 1, "default": 200},
-                "line_numbers": {"type": "boolean", "default": False, "description": "Set true to prefix each returned line with 'L<n>: '."},
+                "line_numbers": {"type": "boolean", "default": False, "description": "Prefix lines with 'L<n>: '."},
             },
             "required": ["path"],
             "additionalProperties": False,
@@ -436,7 +389,7 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "files_read_batch",
-        "description": "Read up to 10 workspace file slices in a single MCP roundtrip (total 2000 lines budget, per-item error isolation, optional line_numbers, & secret redaction). Prefer this when inspecting multiple files.",
+        "description": "Read up to 10 workspace file slices or symbols in one roundtrip (2000 lines total budget, lossless, secret-redacted).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -447,16 +400,17 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "items": {
                         "type": "object",
                         "properties": {
-                            "path": {"type": "string", "description": "Relative file path inside workspace or '@mount/...'."},
+                            "path": {"type": "string"},
+                            "symbol": {"type": "string"},
                             "start_line": {"type": "integer", "minimum": 1, "default": 1},
                             "end_line": {"type": "integer", "minimum": 1, "default": 120},
-                            "line_numbers": {"type": "boolean", "description": "Optional per-item override to prefix lines with 'L<n>: '."},
+                            "line_numbers": {"type": "boolean"},
                         },
                         "required": ["path"],
                         "additionalProperties": False,
                     },
                 },
-                "line_numbers": {"type": "boolean", "default": False, "description": "Set true to prefix returned lines with 'L<n>: ' across batch items."},
+                "line_numbers": {"type": "boolean", "default": False},
             },
             "required": ["items"],
             "additionalProperties": False,
@@ -465,14 +419,14 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "files_read_image",
-        "description": "Read a PNG, JPEG, WebP, or GIF image inside the workspace or @mount (<=4 MiB, magic-byte verified) and return it as native multimodal MCP image content plus pixel dimensions. Supports optional local offline OS OCR (`ocr=true`, zero API key) and opt-in server-side vision description (`question` / `describe`) when configured in /ui for text-only MCP hosts such as Gemini Web.",
+        "description": "Read a workspace or @mount image (PNG/JPEG/WebP/GIF, <=4 MiB) as MCP image content plus dimensions; supports ocr=true and /ui vision fallback.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "Relative image file path inside workspace or '@mount/...' (.png, .jpg, .jpeg, .webp, .gif)."},
-                "question": {"type": "string", "description": "Optional specific visual question for the configured server-side vision fallback backend (e.g. 'Read the error dialog and describe button layout')."},
-                "describe": {"type": "boolean", "description": "Optional override to force (true) or skip (false) the configured server-side vision fallback backend."},
-                "ocr": {"type": "boolean", "default": False, "description": "Set true to extract visible text locally using built-in offline OS OCR (Windows.Media.Ocr / macOS Vision / tesseract) with zero API key."},
+                "path": {"type": "string"},
+                "question": {"type": "string", "description": "Question for configured vision fallback."},
+                "describe": {"type": "boolean", "description": "Force/skip configured vision fallback."},
+                "ocr": {"type": "boolean", "default": False, "description": "Run local offline OS OCR (zero API key)."},
             },
             "required": ["path"],
             "additionalProperties": False,
@@ -481,20 +435,19 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "files_patch",
-        "description": "Apply exact surgical text replacements to one existing file (`path` + `edits`) or atomically across multiple files (`files: [{path, edits}]`, up to 20 files with rollback on mid-commit failure) inside the workspace (up to 4 MiB/file, EOL/BOM preserved). Optionally run an inline `verify` check (e.g. `verify='pytest tests/test_foo.py -q'` or `{tool, args}`) in the same roundtrip with compacted output and optional `rollback_on_fail=true`. Prefer this over files_write for existing files.",
+        "description": "Apply exact surgical edits to one file (path+edits) or atomically across up to 20 files (files), with optional inline verify and rollback_on_fail.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "Relative file path inside workspace or '@mount/...' (single-file mode)."},
+                "path": {"type": "string", "description": "Single-file relative or '@mount/...' path."},
                 "edits": {
                     "type": "array",
                     "minItems": 1,
-                    "description": "Ordered exact text replacements for single-file mode.",
                     "items": {
                         "type": "object",
                         "properties": {
-                            "target": {"type": "string", "description": "Exact existing text to replace."},
-                            "replacement": {"type": "string", "description": "Replacement text."},
+                            "target": {"type": "string"},
+                            "replacement": {"type": "string"},
                             "replace_all": {"type": "boolean", "default": False},
                         },
                         "required": ["target", "replacement"],
@@ -505,19 +458,19 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "type": "array",
                     "minItems": 1,
                     "maxItems": 20,
-                    "description": "Multi-file atomic patch batch (up to 20 files): validates all edits in memory before writing and rolls back on mid-commit failure.",
+                    "description": "Multi-file atomic batch (up to 20 files).",
                     "items": {
                         "type": "object",
                         "properties": {
-                            "path": {"type": "string", "description": "Relative file path inside workspace or '@mount/...'."},
+                            "path": {"type": "string"},
                             "edits": {
                                 "type": "array",
                                 "minItems": 1,
                                 "items": {
                                     "type": "object",
                                     "properties": {
-                                        "target": {"type": "string", "description": "Exact existing text to replace."},
-                                        "replacement": {"type": "string", "description": "Replacement text."},
+                                        "target": {"type": "string"},
+                                        "replacement": {"type": "string"},
                                         "replace_all": {"type": "boolean", "default": False},
                                     },
                                     "required": ["target", "replacement"],
@@ -529,14 +482,12 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                         "additionalProperties": False,
                     },
                 },
-                "verify": {
-                    "description": "Optional post-patch verification check executed in the same call: either a command string (e.g. 'pytest tests/test_x.py -q') or structured object {'tool': 'pytest', 'args': ['-q'], 'cwd': '.'}. Pre-validated before writing files.",
-                },
-                "verify_cwd": {"type": "string", "default": ".", "description": "Working directory inside workspace for inline verify (default '.')."},
-                "verify_timeout_sec": {"type": "integer", "minimum": 1, "maximum": 30, "default": 20, "description": "Timeout in seconds for inline verify (1..30)."},
-                "rollback_on_fail": {"type": "boolean", "default": False, "description": "When true, automatically restore the pre-patch checkpoint if inline verify exits non-zero or times out."},
-                "compact": {"type": "boolean", "default": True, "description": "Compact inline verify test/build output into a high-signal summary (default true)."},
-                "max_verify_chars": {"type": "integer", "minimum": 300, "maximum": 16000, "default": 4000, "description": "Max characters for compacted inline verify output (300..16000)."},
+                "verify": {"description": "Post-patch check: command string (e.g. 'pytest -q') or {tool, args, cwd}."},
+                "verify_cwd": {"type": "string", "default": "."},
+                "verify_timeout_sec": {"type": "integer", "minimum": 1, "maximum": 30, "default": 20},
+                "rollback_on_fail": {"type": "boolean", "default": False, "description": "Auto-restore pre-patch checkpoint if verify fails."},
+                "compact": {"type": "boolean", "default": True},
+                "max_verify_chars": {"type": "integer", "minimum": 300, "maximum": 16000, "default": 4000},
             },
             "additionalProperties": False,
         },
@@ -544,12 +495,12 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "files_write",
-        "description": "Create or overwrite a text file inside the workspace (up to 2 MiB; set overwrite=true to replace an existing file).",
+        "description": "Create or overwrite a UTF-8 text file inside workspace (<=2 MiB; set overwrite=true to replace existing).",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "Relative file path inside workspace."},
-                "content": {"type": "string", "description": "Full UTF-8 file content."},
+                "path": {"type": "string"},
+                "content": {"type": "string"},
                 "overwrite": {"type": "boolean", "default": False},
             },
             "required": ["path", "content"],
@@ -559,13 +510,13 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "files_move",
-        "description": "Rename or move a file or directory strictly inside the workspace (both src and dst are jailed; refuses overwriting directories or protected files).",
+        "description": "Move or rename a file or directory inside workspace (jailed src/dst; refuses overwriting dirs or protected files).",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "src": {"type": "string", "description": "Existing relative source path inside workspace."},
-                "dst": {"type": "string", "description": "Destination relative path inside workspace."},
-                "overwrite": {"type": "boolean", "default": False, "description": "Set true to overwrite an existing regular file at dst."},
+                "src": {"type": "string"},
+                "dst": {"type": "string"},
+                "overwrite": {"type": "boolean", "default": False},
             },
             "required": ["src", "dst"],
             "additionalProperties": False,
@@ -574,13 +525,13 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "files_delete",
-        "description": "Delete a regular file, an empty directory (allow_empty_dir=true), or recursively delete a non-empty subdirectory (recursive=true, auto-checkpointed) strictly inside the workspace. Workspace root and protected/sensitive files remain blocked.",
+        "description": "Delete a file, empty dir (allow_empty_dir=true), or directory tree (recursive=true, auto-checkpointed) inside workspace.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "Relative file or directory path inside workspace or '@mount/...'."},
-                "allow_empty_dir": {"type": "boolean", "default": False, "description": "Set true to remove an empty directory."},
-                "recursive": {"type": "boolean", "default": False, "description": "Set true to recursively remove a non-empty directory inside the workspace (auto-checkpointed)."},
+                "path": {"type": "string"},
+                "allow_empty_dir": {"type": "boolean", "default": False},
+                "recursive": {"type": "boolean", "default": False},
             },
             "required": ["path"],
             "additionalProperties": False,
@@ -589,15 +540,15 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "local_http_check",
-        "description": "Probe a local loopback HTTP dev server on localhost (ports 1024 to 65535). Blocks gateway and protected browser/proxy control ports, disables redirects, and redacts sensitive output.",
+        "description": "Probe a localhost HTTP dev server (ports 1024..65535); blocks control ports, disables redirects, redacts secrets.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "port": {"type": "integer", "minimum": 1024, "maximum": 65535, "description": "Local loopback port (e.g. 3000, 5173, 8000)."},
-                "path": {"type": "string", "default": "/", "description": "Request path starting with '/' (e.g. '/health' or '/api/status')."},
+                "port": {"type": "integer", "minimum": 1024, "maximum": 65535},
+                "path": {"type": "string", "default": "/"},
                 "method": {"type": "string", "enum": ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"], "default": "GET"},
                 "headers": {"type": "object", "additionalProperties": {"type": "string"}},
-                "body": {"description": "Optional request payload for POST/PUT/PATCH/DELETE (JSON object/array or string, <=64 KiB)."},
+                "body": {"description": "JSON or string body (<=64 KiB)."},
                 "timeout_sec": {"type": "integer", "minimum": 1, "maximum": 15, "default": 5},
             },
             "required": ["port"],
@@ -607,7 +558,7 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "exec_tool",
-        "description": "Run a short synchronous allowlisted tool inside the workspace (<=30s): git (safe subcommands; guarded non-force 'git push' allowed in Power mode only, blocking force/delete/mirror on protected branches), rg, pytest, python_check, npm_test, bun_test, go_test, cargo_check, session_sync, or wt. Use job_submit for commands >15s.",
+        "description": "Run a short allowlisted tool (<=30s): git (guarded push in Power mode), rg, pytest, python_check, npm_test, bun_test, go_test, cargo_check, session_sync, wt; use job_submit for >15s.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -618,7 +569,7 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "args": {"type": "array", "items": {"type": "string"}, "default": []},
                 "cwd": {"type": "string", "default": "."},
                 "timeout_sec": {"type": "integer", "minimum": 1, "maximum": 30, "default": 20},
-                "compact": {"type": "boolean", "default": False, "description": "When true, distill verbose test/build output into a high-signal failure/pass summary to save context tokens."},
+                "compact": {"type": "boolean", "default": False, "description": "Compact verbose test/build output."},
                 "max_compact_chars": {"type": "integer", "minimum": 300, "maximum": 16000, "default": 4000},
             },
             "required": ["tool"],
@@ -628,7 +579,7 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "job_submit",
-        "description": "Submit a long-running allowlisted build/test command asynchronously (<=600s) so MCP calls never time out. Pass wait_sec=25 (0..25) to get the result in one call if it finishes quickly, then poll with job_status(job_id, wait_sec=25) instead of sleeping in shell_exec.",
+        "description": "Submit a long-running allowlisted command asynchronously (<=600s); pass wait_sec=25 (0..25) to long-poll instead of sleeping.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -639,8 +590,8 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "args": {"type": "array", "items": {"type": "string"}, "default": []},
                 "cwd": {"type": "string", "default": "."},
                 "timeout_sec": {"type": "integer", "minimum": 1, "maximum": 600, "default": 300},
-                "wait_sec": {"type": "number", "minimum": 0, "maximum": 25, "default": 0, "description": "Optional initial long-poll wait in seconds (0..25). Wakes immediately on job completion."},
-                "compact": {"type": "boolean", "default": False, "description": "When true and the job completes during wait_sec, distill verbose test/build logs into a compact high-signal summary."},
+                "wait_sec": {"type": "number", "minimum": 0, "maximum": 25, "default": 0},
+                "compact": {"type": "boolean", "default": False},
                 "max_compact_chars": {"type": "integer", "minimum": 300, "maximum": 16000, "default": 4000},
             },
             "required": ["tool"],
@@ -650,16 +601,16 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "job_status",
-        "description": "Poll live streaming status and redacted stdout/stderr of an asynchronous background job. Set wait_sec (up to 25 with SSE progress, clamped to 15 on non-streaming JSON-RPC) to long-poll and wake immediately when the job finishes instead of sleeping in shell_exec; pass stdout_offset/stderr_offset for incremental delta logs or compact=true on completed test runs.",
+        "description": "Poll live status and redacted output of an async job (wait_sec up to 25 with SSE, clamped to 15 on non-streaming POST /mcp); supports offset deltas and compact=true.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "job_id": {"type": "string", "description": "Job ID returned by job_submit."},
-                "tail_chars": {"type": "integer", "minimum": 100, "maximum": 32000, "description": "Optional trailing character window for live logs."},
-                "wait_sec": {"type": "number", "minimum": 0, "maximum": 25, "default": 0, "description": "Optional long-poll wait in seconds (0..25; clamped to 15 on non-streaming POST /mcp). Wakes immediately as soon as the job reaches a terminal state."},
-                "stdout_offset": {"type": "integer", "minimum": 0, "description": "Optional character offset to fetch only new stdout delta since the previous poll."},
-                "stderr_offset": {"type": "integer", "minimum": 0, "description": "Optional character offset to fetch only new stderr delta since the previous poll."},
-                "compact": {"type": "boolean", "default": False, "description": "When true on a finished job (without offsets), return a compacted high-signal summary of test/build logs."},
+                "job_id": {"type": "string"},
+                "tail_chars": {"type": "integer", "minimum": 100, "maximum": 32000},
+                "wait_sec": {"type": "number", "minimum": 0, "maximum": 25, "default": 0},
+                "stdout_offset": {"type": "integer", "minimum": 0},
+                "stderr_offset": {"type": "integer", "minimum": 0},
+                "compact": {"type": "boolean", "default": False},
                 "max_compact_chars": {"type": "integer", "minimum": 300, "maximum": 16000, "default": 4000},
             },
             "required": ["job_id"],
@@ -669,7 +620,7 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "job_list",
-        "description": "List recent asynchronous jobs.",
+        "description": "List recent asynchronous background jobs in this gateway.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -681,11 +632,11 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "job_cancel",
-        "description": "Cancel a queued or running asynchronous job.",
+        "description": "Cancel a queued or running asynchronous background job.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "job_id": {"type": "string", "description": "Job ID to cancel."},
+                "job_id": {"type": "string"},
             },
             "required": ["job_id"],
             "additionalProperties": False,
@@ -694,26 +645,13 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "checkpoints_manage",
-        "description": "List, inspect diffs, or atomically restore automatic pre-mutation file checkpoints created before files_patch, files_write, files_move, or files_delete.",
+        "description": "List, inspect diffs, or atomically restore automatic pre-mutation file checkpoints.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": ["list", "diff", "restore"],
-                    "description": "list: list recent checkpoints; diff: inspect unified diff for cp_id; restore: atomically roll back files captured in cp_id.",
-                },
-                "cp_id": {
-                    "type": "string",
-                    "description": "Checkpoint ID (required for action='diff' or 'restore').",
-                },
-                "limit": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": 100,
-                    "default": 20,
-                    "description": "Maximum number of checkpoints to return for action='list' (default 20).",
-                },
+                "action": {"type": "string", "enum": ["list", "diff", "restore"]},
+                "cp_id": {"type": "string", "description": "Required for diff/restore."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20},
             },
             "required": ["action"],
             "additionalProperties": False,
@@ -722,54 +660,31 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "memory_manage",
-        "description": "Search, fetch, save, delete, or inspect stats of persistent local memory across sessions and clients ('global' or 'project:<name>' scope). Save only durable, user-approved project rules, architecture decisions, or pitfalls (never casual chat or raw secrets). Human-pinned rules are read-only for agents.",
+        "description": "Manage persistent local memory across sessions ('global' or 'project:<name>'); save only approved rules, decisions, or pitfalls (never secrets; pinned rules are read-only).",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": ["search", "get", "save", "delete", "stats"],
-                    "description": "search: query compact memory index; get: fetch full content by ids; save: create/update/supersede entry; delete: archive/remove agent entry; stats: counts & scopes.",
-                },
-                "query": {"type": "string", "description": "Search query text (for action='search')."},
-                "ids": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "minItems": 1,
-                    "maxItems": 20,
-                    "description": "Memory IDs to fetch full content for (for action='get').",
-                },
-                "id": {"type": "string", "description": "Memory ID (optional update target for action='save'; required for action='delete')."},
-                "title": {"type": "string", "description": "Short memory title (required for action='save')."},
-                "content": {"type": "string", "description": "Full memory content (required for action='save'; must not contain raw secrets)."},
-                "summary": {"type": "string", "description": "Optional compact 1-line summary (for action='save')."},
-                "scope": {"type": "string", "description": "Memory scope: 'global' or 'project:<name>'."},
-                "kind": {
-                    "type": "string",
-                    "enum": ["rule", "preference", "decision", "fact", "pitfall"],
-                    "description": "Entry classification.",
-                },
-                "tags": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "Optional list of short tags (for action='save').",
-                },
-                "tag": {"type": "string", "description": "Optional tag filter (for action='search')."},
-                "author": {"type": "string", "description": "Optional author filter (for action='search' only)."},
-                "pinned": {"type": "boolean", "description": "Filter pinned entries only (for action='search')."},
-                "since_seq": {"type": "integer", "minimum": 0, "description": "Return entries with seq > since_seq (for action='search')."},
-                "status": {
-                    "type": "string",
-                    "enum": ["active", "archived", "superseded", "all"],
-                    "default": "active",
-                    "description": "Status filter (for action='search').",
-                },
-                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20, "description": "Max items returned (for action='search')."},
-                "include_content": {"type": "boolean", "default": False, "description": "Include full content in search results (default false returns compact summaries)."},
-                "max_total_chars": {"type": "integer", "minimum": 500, "maximum": 64000, "default": 16000, "description": "Character cap for action='get'."},
-                "supersede_id": {"type": "string", "description": "Optional existing agent memory ID to supersede (for action='save')."},
-                "ttl_hours": {"type": "number", "minimum": 0.1, "maximum": 8760, "description": "Optional expiry TTL in hours (for action='save')."},
-                "hard": {"type": "boolean", "default": False, "description": "Hard delete instead of archive (for action='delete')."},
+                "action": {"type": "string", "enum": ["search", "get", "save", "delete", "stats"]},
+                "query": {"type": "string"},
+                "ids": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 20},
+                "id": {"type": "string"},
+                "title": {"type": "string"},
+                "content": {"type": "string"},
+                "summary": {"type": "string"},
+                "scope": {"type": "string", "description": "'global' or 'project:<name>'."},
+                "kind": {"type": "string", "enum": ["rule", "preference", "decision", "fact", "pitfall"]},
+                "tags": {"type": "array", "items": {"type": "string"}},
+                "tag": {"type": "string"},
+                "author": {"type": "string"},
+                "pinned": {"type": "boolean"},
+                "since_seq": {"type": "integer", "minimum": 0},
+                "status": {"type": "string", "enum": ["active", "archived", "superseded", "all"], "default": "active"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20},
+                "include_content": {"type": "boolean", "default": False},
+                "max_total_chars": {"type": "integer", "minimum": 500, "maximum": 64000, "default": 16000},
+                "supersede_id": {"type": "string"},
+                "ttl_hours": {"type": "number", "minimum": 0.1, "maximum": 8760},
+                "hard": {"type": "boolean", "default": False},
             },
             "required": ["action"],
             "additionalProperties": False,
@@ -778,52 +693,39 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "collab_board",
-        "description": "Multi-client / multi-agent coordination board and advisory file leases: read or post handoffs/findings/questions/claims, resume a thread with recent checkpoints and pinned rules, list threads, list the oldest-first blocker inbox, and claim/release advisory file leases. Optional structured gate: kind='blocked'/'done' posts may carry a validated 'structured' object (mandatory when require_structured=true). Stay quiet during routine solo work; post a concise handoff or finding before handing off between clients/sessions or after multi-agent reviews.",
+        "description": "Multi-client/multi-agent collab board and advisory file leases (read, post, resume, threads, blockers, claim/release leases); optional structured gate via require_structured=true.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
                     "enum": ["read", "post", "resume", "threads", "blockers", "claim_lease", "release_lease", "leases"],
-                    "description": "read: list board posts; post: publish update; resume: get latest handoff + directives + recent posts + leases + checkpoints + pinned rules; threads: list active threads; blockers: oldest-first inbox of unresolved kind='blocked' posts; claim_lease/release_lease/leases: manage advisory file locks.",
                 },
-                "body": {"type": "string", "description": "Message body (required for action='post')."},
-                "scope": {"type": "string", "description": "Scope filter or target ('global' or 'project:<name>')."},
-                "thread_id": {"type": "string", "description": "Thread identifier (default 'default' for post)."},
-                "kind": {
-                    "type": "string",
-                    "enum": ["handoff", "finding", "question", "directive", "claim", "done", "blocked"],
-                    "description": "Post kind ('directive' is reserved for local /ui human overseer on post).",
-                },
-                "to_author": {"type": "string", "description": "Optional target peer alias (for action='post')."},
-                "refs": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "Optional list of file/commit/checkpoint references (for action='post').",
-                },
-                "worktree_path": {"type": "string", "description": "Optional worktree path metadata (for post or claim_lease)."},
-                "branch": {"type": "string", "description": "Optional git branch name (for action='post')."},
-                "ttl_hours": {"type": "number", "minimum": 1, "maximum": 720, "description": "Optional post expiry TTL in hours (for action='post')."},
+                "body": {"type": "string"},
+                "scope": {"type": "string", "description": "'global' or 'project:<name>'."},
+                "thread_id": {"type": "string"},
+                "kind": {"type": "string", "enum": ["handoff", "finding", "question", "directive", "claim", "done", "blocked"]},
+                "to_author": {"type": "string"},
+                "refs": {"type": "array", "items": {"type": "string"}},
+                "worktree_path": {"type": "string"},
+                "branch": {"type": "string"},
+                "ttl_hours": {"type": "number", "minimum": 1, "maximum": 720},
                 "structured": {
                     "type": "object",
                     "additionalProperties": {"type": "string"},
-                    "description": "Optional structured gate fields (for action='post'): kind='blocked' requires blocked_by/unblocked_by/advances_while_blocked; kind='done' requires diff/tests/risks/next_step. Validated strictly when supplied.",
+                    "description": "blocked: blocked_by/unblocked_by/advances_while_blocked; done: diff/tests/risks/next_step.",
                 },
-                "require_structured": {"type": "boolean", "default": False, "description": "Opt-in verification gate: when true, kind='blocked'/'done' posts must include a complete 'structured' object (for action='post')."},
-                "since_seq": {"type": "integer", "minimum": 0, "description": "Return posts with seq > since_seq (for action='read')."},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 30, "description": "Max posts/threads to return."},
-                "paths": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "Relative workspace paths or directory prefixes (for claim_lease or release_lease).",
-                },
-                "ttl_sec": {"type": "integer", "minimum": 60, "maximum": 3600, "default": 600, "description": "Advisory lease TTL in seconds (for action='claim_lease')."},
-                "note": {"type": "string", "description": "Optional lease reason/note (for action='claim_lease')."},
-                "takeover": {"type": "boolean", "default": False, "description": "Explicitly take over an existing advisory lease (for action='claim_lease')."},
-                "lease_id": {"type": "string", "description": "Specific lease ID to release (for action='release_lease')."},
-                "all_mine": {"type": "boolean", "default": False, "description": "Release all active leases owned by caller (for action='release_lease')."},
-                "include_expired": {"type": "boolean", "default": False, "description": "Include recently expired leases (for action='leases')."},
-                "include_resolved": {"type": "boolean", "default": False, "description": "Include blockers superseded by a newer 'done' post in the same thread/scope (for action='blockers')."},
+                "require_structured": {"type": "boolean", "default": False},
+                "since_seq": {"type": "integer", "minimum": 0},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 30},
+                "paths": {"type": "array", "items": {"type": "string"}},
+                "ttl_sec": {"type": "integer", "minimum": 60, "maximum": 3600, "default": 600},
+                "note": {"type": "string"},
+                "takeover": {"type": "boolean", "default": False},
+                "lease_id": {"type": "string"},
+                "all_mine": {"type": "boolean", "default": False},
+                "include_expired": {"type": "boolean", "default": False},
+                "include_resolved": {"type": "boolean", "default": False},
             },
             "required": ["action"],
             "additionalProperties": False,
@@ -834,30 +736,15 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
 
 MCP_SHELL_TOOL_DEFINITION: dict[str, Any] = {
     "name": "shell_exec",
-    "description": (
-        "Run a short workspace-jailed shell command synchronously (<=30s; PowerShell on Windows, bash/sh on macOS/Linux) "
-        "when TASK_GATEWAY_ALLOW_SHELL=1 is explicitly enabled on this gateway. "
-        "Runs with a sanitized environment (no gateway tokens) and redacted output. "
-        "For commands >15s (e.g. installs, builds, long scripts), use job_submit with tool='shell' and args=['<command>']."
-    ),
+    "description": "Run a short workspace-jailed shell command (<=30s, Power mode only, sanitized env & redacted output); use job_submit(tool='shell') for >15s.",
     "inputSchema": {
         "type": "object",
         "properties": {
-            "command": {"type": "string", "description": "Shell command string to execute inside cwd."},
-            "cwd": {"type": "string", "default": ".", "description": "Relative working directory inside workspace."},
+            "command": {"type": "string"},
+            "cwd": {"type": "string", "default": "."},
             "timeout_sec": {"type": "integer", "minimum": 1, "maximum": 30, "default": 20},
-            "compact": {
-                "type": "boolean",
-                "default": False,
-                "description": "When true, distill verbose stdout/stderr using the built-in post-redaction compactor (default false is lossless).",
-            },
-            "max_compact_chars": {
-                "type": "integer",
-                "minimum": 300,
-                "maximum": 16000,
-                "default": 4000,
-                "description": "Maximum character budget when compact=true.",
-            },
+            "compact": {"type": "boolean", "default": False, "description": "Post-redaction output compaction (default false is lossless)."},
+            "max_compact_chars": {"type": "integer", "minimum": 300, "maximum": 16000, "default": 4000},
         },
         "required": ["command"],
         "additionalProperties": False,
@@ -868,33 +755,24 @@ MCP_SHELL_TOOL_DEFINITION: dict[str, Any] = {
 
 MCP_PROC_TOOL_DEFINITION: dict[str, Any] = {
     "name": "proc_manage",
-    "description": (
-        "Start, read, write stdin / Ctrl+C, list, or stop long-lived workspace-jailed background processes "
-        "(dev servers, watchers, REPLs) in Power mode. Separate from async /jobs; supports optional "
-        "ready_pattern or wait_port polling on start, incremental cursor reads, and wait_sec/wait_pattern long-polling "
-        "on read (0..25s) and write (0..15s) instead of sleeping."
-    ),
+    "description": "Manage long-lived workspace background processes (dev servers, watchers, REPLs) in Power mode with ready_pattern/wait_port and wait_sec long-polling.",
     "inputSchema": {
         "type": "object",
         "properties": {
-            "action": {
-                "type": "string",
-                "enum": ["start", "read", "write", "list", "stop"],
-                "description": "Operation to perform on managed persistent processes.",
-            },
-            "command": {"type": "string", "description": "Shell command to launch (required for action='start')."},
-            "cwd": {"type": "string", "default": ".", "description": "Relative working directory inside workspace or '@mount/...' (for action='start')."},
-            "label": {"type": "string", "default": "", "description": "Optional short display label (for action='start')."},
-            "proc_id": {"type": "string", "description": "Process ID returned by start/list (required for read/write/stop)."},
-            "input": {"type": "string", "default": "", "description": "UTF-8 text to write to stdin (for action='write')."},
-            "send_ctrl_c": {"type": "boolean", "default": False, "description": "Send Ctrl+C / SIGINT to the process group (for action='write')."},
-            "cursor": {"type": "integer", "minimum": 0, "default": 0, "description": "Monotonic character cursor for incremental output reads (for action='read')."},
-            "max_chars": {"type": "integer", "minimum": 100, "maximum": 64000, "default": 16000, "description": "Maximum characters to return (for action='read', or action='write' with wait_sec > 0)."},
-            "ready_pattern": {"type": "string", "default": "", "description": "Optional regex to wait for in process output before returning (for action='start')."},
-            "wait_port": {"type": "integer", "minimum": 0, "maximum": 65535, "default": 0, "description": "Optional 127.0.0.1 TCP port to wait for before returning (for action='start')."},
-            "wait_timeout_sec": {"type": "number", "minimum": 0, "maximum": 15, "default": 0, "description": "Seconds to wait for ready_pattern/wait_port (capped at 15s; for action='start')."},
-            "wait_sec": {"type": "number", "minimum": 0, "maximum": 25, "default": 0, "description": "Optional long-poll wait in seconds (0..25 for action='read', 0..15 for action='write'). Wakes immediately on wait_pattern match, new output, or process exit."},
-            "wait_pattern": {"type": "string", "default": "", "description": "Optional regex pattern to wait for in process output before returning (for action='read' or action='write')."},
+            "action": {"type": "string", "enum": ["start", "read", "write", "list", "stop"]},
+            "command": {"type": "string"},
+            "cwd": {"type": "string", "default": "."},
+            "label": {"type": "string", "default": ""},
+            "proc_id": {"type": "string"},
+            "input": {"type": "string", "default": ""},
+            "send_ctrl_c": {"type": "boolean", "default": False},
+            "cursor": {"type": "integer", "minimum": 0, "default": 0},
+            "max_chars": {"type": "integer", "minimum": 100, "maximum": 64000, "default": 16000},
+            "ready_pattern": {"type": "string", "default": ""},
+            "wait_port": {"type": "integer", "minimum": 0, "maximum": 65535, "default": 0},
+            "wait_timeout_sec": {"type": "number", "minimum": 0, "maximum": 15, "default": 0},
+            "wait_sec": {"type": "number", "minimum": 0, "maximum": 25, "default": 0},
+            "wait_pattern": {"type": "string", "default": ""},
         },
         "required": ["action"],
         "additionalProperties": False,
@@ -905,26 +783,17 @@ MCP_PROC_TOOL_DEFINITION: dict[str, Any] = {
 
 MCP_DESKTOP_HANDOFF_TOOL_DEFINITION: dict[str, Any] = {
     "name": "desktop_handoff",
-    "description": (
-        "Opt-in local desktop handoff (only exposed when TASK_GATEWAY_ALLOW_DESKTOP_HANDOFF=1 and not in read-only mode): "
-        "open an http(s) URL in the default browser, open a non-executable workspace file in its default viewer, "
-        "send a rate-limited OS notification, write UTF-8 text to the clipboard (<=64 KiB), or read redacted clipboard text "
-        "(<=16 KiB; requires TASK_GATEWAY_ALLOW_CLIPBOARD_READ=1)."
-    ),
+    "description": "Opt-in local desktop handoff (open_url, non-exec open_file, notify, clipboard_write, opt-in clipboard_read) when enabled in /ui.",
     "inputSchema": {
         "type": "object",
         "properties": {
-            "action": {
-                "type": "string",
-                "enum": ["open_url", "open_file", "notify", "clipboard_write", "clipboard_read"],
-                "description": "Local desktop handoff action to perform.",
-            },
-            "url": {"type": "string", "description": "HTTP(S) URL to open in the local browser (for action='open_url')."},
-            "path": {"type": "string", "description": "Relative non-executable file path inside workspace or '@mount/...' (for action='open_file')."},
-            "title": {"type": "string", "description": "Notification title (<=200 chars; for action='notify')."},
-            "body": {"type": "string", "description": "Notification body text (<=200 chars; for action='notify')."},
-            "message": {"type": "string", "description": "Alias for notification body text (for action='notify')."},
-            "text": {"type": "string", "description": "UTF-8 text to copy to the local clipboard (<=64 KiB; for action='clipboard_write')."},
+            "action": {"type": "string", "enum": ["open_url", "open_file", "notify", "clipboard_write", "clipboard_read"]},
+            "url": {"type": "string"},
+            "path": {"type": "string"},
+            "title": {"type": "string"},
+            "body": {"type": "string"},
+            "message": {"type": "string"},
+            "text": {"type": "string"},
         },
         "required": ["action"],
         "additionalProperties": False,
@@ -935,26 +804,23 @@ MCP_DESKTOP_HANDOFF_TOOL_DEFINITION: dict[str, Any] = {
 
 MCP_OFFICE_READ_TOOL_DEFINITION: dict[str, Any] = {
     "name": "office_read",
-    "description": (
-        "Read Excel (xlsx), Word (docx), and PDF documents inside the workspace "
-        "(Excel sheet/range cell reads, Word paragraphs and tables, paginated PDF text extraction; <=20 MiB, secret-redacted)."
-    ),
+    "description": "Read workspace Excel (xlsx), Word (docx), or PDF documents (<=20 MiB, secret-redacted; ranges, paragraphs/tables, pages).",
     "inputSchema": {
         "type": "object",
         "properties": {
-            "path": {"type": "string", "description": "Relative .xlsx, .docx, or .pdf path inside workspace or '@mount/...'."},
-            "sheet": {"type": "string", "description": "Worksheet name for .xlsx reads (defaults to first sheet)."},
-            "cell_range": {"type": "string", "description": "A1 cell or range for .xlsx reads (e.g. 'A1:F50' or 'B2')."},
-            "max_rows": {"type": "integer", "minimum": 1, "maximum": 2000, "default": 200, "description": "Maximum rows returned for .xlsx reads."},
-            "max_cols": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50, "description": "Maximum columns returned for .xlsx reads."},
-            "include_paragraphs": {"type": "boolean", "default": True, "description": "Include paragraphs when reading .docx files."},
-            "include_tables": {"type": "boolean", "default": True, "description": "Include tables when reading .docx files."},
-            "start_paragraph": {"type": "integer", "minimum": 0, "default": 0, "description": "0-based starting paragraph index for .docx pagination."},
-            "max_paragraphs": {"type": "integer", "minimum": 1, "maximum": 2000, "default": 200, "description": "Maximum paragraphs returned for .docx reads."},
-            "start_page": {"type": "integer", "minimum": 1, "default": 1, "description": "1-based starting page number for .pdf reads."},
-            "end_page": {"type": "integer", "minimum": 1, "description": "1-based inclusive ending page number for .pdf reads."},
-            "max_pages": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20, "description": "Maximum PDF pages extracted in a single call."},
-            "max_chars": {"type": "integer", "minimum": 500, "maximum": 32000, "default": 32000, "description": "Maximum total extracted characters (<=32000)."},
+            "path": {"type": "string"},
+            "sheet": {"type": "string"},
+            "cell_range": {"type": "string", "description": "A1 cell/range e.g. 'A1:F50'."},
+            "max_rows": {"type": "integer", "minimum": 1, "maximum": 2000, "default": 200},
+            "max_cols": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50},
+            "include_paragraphs": {"type": "boolean", "default": True},
+            "include_tables": {"type": "boolean", "default": True},
+            "start_paragraph": {"type": "integer", "minimum": 0, "default": 0},
+            "max_paragraphs": {"type": "integer", "minimum": 1, "maximum": 2000, "default": 200},
+            "start_page": {"type": "integer", "minimum": 1, "default": 1},
+            "end_page": {"type": "integer", "minimum": 1},
+            "max_pages": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20},
+            "max_chars": {"type": "integer", "minimum": 500, "maximum": 32000, "default": 32000},
         },
         "required": ["path"],
         "additionalProperties": False,
@@ -965,54 +831,115 @@ MCP_OFFICE_READ_TOOL_DEFINITION: dict[str, Any] = {
 
 MCP_OFFICE_WRITE_TOOL_DEFINITION: dict[str, Any] = {
     "name": "office_write",
-    "description": (
-        "Edit or create Excel (xlsx) and Word (docx) documents inside the workspace with atomic replacement "
-        "and automatic pre-mutation binary checkpoints (<=10 MiB; macro and legacy formats rejected)."
-    ),
+    "description": "Create or atomically edit workspace Excel (xlsx) or Word (docx) documents with binary checkpoints (<=10 MiB; macros rejected).",
     "inputSchema": {
         "type": "object",
         "properties": {
-            "path": {"type": "string", "description": "Relative .xlsx or .docx path inside workspace or writable '@mount/...'."},
-            "create_if_missing": {"type": "boolean", "default": False, "description": "Create a new .xlsx or .docx document if target path does not exist."},
-            "sheet": {"type": "string", "description": "Target worksheet name for .xlsx writes (defaults to active/first sheet)."},
-            "create_sheet": {"type": "boolean", "default": False, "description": "Create worksheet 'sheet' in .xlsx if it does not exist."},
-            "cells": {"type": "object", "description": "Map of A1 cell coordinates to scalar values for .xlsx (e.g. {'A1': 'Item', 'B1': 42})."},
-            "start_cell": {"type": "string", "default": "A1", "description": "Top-left A1 anchor cell when writing 2D 'values' to .xlsx."},
-            "cell_range": {"type": "string", "description": "Optional A1 target range (e.g. 'A1:C2') validating 'values' dimensions."},
-            "values": {
-                "type": "array",
-                "items": {"type": "array"},
-                "description": "2D row/column values array written starting at 'start_cell' or 'cell_range' in .xlsx.",
-            },
-            "append_rows": {
-                "type": "array",
-                "items": {"type": "array"},
-                "description": "2D array of rows appended to the end of the target .xlsx worksheet.",
-            },
+            "path": {"type": "string"},
+            "create_if_missing": {"type": "boolean", "default": False},
+            "sheet": {"type": "string"},
+            "create_sheet": {"type": "boolean", "default": False},
+            "cells": {"type": "object", "description": "A1 coordinate map e.g. {'A1':'Item','B1':42}."},
+            "start_cell": {"type": "string", "default": "A1"},
+            "cell_range": {"type": "string"},
+            "values": {"type": "array", "items": {"type": "array"}},
+            "append_rows": {"type": "array", "items": {"type": "array"}},
             "operations": {
                 "type": "array",
                 "items": {"type": "object"},
-                "description": (
-                    "Ordered targeted .docx edits: {action: 'append_paragraph'|'replace_paragraph'|'insert_paragraph'|"
-                    "'delete_paragraph'|'replace_text'|'set_table_cell'|'append_table', ...}."
-                ),
+                "description": ".docx ops: append_paragraph|replace_paragraph|insert_paragraph|delete_paragraph|replace_text|set_table_cell|append_table.",
             },
-            "paragraphs": {
-                "type": "array",
-                "items": {"type": "string"},
-                "description": "Shorthand array of paragraphs to append to a .docx document.",
-            },
-            "tables": {
-                "type": "array",
-                "items": {"type": "array"},
-                "description": "Shorthand array of 2D row matrices to append as tables to a .docx document.",
-            },
+            "paragraphs": {"type": "array", "items": {"type": "string"}},
+            "tables": {"type": "array", "items": {"type": "array"}},
         },
         "required": ["path"],
         "additionalProperties": False,
     },
     "annotations": {"title": "Write or Edit Office Document", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
 }
+
+
+OPTIONAL_TOOLSET_TOOLS: dict[str, tuple[str, ...]] = {
+    "collab": ("collab_board",),
+    "memory": ("memory_manage",),
+    "procs": ("proc_manage",),
+    "checkpoints": ("checkpoints_manage",),
+    "net": ("local_http_check",),
+    "office": ("office_read", "office_write"),
+}
+VALID_OPTIONAL_TOOLSETS: tuple[str, ...] = tuple(OPTIONAL_TOOLSET_TOOLS.keys())
+LITE_DISABLED_TOOLSETS: tuple[str, ...] = ("collab", "memory", "procs", "checkpoints", "net", "office")
+_TOOL_TO_OPTIONAL_TOOLSET: dict[str, str] = {
+    tname: ts
+    for ts, tools in OPTIONAL_TOOLSET_TOOLS.items()
+    for tname in tools
+}
+
+
+def normalize_disabled_toolsets(raw: Any, *, strict: bool = False) -> tuple[str, ...]:
+    """Parse and canonicalize disabled optional toolsets (order-normalized, unknown entries dropped or rejected)."""
+    items: list[str] = []
+    if raw is None:
+        return ()
+    if isinstance(raw, str):
+        parts = [p.strip().lower() for p in re.split(r"[,;\s]+", raw) if p.strip()]
+        items.extend(parts)
+    elif isinstance(raw, (list, tuple, set, frozenset)):
+        for p in raw:
+            s = str(p or "").strip().lower()
+            if s:
+                items.append(s)
+    elif strict:
+        raise ValueError("disabled_toolsets must be a list or comma-separated string")
+    else:
+        return ()
+    seen: set[str] = set()
+    for it in items:
+        if it not in OPTIONAL_TOOLSET_TOOLS:
+            if strict:
+                raise ValueError(
+                    f"Unknown toolset {it!r} (valid optional toolsets: {', '.join(VALID_OPTIONAL_TOOLSETS)})"
+                )
+            continue
+        seen.add(it)
+    return tuple(ts for ts in VALID_OPTIONAL_TOOLSETS if ts in seen)
+
+
+V096_SLIMMING_SAVED_CHARS_PER_NATIVE_TOOL = 650
+
+
+def estimate_schema_tokens(defs: list[dict[str, Any]]) -> tuple[int, int]:
+    """Return (compact_json_chars, est_tokens) for a list of MCP tool definitions."""
+    chars = len(_compact_json(defs))
+    return chars, (chars + 3) // 4
+
+
+def compute_schema_saved_chars(
+    *,
+    full_native_count: int,
+    full_native_chars: int,
+    active_native_chars: int,
+) -> int:
+    """Compute sober per-turn native schema chars saved vs v0.9.6 baseline (excludes Hub catalog folding to avoid inflation)."""
+    slimming = max(0, int(full_native_count)) * V096_SLIMMING_SAVED_CHARS_PER_NATIVE_TOOL
+    toolsets = max(0, int(full_native_chars) - int(active_native_chars))
+    return slimming + toolsets
+
+
+def get_optional_toolset_schema_costs() -> dict[str, dict[str, int]]:
+    """Compute exact per-toolset schema char and estimated token savings."""
+    by_name: dict[str, dict[str, Any]] = {t["name"]: t for t in MCP_TOOL_DEFINITIONS}
+    by_name[MCP_SHELL_TOOL_DEFINITION["name"]] = MCP_SHELL_TOOL_DEFINITION
+    by_name[MCP_PROC_TOOL_DEFINITION["name"]] = MCP_PROC_TOOL_DEFINITION
+    by_name[MCP_DESKTOP_HANDOFF_TOOL_DEFINITION["name"]] = MCP_DESKTOP_HANDOFF_TOOL_DEFINITION
+    by_name[MCP_OFFICE_READ_TOOL_DEFINITION["name"]] = MCP_OFFICE_READ_TOOL_DEFINITION
+    by_name[MCP_OFFICE_WRITE_TOOL_DEFINITION["name"]] = MCP_OFFICE_WRITE_TOOL_DEFINITION
+    out: dict[str, dict[str, int]] = {}
+    for ts, tnames in OPTIONAL_TOOLSET_TOOLS.items():
+        subset = [by_name[n] for n in tnames if n in by_name]
+        chars, tok = estimate_schema_tokens(subset)
+        out[ts] = {"tools": len(subset), "chars": chars, "est_tokens": tok}
+    return out
 
 
 _MUTATING_MCP_TOOLS = frozenset(
@@ -1038,23 +965,59 @@ def list_effective_tool_names(
     read_only: bool = False,
     allow_desktop_handoff: bool = False,
     builtin_memory: bool = True,
+    disabled_toolsets: tuple[str, ...] | list[str] = (),
 ) -> list[str]:
+    disabled = set(normalize_disabled_toolsets(disabled_toolsets))
+    if not builtin_memory:
+        disabled.add("memory")
+    disabled_tools = {tname for ts in disabled for tname in OPTIONAL_TOOLSET_TOOLS.get(ts, ())}
     names = [
         t["name"]
         for t in MCP_TOOL_DEFINITIONS
         if (not read_only or t["name"] not in _MUTATING_MCP_TOOLS)
-        and (builtin_memory or t["name"] != "memory_manage")
+        and t["name"] not in disabled_tools
     ]
     if allow_shell and not read_only:
         names.append(MCP_SHELL_TOOL_DEFINITION["name"])
-        names.append(MCP_PROC_TOOL_DEFINITION["name"])
+        if MCP_PROC_TOOL_DEFINITION["name"] not in disabled_tools:
+            names.append(MCP_PROC_TOOL_DEFINITION["name"])
     if allow_desktop_handoff and not read_only:
         names.append(MCP_DESKTOP_HANDOFF_TOOL_DEFINITION["name"])
-    if office_ops.has_office_read_support():
-        names.append(MCP_OFFICE_READ_TOOL_DEFINITION["name"])
-    if not read_only and office_ops.has_office_write_support():
-        names.append(MCP_OFFICE_WRITE_TOOL_DEFINITION["name"])
+    if "office" not in disabled:
+        if office_ops.has_office_read_support():
+            names.append(MCP_OFFICE_READ_TOOL_DEFINITION["name"])
+        if not read_only and office_ops.has_office_write_support():
+            names.append(MCP_OFFICE_WRITE_TOOL_DEFINITION["name"])
     return names
+
+
+def list_effective_native_tool_defs(
+    *,
+    allow_shell: bool = False,
+    read_only: bool = False,
+    allow_desktop_handoff: bool = False,
+    builtin_memory: bool = True,
+    disabled_toolsets: tuple[str, ...] | list[str] = (),
+) -> list[dict[str, Any]]:
+    """Return effective native MCP tool definition objects for schema telemetry calculations."""
+    allowed_names = set(
+        list_effective_tool_names(
+            allow_shell=allow_shell,
+            read_only=read_only,
+            allow_desktop_handoff=allow_desktop_handoff,
+            builtin_memory=builtin_memory,
+            disabled_toolsets=disabled_toolsets,
+        )
+    )
+    all_native = [
+        *MCP_TOOL_DEFINITIONS,
+        MCP_SHELL_TOOL_DEFINITION,
+        MCP_PROC_TOOL_DEFINITION,
+        MCP_DESKTOP_HANDOFF_TOOL_DEFINITION,
+        MCP_OFFICE_READ_TOOL_DEFINITION,
+        MCP_OFFICE_WRITE_TOOL_DEFINITION,
+    ]
+    return [t for t in all_native if t["name"] in allowed_names]
 
 
 def _compact_json(obj: Any) -> str:
@@ -1085,6 +1048,7 @@ def build_mcp_and_oauth_routes(
     mcp_hub: Any | None = None,
     shutdown_event: asyncio.Event | None = None,
     notification_hub: MCPNotificationHub | None = None,
+    on_tool_result: Callable[..., None] | None = None,
 ) -> list[Route]:
     """Build Starlette routes for RFC 9728 / RFC 8414 / OAuth 2.1 PKCE / DCR + MCP Streamable HTTP & SSE."""
     notify_hub = notification_hub or MCPNotificationHub()
@@ -1217,6 +1181,11 @@ def build_mcp_and_oauth_routes(
         eff_allowed = raw.get("allowed_tools", allowed_tools)
         eff_setup = bool(raw.get("setup_required", False))
         eff_builtin_memory = bool(raw.get("builtin_memory_enabled", True))
+        eff_disabled_toolsets = normalize_disabled_toolsets(raw.get("disabled_toolsets"))
+        if not eff_builtin_memory and "memory" not in eff_disabled_toolsets:
+            eff_disabled_toolsets = normalize_disabled_toolsets((*eff_disabled_toolsets, "memory"))
+        elif "memory" in eff_disabled_toolsets:
+            eff_builtin_memory = False
         return {
             "workspace_root": eff_ws,
             "public_url": eff_pub,
@@ -1228,6 +1197,7 @@ def build_mcp_and_oauth_routes(
             "allowed_tools": eff_allowed,
             "setup_required": eff_setup,
             "builtin_memory_enabled": eff_builtin_memory,
+            "disabled_toolsets": eff_disabled_toolsets,
             "external_memory_servers": raw.get("external_memory_servers"),
             "mount_aliases": raw.get("mount_aliases"),
             "hub_summary": raw.get("hub_summary"),
@@ -1274,12 +1244,16 @@ def build_mcp_and_oauth_routes(
         eff_shell = bool(state["allow_shell"]) and not eff_ro
         eff_desktop = bool(state.get("allow_desktop_handoff", False)) and not eff_ro
         eff_builtin_memory = bool(state.get("builtin_memory_enabled", True))
+        eff_disabled_toolsets = normalize_disabled_toolsets(state.get("disabled_toolsets"))
+        if not eff_builtin_memory and "memory" not in eff_disabled_toolsets:
+            eff_disabled_toolsets = normalize_disabled_toolsets((*eff_disabled_toolsets, "memory"))
+        eff_disabled_tools = {tname for ts in eff_disabled_toolsets for tname in OPTIONAL_TOOLSET_TOOLS.get(ts, ())}
         eff_allowed = state.get("allowed_tools")
         eff_max_read_lines = int(state.get("max_read_lines") or 800)
         eff_max_batch_lines = int(state.get("max_batch_read_total_lines") or 2000)
         eff_max_output_chars = int(state.get("max_output_chars") or 32000)
-        off_r = office_ops.has_office_read_support()
-        off_w = (not eff_ro) and office_ops.has_office_write_support()
+        off_r = ("office" not in eff_disabled_toolsets) and office_ops.has_office_read_support()
+        off_w = ("office" not in eff_disabled_toolsets) and (not eff_ro) and office_ops.has_office_write_support()
         hub_gen = _hub_cache_token()
         cache_key = (
             (
@@ -1287,6 +1261,7 @@ def build_mcp_and_oauth_routes(
                 eff_shell,
                 eff_desktop,
                 eff_builtin_memory,
+                eff_disabled_toolsets,
                 tuple(eff_allowed) if eff_allowed else None,
                 off_r,
                 off_w,
@@ -1307,7 +1282,7 @@ def build_mcp_and_oauth_routes(
             copy.deepcopy(t)
             for t in MCP_TOOL_DEFINITIONS
             if (not eff_ro or t["name"] not in _MUTATING_MCP_TOOLS)
-            and (eff_builtin_memory or t["name"] != "memory_manage")
+            and t["name"] not in eff_disabled_tools
         ]
         if eff_ro:
             ro_tools = ["git", "rg", "session_sync", "wt"]
@@ -1351,7 +1326,8 @@ def build_mcp_and_oauth_routes(
                         if "shell" not in enum_list:
                             enum_list.append("shell")
                 defs.append(copy.deepcopy(MCP_SHELL_TOOL_DEFINITION))
-                defs.append(copy.deepcopy(MCP_PROC_TOOL_DEFINITION))
+                if "procs" not in eff_disabled_toolsets:
+                    defs.append(copy.deepcopy(MCP_PROC_TOOL_DEFINITION))
             if eff_desktop:
                 defs.append(copy.deepcopy(MCP_DESKTOP_HANDOFF_TOOL_DEFINITION))
 
@@ -1359,28 +1335,27 @@ def build_mcp_and_oauth_routes(
             tname = td.get("name")
             if tname == "files_read":
                 td["description"] = (
-                    f"Read a line slice of a text file inside the workspace (up to {eff_max_read_lines} lines/call, "
-                    "with pagination cursors, optional line_numbers prefixing, and secret redaction)."
+                    f"Read a text line slice or exact symbol inside workspace or @mount (up to {eff_max_read_lines} lines/call; "
+                    "paginated, lossless, redacted)."
                 )
             elif tname == "files_read_batch":
                 td["description"] = (
-                    f"Read up to 10 workspace file slices in a single MCP roundtrip (total {eff_max_batch_lines} lines budget, "
-                    "per-item error isolation, optional line_numbers, & secret redaction). Prefer this when inspecting multiple files."
+                    f"Read up to 10 workspace file slices or symbols in one roundtrip ({eff_max_batch_lines} lines total budget, "
+                    "lossless, secret-redacted)."
                 )
             elif tname == "job_status":
                 tail_prop = td.get("inputSchema", {}).get("properties", {}).get("tail_chars")
                 if isinstance(tail_prop, dict):
                     tail_prop["maximum"] = eff_max_output_chars
 
-        if office_ops.has_office_read_support():
+        if off_r:
             off_read_def = copy.deepcopy(MCP_OFFICE_READ_TOOL_DEFINITION)
             mc_prop = off_read_def.get("inputSchema", {}).get("properties", {}).get("max_chars")
             if isinstance(mc_prop, dict):
                 mc_prop["maximum"] = eff_max_output_chars
                 mc_prop["default"] = eff_max_output_chars
-                mc_prop["description"] = f"Maximum total extracted characters (<={eff_max_output_chars})."
             defs.append(off_read_def)
-        if not eff_ro and office_ops.has_office_write_support():
+        if off_w:
             defs.append(copy.deepcopy(MCP_OFFICE_WRITE_TOOL_DEFINITION))
 
         if mcp_hub is not None:
@@ -1496,6 +1471,66 @@ def build_mcp_and_oauth_routes(
     def _tool_err(payload: dict[str, Any]) -> dict[str, Any]:
         return {"content": [{"type": "text", "text": _compact_json(payload)}], "isError": True}
 
+    def _emit_tool_metrics(name: str, result: dict[str, Any], raw_data: dict[str, Any] | None = None) -> None:
+        if on_tool_result is None:
+            return
+        try:
+            out_chars = 0
+            for blk in (result.get("content") or ()):
+                if isinstance(blk, dict) and isinstance(blk.get("text"), str):
+                    out_chars += len(blk["text"])
+            output_saved_chars = 0
+            if isinstance(raw_data, dict):
+                if raw_data.get("compacted"):
+                    orig_c = int(raw_data.get("original_chars") or 0)
+                    cur_c = len(str(raw_data.get("stdout") or "")) + len(str(raw_data.get("stderr") or ""))
+                    if orig_c > cur_c:
+                        output_saved_chars += orig_c - cur_c
+                sym_saved = int(raw_data.get("symbol_saved_chars") or 0)
+                if sym_saved > 0:
+                    output_saved_chars += sym_saved
+                batch_res = raw_data.get("results")
+                if isinstance(batch_res, list):
+                    for item in batch_res:
+                        if isinstance(item, dict):
+                            isav = int(item.get("symbol_saved_chars") or 0)
+                            if isav > 0:
+                                output_saved_chars += isav
+
+            st = _capability_state()
+            eff_ro = bool(st["read_only"])
+            eff_shell = bool(st["allow_shell"]) and not eff_ro
+            eff_desktop = bool(st.get("allow_desktop_handoff", False)) and not eff_ro
+            eff_mem = bool(st.get("builtin_memory_enabled", True))
+            eff_dis = normalize_disabled_toolsets(st.get("disabled_toolsets"))
+            active_defs = list_effective_native_tool_defs(
+                allow_shell=eff_shell,
+                read_only=eff_ro,
+                allow_desktop_handoff=eff_desktop,
+                builtin_memory=eff_mem,
+                disabled_toolsets=eff_dis,
+            )
+            full_defs = list_effective_native_tool_defs(
+                allow_shell=eff_shell,
+                read_only=eff_ro,
+                allow_desktop_handoff=eff_desktop,
+                builtin_memory=True,
+                disabled_toolsets=(),
+            )
+            active_native_chars, _ = estimate_schema_tokens(active_defs)
+            full_native_chars, _ = estimate_schema_tokens(full_defs)
+            schema_saved_chars = compute_schema_saved_chars(
+                full_native_count=len(full_defs),
+                full_native_chars=full_native_chars,
+                active_native_chars=active_native_chars,
+            )
+            try:
+                on_tool_result(name, out_chars, output_saved_chars, schema_saved_chars)
+            except TypeError:
+                on_tool_result(name, out_chars, output_saved_chars + schema_saved_chars)
+        except Exception:
+            pass
+
     async def _call_mcp_tool(orig_request: Request, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         state = _capability_state()
         eff_ro = bool(state["read_only"])
@@ -1503,6 +1538,16 @@ def build_mcp_and_oauth_routes(
         eff_desktop = bool(state.get("allow_desktop_handoff", False)) and not eff_ro
         eff_paused = bool(state["writes_paused"])
         eff_builtin_memory = bool(state.get("builtin_memory_enabled", True))
+        eff_disabled_toolsets = normalize_disabled_toolsets(state.get("disabled_toolsets"))
+        opt_ts = _TOOL_TO_OPTIONAL_TOOLSET.get(name)
+        if opt_ts and opt_ts != "memory" and opt_ts in eff_disabled_toolsets:
+            return _tool_err(
+                {
+                    "ok": False,
+                    "code": "toolset_disabled",
+                    "error": f"Optional toolset '{opt_ts}' ({name}) is disabled in Local Control Center (/ui) or TASK_GATEWAY_DISABLED_TOOLSETS.",
+                }
+            )
 
         if name == "workspace_spec":
             qp_spec: dict[str, Any] = {"caller": "mcp"}
@@ -1957,6 +2002,7 @@ def build_mcp_and_oauth_routes(
                                 if not isinstance(out_res.get("content"), list):
                                     out_res["content"] = [{"type": "text", "text": _compact_json(out_res)}]
                                 out_res.setdefault("isError", False)
+                                _emit_tool_metrics(name, out_res, None)
                                 return out_res
                             return _tool_err({"ok": False, "error": f"Invalid bridged result for tool: {name}"})
                 elif name == "mcp_hub_search":
@@ -1975,12 +2021,15 @@ def build_mcp_and_oauth_routes(
                             if isinstance(sres.get("content"), list):
                                 out_res = dict(sres)
                                 out_res.setdefault("isError", False)
+                                _emit_tool_metrics(name, out_res, None)
                                 return out_res
-                            return {
+                            out_res = {
                                 "content": [{"type": "text", "text": _compact_json(sres)}],
                                 "structuredContent": sres,
                                 "isError": False,
                             }
+                            _emit_tool_metrics(name, out_res, None)
+                            return out_res
             return _tool_err({"ok": False, "error": f"Unknown tool: {name}"})
 
         is_err = st >= 400 or (data.get("ok") is False)
@@ -1991,6 +2040,7 @@ def build_mcp_and_oauth_routes(
         }
         if not is_err:
             res["structuredContent"] = data
+        _emit_tool_metrics(name, res, data)
         return res
 
     def _build_initialize_instructions(st: dict[str, Any]) -> str:
@@ -1999,6 +2049,9 @@ def build_mcp_and_oauth_routes(
         eff_shell = bool(st["allow_shell"]) and not eff_ro
         eff_desktop = bool(st.get("allow_desktop_handoff", False)) and not eff_ro
         eff_builtin_memory = bool(st.get("builtin_memory_enabled", True))
+        eff_disabled_toolsets = normalize_disabled_toolsets(st.get("disabled_toolsets"))
+        eff_collab = "collab" not in eff_disabled_toolsets
+        eff_procs = "procs" not in eff_disabled_toolsets
 
         raw_dialect = str(st.get("shell_dialect") or "").strip()
         if raw_dialect and any(tok in raw_dialect.lower() for tok in ("powershell", "pwsh", "bash", "zsh", "sh", ";")):
@@ -2084,33 +2137,35 @@ def build_mcp_and_oauth_routes(
 
         spec_includes = "['tree','git','runtime','ports','hub','memory']" if eff_builtin_memory else "['tree','git','runtime','ports','hub']"
         parts.append(
-            f"Orient in 1 call via workspace_spec(include={spec_includes}); batch via files_search_batch / files_read_batch; use files_outline for large files."
+            f"Orient in 1 call via workspace_spec(include={spec_includes}); batch via files_search_batch / files_read_batch; use files_outline or files_read(symbol='...') on large files."
         )
         ext_mem_raw = st.get("external_memory_servers")
         ext_mem = [str(x).strip() for x in ext_mem_raw if str(x).strip()] if isinstance(ext_mem_raw, list) else []
         ext_mem_label = ", ".join(ext_mem[:3])
         if eff_builtin_memory:
             if ext_mem:
+                collab_suffix = " Use collab_board quietly for handoffs/reviews." if eff_collab else ""
                 parts.append(
-                    f"External memory server(s) detected in MCP Hub ({ext_mem_label}): avoid split-brain dual writes (keep personal memory there or disable built-in memory in /ui). "
-                    "Use collab_board quietly for handoffs/reviews."
+                    f"External memory server(s) detected in MCP Hub ({ext_mem_label}): avoid split-brain dual writes (keep personal memory there or disable built-in memory in /ui).{collab_suffix}"
                 )
-            else:
+            elif eff_collab:
                 parts.append(
                     "Persist approved rules/decisions via memory_manage; use collab_board quietly for handoffs, reviews, and advisory leases."
                 )
+            else:
+                parts.append("Persist approved rules/decisions via memory_manage.")
         else:
             if ext_mem:
+                collab_suffix = " Use collab_board quietly for cross-client handoffs, findings, and advisory leases." if eff_collab else ""
                 parts.append(
-                    f"Built-in memory disabled (delegated to external memory MCP: {ext_mem_label}). "
-                    "Use collab_board quietly for cross-client handoffs, findings, and advisory leases."
+                    f"Built-in memory disabled (delegated to external memory MCP: {ext_mem_label}).{collab_suffix}"
                 )
-            else:
+            elif eff_collab:
                 parts.append(
                     "Use collab_board quietly for cross-client handoffs, findings, and advisory leases."
                 )
         beacon = st.get("handoff_beacon")
-        if isinstance(beacon, dict):
+        if eff_collab and isinstance(beacon, dict):
             if beacon.get("has_handoff") and beacon.get("handoff_seq"):
                 h_seq = beacon["handoff_seq"]
                 h_auth = str(beacon.get("handoff_author") or "agent")[:48]
@@ -2137,14 +2192,19 @@ def build_mcp_and_oauth_routes(
                 "Edit with files_patch(verify='...', rollback_on_fail=true) / files_write / files_move / files_delete; "
                 "roll back via checkpoints_manage; run tools via exec_tool(compact=true) or job_submit(wait_sec=25)/job_status(wait_sec=15)."
             )
-            if st.get("is_broad_workspace"):
-                target_lbl = "memory_manage/collab_board" if eff_builtin_memory else "collab_board"
+            if st.get("is_broad_workspace") and (eff_builtin_memory or eff_collab):
+                target_lbl = (
+                    "memory_manage/collab_board"
+                    if (eff_builtin_memory and eff_collab)
+                    else ("memory_manage" if eff_builtin_memory else "collab_board")
+                )
                 parts.append(
                     f"Workspace is a broad drive root: pass explicit 'project:<repo>' scope to {target_lbl} (never bare drive)."
                 )
             if eff_shell:
+                proc_seg = ", proc_manage(wait_sec=25, wait_pattern=...)" if eff_procs else ""
                 parts.append(
-                    "Power mode: shell_exec (<=30s), job_submit(tool='shell', wait_sec=25), proc_manage(wait_sec=25, wait_pattern=...). "
+                    f"Power mode: shell_exec (<=30s), job_submit(tool='shell', wait_sec=25){proc_seg}. "
                     "NEVER run sleep; use wait_sec/wait_pattern."
                 )
                 d_clis = st.get("desktop_clis")
@@ -2728,6 +2788,7 @@ def build_mcp_and_oauth_routes(
                 read_only=ro,
                 allow_desktop_handoff=desk,
                 builtin_memory=bool(_capability_state().get("builtin_memory_enabled", True)),
+                disabled_toolsets=tuple(_capability_state().get("disabled_toolsets") or ()),
             )
         ),
     )

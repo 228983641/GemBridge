@@ -196,6 +196,9 @@ def create_app(
         mcp_hub=ctx.mcp_hub,
         shutdown_event=ctx.shutdown_event,
         notification_hub=ctx.notify_hub,
+        on_tool_result=lambda _name, out_c, out_saved_c, schema_saved_c=0: ctx.record_mcp_tool_call(
+            out_c, out_saved_c, schema_saved_c
+        ),
         handlers=mcp_handlers,
     )
 

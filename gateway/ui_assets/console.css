@@ -570,6 +570,7 @@ body {
 }
 .meta-tag.err { color: var(--danger-text); font-weight: 500; }
 .meta-tag.ok { color: var(--ok-text); }
+.meta-tag.warn { color: var(--warn-text); font-weight: 500; }
 
 /* Buttons: Tactile Monochrome Hierarchy */
 .btn {
@@ -982,6 +983,82 @@ details.guide[open] summary::before { transform: rotate(90deg); }
 .quiet-note svg { width: 14px; height: 14px; flex-shrink: 0; opacity: 0.72; }
 
 /* Local MCP Hub: Precision Hairline List */
+.hub-title-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.hub-help-pop {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+.hub-help-btn {
+  list-style: none;
+  width: 20px;
+  height: 20px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--card-bg);
+  color: var(--muted);
+  font-size: 0.72rem;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  user-select: none;
+  transition: background-color 110ms var(--ease), color 110ms var(--ease), border-color 110ms var(--ease);
+}
+.hub-help-btn::-webkit-details-marker { display: none; }
+.hub-help-btn:hover,
+.hub-help-pop[open] .hub-help-btn {
+  background: var(--hover-bg);
+  color: var(--text);
+  border-color: var(--text-2);
+}
+.hub-help-card {
+  position: absolute;
+  top: calc(100% + 8px);
+  left: 0;
+  z-index: 40;
+  width: min(400px, calc(100vw - 40px));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 11px 13px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--card-bg);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.14);
+  font-size: 0.78rem;
+  line-height: 1.5;
+  color: var(--text-2);
+}
+.hub-mode-guide-item {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  min-width: 0;
+}
+.hub-mode-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 0.71rem;
+  font-weight: 600;
+  white-space: nowrap;
+  border: 1px solid var(--border-strong);
+  background: var(--subtle-bg);
+  color: var(--text);
+  flex-shrink: 0;
+}
+.hub-mode-badge.catalog {
+  border-color: var(--ok-border);
+  background: var(--ok-bg);
+  color: var(--ok-text);
+}
 .hub-toolbar {
   display: flex;
   flex-wrap: wrap;

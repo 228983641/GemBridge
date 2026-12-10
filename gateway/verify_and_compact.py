@@ -225,7 +225,13 @@ def _compact_generic(lines: list[str], exit_code: int, max_chars: int, raw_combi
         # Never chop short healthy outputs that already fit comfortably within the budget.
         if stripped and len(stripped) <= min(max_chars, 2400):
             return stripped
-        return _join_bounded(non_empty[-10:], min(max_chars, 1600))
+        if len(non_empty) <= 40:
+            return _join_bounded(non_empty, max_chars)
+        head_lines = non_empty[:15]
+        tail_lines = non_empty[-25:]
+        omitted = len(non_empty) - len(head_lines) - len(tail_lines)
+        marker = f"... [{omitted} middle lines omitted; pass compact=false for full output] ..."
+        return _join_bounded([*head_lines, marker, *tail_lines], max_chars)
 
     signal_re = re.compile(r"(error|exception|failed|traceback|assertion|fatal|denied|refused|cannot|invalid)", re.I)
     selected_idx: set[int] = set()
