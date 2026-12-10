@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import hashlib
 import json
 import re
@@ -615,7 +616,7 @@ class TestRwCapabilityBoundary(unittest.TestCase):
                     self.assertIn("READ-ONLY", instr.upper())
 
                     # Corrupt DB max_profile fails closed to readonly
-                    with sqlite3.connect(str(ctx.oauth_store.db_path)) as conn:
+                    with contextlib.closing(sqlite3.connect(str(ctx.oauth_store.db_path))) as conn:
                         conn.execute("UPDATE oauth_grants SET max_profile='corrupt_value' WHERE family_id=?", (std_grant["family_id"],))
                         conn.commit()
                     st_corrupt, _, d_corrupt = await _asgi_req(
@@ -882,13 +883,13 @@ class TestRwCapabilityBoundary(unittest.TestCase):
             root = Path(td)
             # 1. Verify idempotent SQLite migration on a legacy oauth.db lacking max_profile columns
             legacy_db = root / "legacy_oauth.db"
-            with sqlite3.connect(str(legacy_db)) as conn:
+            with contextlib.closing(sqlite3.connect(str(legacy_db))) as conn:
                 conn.execute("CREATE TABLE oauth_grants (family_id TEXT PRIMARY KEY, client_id TEXT, client_name TEXT, alias TEXT NOT NULL DEFAULT '', created_at REAL, last_used_at REAL)")
                 conn.execute("CREATE TABLE oauth_codes (code_hash TEXT PRIMARY KEY, client_id TEXT, redirect_uri TEXT, code_challenge TEXT, resource TEXT, scope TEXT, alias TEXT NOT NULL DEFAULT '', expires_at REAL, used INTEGER DEFAULT 0)")
                 conn.execute("CREATE TABLE pairing_codes (code_hash TEXT PRIMARY KEY, alias TEXT NOT NULL DEFAULT '', expires_at REAL, used INTEGER DEFAULT 0)")
                 conn.commit()
             _ = oauth_server.OAuthStore(legacy_db, "tok_" + secrets.token_hex(24))
-            with sqlite3.connect(str(legacy_db)) as conn:
+            with contextlib.closing(sqlite3.connect(str(legacy_db))) as conn:
                 for tbl in ("oauth_grants", "oauth_codes", "pairing_codes"):
                     cols = {row[1] for row in conn.execute(f"PRAGMA table_info({tbl})").fetchall()}
                     self.assertIn("max_profile", cols, f"Migration missing max_profile on {tbl}")
