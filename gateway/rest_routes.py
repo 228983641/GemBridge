@@ -165,7 +165,7 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
             "POST /v1/files/search_batch": "JSON: {queries:[{type:'search'|'glob'|'outline', ...}], max_total_chars=60000} -> 1..8 concurrent queries in 1 roundtrip",
             "POST /v1/files/outline": "JSON: {path, max_symbols=200} -> zero-dep AST/regex code symbol & heading outline",
             "POST /v1/files/read": f"JSON: {{path, start_line=1, end_line=200, line_numbers=false}} -> returns has_more & next_start_line (up to {ctx.max_read_lines} lines)",
-            "POST /v1/files/read_batch": "JSON: {items:[{path, start_line=1, end_line=120, line_numbers?}], line_numbers=false} -> read up to 10 slices / 2000 total lines",
+            "POST /v1/files/read_batch": f"JSON: {{items:[{{path, start_line=1, end_line=120, line_numbers?}}], line_numbers=false}} -> read up to 10 slices / {ctx.max_batch_read_total_lines} total lines",
             "POST /v1/files/read_image": "JSON: {path} -> read PNG/JPEG/WebP/GIF inside workspace (<=4 MiB, magic-byte verified)",
             "POST /v1/net/local_http": "JSON: {port, path='/', method='GET', headers={}, body=null, timeout_sec=5} -> loopback-only local dev server probe (SSRF-proof)",
             "POST /v1/exec": "Sync allowlisted tool (<=30s): {tool, args:[], cwd='.', timeout_sec=20}",
