@@ -6,10 +6,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-10
+
 ### Added
-- **Optional `structured.report` on `collab_board` done posts**: a validated workspace-relative path to the full report file, so peer agents can read the deliverable from the shared workspace instead of relying on chat history. Absolute paths, drive letters, URLs, and `..` segments are rejected; existing structured posts are unchanged.
-- **Per-tool schema quota ledger (`token_budget.top_schema_tools`)**: The local overview now lists the priciest native tool schemas first (`name`, `chars`, `est_tokens`, optional `toolset`, capped at 8), so schema-slimming work targets the tools that actually pay the per-turn tax instead of guessing from toolset totals alone. Purely additive telemetry; no tool, preset, or wire behavior changes.
-- **Conditional `files_read` with `known_etag`**: Re-reading an unchanged line slice or symbol can return a compact receipt (`unchanged: true`, fresh pagination metadata, `saved_chars`) instead of re-sending the exact redacted content; changed or malformed-ETag reads behave as before plus a short `etag`.
+- **Declarative R/W `ToolSpec` Registry & Per-Client Read-Only Isolation ([#17](https://github.com/mingzi206-gh/GemBridge/issues/17), [#22](https://github.com/mingzi206-gh/GemBridge/pull/22))**:
+  - Centralized `TOOL_REGISTRY` (`gateway/mcp/schemas.py`) declaring access modes (`read`, `write`, `mixed` with mandatory fail-closed parameter validators on `exec_tool`, `local_http_check`, `memory_manage`, `collab_board`) for all 27 native/optional tools while keeping the core tool surface unchanged (`24 / 22 / 15`; `26 / 24 / 16` with `[office]`), deriving `_MUTATING_MCP_TOOLS` and MCP `annotations` (`readOnlyHint` / `destructiveHint`) from a single source of truth.
+  - Monotonic fail-closed capability intersection `effective_profile = min(global_profile, grant_max_profile, endpoint_cap, token_resource)` enforced centrally before native handlers, `mcp_hub` bridged tools (`McpHub.is_bridged_tool_readonly`), and all 46 Starlette REST routes (`ROUTE_ACCESS_MAP`), preventing `standard` grants on a `power` gateway from escalating to shell, `proc_manage`, `git push`, or root governance files (`AGENTS.md`, `CLAUDE.md`, `ACTIVE_SESSIONS.md`).
+  - Per-grant `max_profile` column (`oauth_grants`, `oauth_codes`, `pairing_codes`) with `gembridge pair --read-only` / `--profile`, live `/ui` grant profile selector, instant OAuth cache eviction, and per-family SSE `notifications/tools/list_changed` teardown.
+  - Dedicated read-only endpoint `/mcp/ro` with RFC 9728 discovery (`/.well-known/oauth-protected-resource/mcp/ro`) and post-auth RFC 8707 `403` anti-replay enforcement when `/mcp/ro`-scoped tokens are replayed against `/mcp`.
+- **Conditional `files_read` with `known_etag` ([#21](https://github.com/mingzi206-gh/GemBridge/pull/21))**: Opt-in `If-None-Match`-style conditional reading over the exact redacted, formatted slice; unchanged re-reads omit `content` and return a compact receipt (`unchanged: true`, fresh pagination metadata, `etag`, `saved_chars`) counted honestly in token telemetry.
+- **Per-tool schema quota ledger (`token_budget.top_schema_tools`) ([#20](https://github.com/mingzi206-gh/GemBridge/pull/20))**: Local `/ui` overview exposes the top-8 priciest native tool schemas (`name`, `chars`, `est_tokens`, optional `toolset`) with zero wire overhead.
+- **Optional `structured.report` on `collab_board` done posts ([#18](https://github.com/mingzi206-gh/GemBridge/pull/18))**: Validated workspace-relative deliverable report path (`./` normalized before scheme/traversal checks; absolute paths, drive letters, URLs, and `..` segments rejected).
+- **Contributor guide & Tailscale-only docs (`CONTRIBUTING.md`, `docs/tailscale-only.md`) ([#15](https://github.com/mingzi206-gh/GemBridge/pull/15), [#24](https://github.com/mingzi206-gh/GemBridge/pull/24))**: Added contributor module map and import-boundary guide, macOS Gemini CLI local MCP setup example, and Tailscale Serve tailnet-only guide.
+
+### Architecture & Packaging
+- **Modular `gateway/routes/` & `gateway/mcp/` Decomposition ([#16](https://github.com/mingzi206-gh/GemBridge/issues/16), [#19](https://github.com/mingzi206-gh/GemBridge/pull/19))**: Split `gateway/rest_routes.py` (3,613 lines) into `gateway/routes/{_common,files,exec_jobs,state,extras,__init__}.py` and `gateway/mcp_server.py` (2,801 lines) into `gateway/mcp/{schemas,instructions,dispatch,transport,__init__}.py` with per-app `MCPServerRuntime` isolation and thin backward-compatible facades.
+- **Automatic package discovery & CI AST layer guard**: Switched `pyproject.toml` to `[tool.setuptools.packages.find]` (`include = ["gateway*"]`) and added zero-dependency AST import-boundary assertions in `tests/test_modularization_smoke.py`.
+
+### Performance & Reliability
+- **Zero-disk-blocking MCP handshake, OAuth fast cache & debounced metrics ([#23](https://github.com/mingzi206-gh/GemBridge/pull/23))**:
+  - Linearizable (`_mutation_seq`) bounded OAuth Bearer memory cache (`_access_cache`, 60s TTL, max 256 entries) with synchronous invalidation across rotation, alias, profile downgrade (`set_grant_max_profile`), grant revocation, and master token rotation, plus background throttled `last_seen_at` flushing.
+  - Generation-invalidated 30s bounded cache on `CollabStore.get_hot_handoff_beacon()` and off-loop `await asyncio.to_thread(rt.runtime_state)` during MCP `initialize`.
+  - 150ms debounced background `token_stats.json` flushing with atomic worker handoff and deterministic teardown in `flush_mcp_metrics()` / `close_loggers()`.
 
 ## [0.9.7] - 2026-12-10
 

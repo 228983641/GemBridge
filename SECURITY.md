@@ -6,9 +6,9 @@ Security fixes are backported to the current minor release line only:
 
 | Version | Supported |
 | :--- | :--- |
-| `0.9.x` | Yes |
-| `0.8.x` | Security fixes only |
-| `< 0.8.0` | No |
+| `0.10.x` | Yes |
+| `0.9.x` | Security fixes only |
+| `< 0.9.0` | No |
 
 ## Reporting a Vulnerability
 
@@ -50,7 +50,7 @@ Profiles can be switched live in `http://127.0.0.1:8787/ui` or via `TASK_GATEWAY
 - **Master token**: 64-hex random `TASK_GATEWAY_TOKEN` stored in `~/.local-agent-gateway/gateway.env` with owner-only file ACLs (`0600` on POSIX, user-SID-only `icacls` on Windows). Placeholder and low-entropy tokens are rejected at startup.
 - **Rate limiting & proxy hygiene**: Constant-time token comparison, rightmost trusted-proxy `X-Forwarded-For` IP extraction (`TASK_GATEWAY_TRUSTED_PROXY_HOPS`), and bounded 1024-key LRU auth rate limiting.
 - **OAuth 2.1 + PKCE S256 + DCR**: Atomic single-use CSRF and authorization code exchange, strict `redirect_uri` validation (blocking userinfo spoofing and dangerous schemes such as `ms-msdt`, `file`, `javascript`, `smb`, `data`), and **refresh token family revocation** that invalidates the entire token family and closes active SSE streams upon post-grace replay.
-- **2-minute one-time pairing codes**: `gembridge pair` and `/ui` issue short-lived 8-character Crockford base32 pairing codes (`XXXX-XXXX`, SHA-256 hashed in `oauth.db`, single-use, 120-second TTL, IP rate-limited) so OAuth web clients can authorize without pasting the master `TASK_GATEWAY_TOKEN` into browser forms.
+- **2-minute one-time pairing codes & per-client read-only isolation (`v0.10.0`)**: `gembridge pair` (`--read-only` / `--profile`) and `/ui` issue short-lived 8-character Crockford base32 pairing codes (`XXXX-XXXX`, SHA-256 hashed in `oauth.db`, single-use, 120-second TTL, IP rate-limited) that can cap individual OAuth grants (`max_profile`) or be downgraded live in `/ui` with immediate cache eviction and SSE notification. For static Bearer clients or quick clamping, `/mcp/ro` enforces `endpoint_cap = readonly` with RFC 9728 discovery (`/.well-known/oauth-protected-resource/mcp/ro`) and post-auth RFC 8707 `403` rejection against `/mcp` replay.
 
 ### 5. Opt-In Local Capabilities (Default OFF)
 
