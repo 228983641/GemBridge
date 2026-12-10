@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **Optional structured blocker inbox / verification gate on `collab_board` (`gateway/collab_store.py`, `gateway/rest_routes.py`, `gateway/mcp_server.py`)**: New additive `blocked` post kind; `blocked`/`done` posts may carry a strictly validated `structured` object (`blocked_by`/`unblocked_by`/`advances_while_blocked`, resp. `diff`/`tests`/`risks`/`next_step`), mandatory per post when `require_structured=true` (opt-in, default off, free-form posts unchanged). `collab_board(action='blockers')` / `GET /v1/collab/posts?blockers_only=1` lists active blockers oldest-first with `age_sec`. Storage adds one migrated `structured_json` column; no new tool or dependency.
+
 ## [0.9.5] - 2026-12-09
 
 ### Added

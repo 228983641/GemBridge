@@ -778,21 +778,21 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "collab_board",
-        "description": "Multi-client / multi-agent coordination board and advisory file leases: read or post handoffs/findings/questions/claims, resume a thread with recent checkpoints and pinned rules, list threads, and claim/release advisory file leases. Stay quiet during routine solo work; post a concise handoff or finding before handing off between clients/sessions or after multi-agent reviews.",
+        "description": "Multi-client / multi-agent coordination board and advisory file leases: read or post handoffs/findings/questions/claims, resume a thread with recent checkpoints and pinned rules, list threads, list the oldest-first blocker inbox, and claim/release advisory file leases. Optional structured gate: kind='blocked'/'done' posts may carry a validated 'structured' object (mandatory when require_structured=true). Stay quiet during routine solo work; post a concise handoff or finding before handing off between clients/sessions or after multi-agent reviews.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["read", "post", "resume", "threads", "claim_lease", "release_lease", "leases"],
-                    "description": "read: list board posts; post: publish update; resume: get latest handoff + directives + recent posts + leases + checkpoints + pinned rules; threads: list active threads; claim_lease/release_lease/leases: manage advisory file locks.",
+                    "enum": ["read", "post", "resume", "threads", "blockers", "claim_lease", "release_lease", "leases"],
+                    "description": "read: list board posts; post: publish update; resume: get latest handoff + directives + recent posts + leases + checkpoints + pinned rules; threads: list active threads; blockers: oldest-first inbox of unresolved kind='blocked' posts; claim_lease/release_lease/leases: manage advisory file locks.",
                 },
                 "body": {"type": "string", "description": "Message body (required for action='post')."},
                 "scope": {"type": "string", "description": "Scope filter or target ('global' or 'project:<name>')."},
                 "thread_id": {"type": "string", "description": "Thread identifier (default 'default' for post)."},
                 "kind": {
                     "type": "string",
-                    "enum": ["handoff", "finding", "question", "directive", "claim", "done"],
+                    "enum": ["handoff", "finding", "question", "directive", "claim", "done", "blocked"],
                     "description": "Post kind ('directive' is reserved for local /ui human overseer on post).",
                 },
                 "to_author": {"type": "string", "description": "Optional target peer alias (for action='post')."},
@@ -804,6 +804,12 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "worktree_path": {"type": "string", "description": "Optional worktree path metadata (for post or claim_lease)."},
                 "branch": {"type": "string", "description": "Optional git branch name (for action='post')."},
                 "ttl_hours": {"type": "number", "minimum": 1, "maximum": 720, "description": "Optional post expiry TTL in hours (for action='post')."},
+                "structured": {
+                    "type": "object",
+                    "additionalProperties": {"type": "string"},
+                    "description": "Optional structured gate fields (for action='post'): kind='blocked' requires blocked_by/unblocked_by/advances_while_blocked; kind='done' requires diff/tests/risks/next_step. Validated strictly when supplied.",
+                },
+                "require_structured": {"type": "boolean", "default": False, "description": "Opt-in verification gate: when true, kind='blocked'/'done' posts must include a complete 'structured' object (for action='post')."},
                 "since_seq": {"type": "integer", "minimum": 0, "description": "Return posts with seq > since_seq (for action='read')."},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 30, "description": "Max posts/threads to return."},
                 "paths": {
@@ -817,6 +823,7 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "lease_id": {"type": "string", "description": "Specific lease ID to release (for action='release_lease')."},
                 "all_mine": {"type": "boolean", "default": False, "description": "Release all active leases owned by caller (for action='release_lease')."},
                 "include_expired": {"type": "boolean", "default": False, "description": "Include recently expired leases (for action='leases')."},
+                "include_resolved": {"type": "boolean", "default": False, "description": "Include blockers superseded by a newer 'done' post in the same thread/scope (for action='blockers')."},
             },
             "required": ["action"],
             "additionalProperties": False,
@@ -1291,7 +1298,7 @@ def build_mcp_and_oauth_routes(
                     td["annotations"]["destructiveHint"] = False
                     td["annotations"]["idempotentHint"] = True
                 elif td["name"] == "collab_board":
-                    td["inputSchema"]["properties"]["action"]["enum"] = ["read", "resume", "threads", "leases"]
+                    td["inputSchema"]["properties"]["action"]["enum"] = ["read", "resume", "threads", "blockers", "leases"]
                     td["annotations"]["readOnlyHint"] = True
                     td["annotations"]["destructiveHint"] = False
                     td["annotations"]["idempotentHint"] = True
@@ -1812,6 +1819,22 @@ def build_mcp_and_oauth_routes(
                 if arguments.get("limit") is not None:
                     qp_t["limit"] = arguments["limit"]
                 st, data = await _dispatch_internal(orig_request, "collab_posts_list", "GET", "/v1/collab/posts", query_params=qp_t)
+            elif act == "blockers":
+                if "collab_posts_list" not in handlers:
+                    return _tool_err({"ok": False, "error": "collab_posts_list handler not registered"})
+                qp_b: dict[str, Any] = {"blockers_only": "1"}
+                if arguments.get("scope"):
+                    qp_b["scope"] = str(arguments["scope"]).strip()
+                if arguments.get("limit") is not None:
+                    qp_b["limit"] = arguments["limit"]
+                if "include_resolved" in arguments and arguments["include_resolved"] is not None:
+                    raw_ir = arguments["include_resolved"]
+                    if isinstance(raw_ir, bool):
+                        if raw_ir:
+                            qp_b["include_resolved"] = "1"
+                    elif str(raw_ir).strip():
+                        qp_b["include_resolved"] = str(raw_ir).strip()
+                st, data = await _dispatch_internal(orig_request, "collab_posts_list", "GET", "/v1/collab/posts", query_params=qp_b)
             elif act == "resume":
                 if "collab_resume" not in handlers:
                     return _tool_err({"ok": False, "error": "collab_resume handler not registered"})
@@ -1833,7 +1856,7 @@ def build_mcp_and_oauth_routes(
                     return _tool_err({"ok": False, "error": "collab_posts_create handler not registered"})
                 body_p = {
                     k: arguments[k]
-                    for k in ("body", "scope", "thread_id", "kind", "to_author", "refs", "worktree_path", "branch", "ttl_hours")
+                    for k in ("body", "scope", "thread_id", "kind", "to_author", "refs", "worktree_path", "branch", "ttl_hours", "structured", "require_structured")
                     if k in arguments and arguments[k] is not None
                 }
                 st, data = await _dispatch_internal(orig_request, "collab_posts_create", "POST", "/v1/collab/posts", json_body=body_p)
@@ -1861,7 +1884,7 @@ def build_mcp_and_oauth_routes(
                 st, data = await _dispatch_internal(orig_request, "collab_leases_release", "POST", "/v1/collab/leases/release", json_body=body_rl)
             else:
                 return _tool_err(
-                    {"ok": False, "error": f"Invalid collab_board action: {act!r} (expected read, post, resume, threads, claim_lease, release_lease, or leases)"}
+                    {"ok": False, "error": f"Invalid collab_board action: {act!r} (expected read, post, resume, threads, blockers, claim_lease, release_lease, or leases)"}
                 )
         else:
             if mcp_hub is not None:

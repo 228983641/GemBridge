@@ -14,6 +14,9 @@ Security & concurrency invariants:
 - Pure `advisory` `file_leases` (never hard-blocks writes) with atomic `BEGIN IMMEDIATE` claim/takeover,
   automatic expiry pruning, prefix/exact overlap matching, and automatic sliding renewal on own writes.
 - Secret guard via `cfg.has_raw_secret` + optional `redact_fn` on all user-supplied fields.
+- Optional structured gate: `blocked`/`done` posts may carry a validated `structured`
+  object (required when `require_structured=True`); `blocker_inbox()` lists active
+  `blocked` posts oldest-first. Opt-in only; free-form posts behave as before.
 """
 
 from __future__ import annotations
@@ -32,9 +35,17 @@ from typing import Any, Callable
 from . import config as cfg
 from .memory_store import _clip_text, _estimate_tokens, normalize_scope
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
-VALID_POST_KINDS: tuple[str, ...] = ("handoff", "finding", "question", "directive", "claim", "done")
+VALID_POST_KINDS: tuple[str, ...] = ("handoff", "finding", "question", "directive", "claim", "done", "blocked")
+
+# Optional structured gate: when a `structured` object is supplied (or required via
+# `require_structured=True`), these kinds must carry exactly these non-empty fields.
+STRUCTURED_REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
+    "blocked": ("blocked_by", "unblocked_by", "advances_while_blocked"),
+    "done": ("diff", "tests", "risks", "next_step"),
+}
+MAX_STRUCTURED_FIELD_CHARS = 1000
 VALID_TRUST_TIERS: tuple[str, ...] = ("human", "agent")
 
 DEFAULT_POST_TTL_HOURS = 14.0 * 24.0  # 14 days
@@ -184,12 +195,19 @@ class CollabStore:
                             refs_json TEXT NOT NULL DEFAULT '[]',
                             worktree_path TEXT NOT NULL DEFAULT '',
                             branch TEXT NOT NULL DEFAULT '',
+                            structured_json TEXT NOT NULL DEFAULT '{}',
                             body TEXT NOT NULL,
                             created_at REAL NOT NULL,
                             expires_at REAL NOT NULL
                         )
                         """
                     )
+                    # Additive migration for pre-structured-gate databases.
+                    _post_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(collab_posts)")}
+                    if "structured_json" not in _post_cols:
+                        conn.execute(
+                            "ALTER TABLE collab_posts ADD COLUMN structured_json TEXT NOT NULL DEFAULT '{}'"
+                        )
                     conn.execute(
                         """
                         CREATE INDEX IF NOT EXISTS idx_collab_posts_scope_seq
@@ -363,6 +381,12 @@ class CollabStore:
                 refs = []
         except Exception:
             refs = []
+        try:
+            structured = json.loads(str(row["structured_json"] or "{}")) if "structured_json" in row.keys() else {}
+            if not isinstance(structured, dict):
+                structured = {}
+        except Exception:
+            structured = {}
         return {
             "seq": int(row["seq"]),
             "thread_id": str(row["thread_id"]),
@@ -375,6 +399,7 @@ class CollabStore:
             "refs": refs,
             "worktree_path": str(row["worktree_path"]),
             "branch": str(row["branch"]),
+            "structured": structured,
             "body": str(row["body"]),
             "created_at": float(row["created_at"]),
             "expires_at": float(row["expires_at"]),
@@ -399,6 +424,61 @@ class CollabStore:
             "expired": until <= now,
         }
 
+    def _validate_structured(
+        self, kind: str, structured: Any, *, require_structured: bool
+    ) -> dict[str, str]:
+        """Validate the optional structured gate fields for `blocked`/`done` posts.
+
+        Opt-in: with no `structured` and `require_structured=False` this returns {}
+        and the post stays free-form. When supplied (or required), the object must
+        carry exactly the required non-empty string fields for the kind.
+        """
+        required = STRUCTURED_REQUIRED_FIELDS.get(kind)
+        if structured is None:
+            if require_structured and required:
+                raise ValueError(
+                    f"kind={kind!r} with require_structured=true requires a 'structured' object "
+                    f"with non-empty string fields: {', '.join(required)}"
+                )
+            return {}
+        if required is None:
+            raise ValueError(
+                f"'structured' is only supported for kinds {sorted(STRUCTURED_REQUIRED_FIELDS)}, not {kind!r}"
+            )
+        if not isinstance(structured, dict):
+            raise ValueError("'structured' must be an object of string fields")
+        unknown = sorted(str(k) for k in structured if str(k) not in required)
+        if unknown:
+            raise ValueError(
+                f"unknown 'structured' field(s) for kind={kind!r}: {', '.join(unknown)} "
+                f"(allowed: {', '.join(required)})"
+            )
+        clean: dict[str, str] = {}
+        missing: list[str] = []
+        for field in required:
+            value = structured.get(field)
+            if isinstance(value, str):
+                if "\x00" in value:
+                    raise ValueError(f"'structured.{field}' must not contain NUL bytes")
+                text = value.replace("\r\n", "\n").replace("\r", "\n").strip()
+            else:
+                text = ""
+            if not text:
+                missing.append(field)
+                continue
+            if len(text) > MAX_STRUCTURED_FIELD_CHARS:
+                raise ValueError(
+                    f"'structured.{field}' exceeds max length of {MAX_STRUCTURED_FIELD_CHARS} chars"
+                )
+            self._guard_secret(text, f"structured.{field}")
+            clean[field] = text
+        if missing:
+            raise ValueError(
+                f"kind={kind!r} structured post is missing non-empty field(s): {', '.join(missing)} "
+                f"(required: {', '.join(required)})"
+            )
+        return clean
+
     def post_message(
         self,
         *,
@@ -414,8 +494,14 @@ class CollabStore:
         worktree_path: str = "",
         branch: str = "",
         ttl_hours: float | None = None,
+        structured: dict[str, Any] | None = None,
+        require_structured: bool = False,
     ) -> dict[str, Any]:
-        """Append a collaboration post to the board with TTL, secret guard, and directive protection."""
+        """Append a collaboration post to the board with TTL, secret guard, and directive protection.
+
+        `structured`/`require_structured` enable the opt-in verification gate for
+        `blocked`/`done` posts (see `_validate_structured`); defaults keep posts free-form.
+        """
         if not isinstance(body, str) or not body.strip():
             raise ValueError("body must be a non-empty string")
         clean_kind = (kind or "finding").strip().lower()
@@ -479,6 +565,10 @@ class CollabStore:
         clean_wt = clean_wt[:MAX_PATH_CHARS]
         clean_branch = clean_branch[:128]
         refs_json = json.dumps(clean_refs, ensure_ascii=False)
+        clean_structured = self._validate_structured(
+            clean_kind, structured, require_structured=bool(require_structured)
+        )
+        structured_json = json.dumps(clean_structured, ensure_ascii=False)
 
         now = time.time()
         expires_at = now + eff_ttl_hours * 3600.0
@@ -493,8 +583,9 @@ class CollabStore:
                         """
                         INSERT INTO collab_posts (
                             thread_id, scope, kind, author, principal_id, trust_tier,
-                            to_author, refs_json, worktree_path, branch, body, created_at, expires_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            to_author, refs_json, worktree_path, branch, structured_json,
+                            body, created_at, expires_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             clean_thread,
@@ -507,6 +598,7 @@ class CollabStore:
                             refs_json,
                             clean_wt,
                             clean_branch,
+                            structured_json,
                             clean_body,
                             now,
                             expires_at,
@@ -635,6 +727,56 @@ class CollabStore:
                 "active_threads": active_threads,
                 "trust_note": UNTRUSTED_COLLAB_NOTE,
             }
+        finally:
+            conn.close()
+
+    def blocker_inbox(
+        self,
+        *,
+        scope: str = "",
+        limit: int = 30,
+        include_resolved: bool = False,
+    ) -> dict[str, Any]:
+        """List active `blocked` posts oldest-first, with `age_sec` per item.
+
+        By default (`include_resolved=False`), `blocked` posts are excluded when a
+        newer active `done` post exists in the same `(scope, thread_id)`.
+        The longest-waiting blocker surfaces first so peers can pick what to
+        unblock; this is a read view over the same board, not a separate queue.
+        """
+        norm_scope = normalize_scope(scope, allow_empty=True)
+        eff_limit = max(1, min(200, int(limit)))
+        now = time.time()
+        conn = self._connect()
+        try:
+            self._prune_expired_posts_if_any(conn, now)
+            filters = ["p.expires_at > ?", "p.kind = 'blocked'"]
+            params: list[Any] = [now]
+            if norm_scope:
+                filters.append("p.scope = ?")
+                params.append(norm_scope)
+            if not include_resolved:
+                filters.append(
+                    "NOT EXISTS ("
+                    "SELECT 1 FROM collab_posts d "
+                    "WHERE d.expires_at > ? "
+                    "AND d.kind = 'done' "
+                    "AND d.scope = p.scope "
+                    "AND d.thread_id = p.thread_id "
+                    "AND d.seq > p.seq"
+                    ")"
+                )
+                params.append(now)
+            rows = conn.execute(
+                f"SELECT p.* FROM collab_posts p WHERE {' AND '.join(filters)} ORDER BY p.seq ASC LIMIT ?",
+                (*params, eff_limit),
+            ).fetchall()
+            items = []
+            for r in rows:
+                item = self._post_row_to_dict(r)
+                item["age_sec"] = max(0, int(now - float(r["created_at"])))
+                items.append(item)
+            return {"items": items, "count": len(items), "trust_note": UNTRUSTED_COLLAB_NOTE}
         finally:
             conn.close()
 
