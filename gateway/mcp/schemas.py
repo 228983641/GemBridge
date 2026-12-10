@@ -470,7 +470,7 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "structured": {
                     "type": "object",
                     "additionalProperties": {"type": "string"},
-                    "description": "blocked: blocked_by/unblocked_by/advances_while_blocked; done: diff/tests/risks/next_step.",
+                    "description": "blocked: blocked_by/unblocked_by/advances_while_blocked; done: diff/tests/risks/next_step plus optional report (workspace-relative path to the full report file).",
                 },
                 "require_structured": {"type": "boolean", "default": False},
                 "since_seq": {"type": "integer", "minimum": 0},
