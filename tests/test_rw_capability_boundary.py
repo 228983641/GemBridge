@@ -615,10 +615,12 @@ class TestRwCapabilityBoundary(unittest.TestCase):
                     self.assertLessEqual(len(instr), 1400)
                     self.assertIn("READ-ONLY", instr.upper())
 
-                    # Corrupt DB max_profile fails closed to readonly
+                    # Corrupt DB max_profile fails closed to readonly (clear warm cache to simulate cold DB lookup)
                     with contextlib.closing(sqlite3.connect(str(ctx.oauth_store.db_path))) as conn:
                         conn.execute("UPDATE oauth_grants SET max_profile='corrupt_value' WHERE family_id=?", (std_grant["family_id"],))
                         conn.commit()
+                    if hasattr(ctx.oauth_store, "_access_cache"):
+                        ctx.oauth_store._access_cache.clear()
                     st_corrupt, _, d_corrupt = await _asgi_req(
                         app, "POST", "/v1/files/write", payload={"path": "c.txt", "content": "no"}, token=std_grant["access_token"]
                     )
