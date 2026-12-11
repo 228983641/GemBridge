@@ -53,8 +53,18 @@ MAX_OUTPUT_CHARS = 32000
 MIN_OUTPUT_CHARS = 4000
 MAX_OUTPUT_CHARS_CEILING = 80000
 MAX_EXTRA_PATH_ENTRIES = 16
+def _resolve_max_job_timeout() -> int:
+    raw = os.environ.get("TASK_GATEWAY_MAX_JOB_TIMEOUT_SEC", "").strip()
+    if raw:
+        try:
+            return max(60, min(3600, int(raw)))
+        except ValueError:
+            pass
+    return 600
+
+
 MAX_SYNC_TIMEOUT = 30
-MAX_JOB_TIMEOUT = 600
+MAX_JOB_TIMEOUT = _resolve_max_job_timeout()
 MAX_CONCURRENT_JOBS = 3
 MAX_CONCURRENT_SYNC = 6
 DEFAULT_LIMIT_CONCURRENCY = 256

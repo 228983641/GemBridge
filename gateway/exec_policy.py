@@ -72,6 +72,12 @@ ALLOWED_ENV_KEYS = frozenset(
         "NUMBER_OF_PROCESSORS",
         "OS",
         "USERNAME",
+        "USERDOMAIN",
+        "COMPUTERNAME",
+        "ALLUSERSPROFILE",
+        "PUBLIC",
+        "PSMODULEPATH",
+        "SESSIONNAME",
         "USER",
         "LOGNAME",
         "SHELL",
@@ -2274,13 +2280,27 @@ def _kill_proc_tree(pid: int) -> None:
                 pass
 
 
+def _trim_bounded_utf8(buf: bytearray, max_bytes: int, marker: bytes) -> None:
+    """Trim byte buffer in-place to ~80% of `max_bytes` on UTF-8 boundaries (amortized O(1))."""
+    if len(buf) <= max_bytes:
+        return
+    budget = max(0, max_bytes - len(marker))
+    target = max(0, int(budget * 0.80)) if budget >= 256 else budget
+    keep_head = target // 3
+    keep_tail = target - keep_head
+    while keep_head > 0 and keep_head < len(buf) and (buf[keep_head] & 0xC0) == 0x80:
+        keep_head -= 1
+    tail_start = max(keep_head, len(buf) - keep_tail)
+    while tail_start < len(buf) and (buf[tail_start] & 0xC0) == 0x80:
+        tail_start += 1
+    trimmed = bytes(buf[:keep_head]) + marker + bytes(buf[tail_start:])
+    buf[:] = trimmed
+
+
 def _append_bounded_bytes(buf: bytearray, chunk: bytes, max_bytes: int) -> bool:
     buf.extend(chunk)
     if len(buf) > max_bytes:
-        keep_head = max_bytes // 3
-        keep_tail = max_bytes - keep_head
-        trimmed = bytes(buf[:keep_head]) + b"\n... [output buffer truncated] ...\n" + bytes(buf[-keep_tail:])
-        buf[:] = trimmed
+        _trim_bounded_utf8(buf, max_bytes, b"\n... [output buffer truncated] ...\n")
         return True
     return False
 
@@ -2358,7 +2378,13 @@ def _decode_bytes(b: bytes) -> str:
     try:
         return b.decode("utf-8")
     except UnicodeDecodeError:
-        return b.decode("gb18030", errors="replace")
+        parts: list[str] = []
+        for line in b.splitlines(keepends=True):
+            try:
+                parts.append(line.decode("utf-8"))
+            except UnicodeDecodeError:
+                parts.append(line.decode("gb18030", errors="replace"))
+        return "".join(parts)
 
 
 def _truncate(text: str, limit: int = MAX_OUTPUT_CHARS) -> tuple[str, bool]:

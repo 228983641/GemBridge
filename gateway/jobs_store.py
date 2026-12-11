@@ -19,7 +19,13 @@ from typing import Any
 from starlette.requests import Request
 
 from .context import GatewayContext
-from .exec_policy import _format_proc_output, _kill_proc_tree, _safe_subprocess_env
+from .exec_policy import (
+    _decode_bytes,
+    _format_proc_output,
+    _kill_proc_tree,
+    _safe_subprocess_env,
+    _trim_bounded_utf8,
+)
 from .security import audit_event
 
 
@@ -65,10 +71,17 @@ def _init_jobs_db(ctx: GatewayContext) -> None:
                 started_at REAL,
                 finished_at REAL,
                 timeout_sec INTEGER NOT NULL,
-                error TEXT DEFAULT ''
+                error TEXT DEFAULT '',
+                stdout_total_chars INTEGER DEFAULT 0,
+                stderr_total_chars INTEGER DEFAULT 0
             )
             """
         )
+        cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(jobs)").fetchall()}
+        if "stdout_total_chars" not in cols:
+            conn.execute("ALTER TABLE jobs ADD COLUMN stdout_total_chars INTEGER DEFAULT 0")
+        if "stderr_total_chars" not in cols:
+            conn.execute("ALTER TABLE jobs ADD COLUMN stderr_total_chars INTEGER DEFAULT 0")
         conn.execute(
             "UPDATE jobs SET status='failed', error='gateway restarted', finished_at=? WHERE status IN ('queued','running')",
             (time.time(),),
@@ -201,10 +214,22 @@ def _run_job_worker(
     base_root: Path | None = None,
     caller_author: str = "",
 ) -> None:
-    if not ctx.job_semaphore.acquire(timeout=30.0):
+    queue_wait_cap = min(max(30.0, float(timeout_sec)), 300.0)
+    queue_deadline = time.monotonic() + queue_wait_cap
+    acquired = False
+    while time.monotonic() < queue_deadline:
+        if ctx.shutdown_event.is_set():
+            break
+        q_row = _db_exec(ctx, "SELECT status FROM jobs WHERE job_id=?", (job_id,), fetchone=True)
+        if not q_row or q_row["status"] == "cancelled":
+            return
+        if ctx.job_semaphore.acquire(timeout=0.5):
+            acquired = True
+            break
+    if not acquired:
         _db_exec(
             ctx,
-            "UPDATE jobs SET status='failed', error='concurrency queue timeout', finished_at=? WHERE job_id=?",
+            "UPDATE jobs SET status='failed', error='concurrency queue timeout', finished_at=? WHERE job_id=? AND status='queued'",
             (time.time(), job_id),
         )
         _signal_job_event(ctx, job_id)
@@ -243,19 +268,23 @@ def _run_job_worker(
         buf_lock = threading.Lock()
         out_buf = bytearray()
         err_buf = bytearray()
-        buf_state = {"dirty": False, "overflow": False}
+        buf_state = {
+            "dirty": False,
+            "overflow": False,
+            "out_chars": 0,
+            "err_chars": 0,
+        }
         max_live_buf = ctx.max_live_job_buf_bytes
+        marker_live = b"\n... [live buffer truncated] ...\n"
 
-        def _append_bounded(buf: bytearray, chunk: bytes) -> None:
+        def _append_bounded(buf: bytearray, chunk: bytes, count_key: str) -> None:
+            buf_state[count_key] = int(buf_state[count_key]) + len(_decode_bytes(chunk))
             buf.extend(chunk)
             if len(buf) > max_live_buf:
                 buf_state["overflow"] = True
-                keep_head = max_live_buf // 3
-                keep_tail = max_live_buf - keep_head
-                trimmed = bytes(buf[:keep_head]) + b"\n... [live buffer truncated] ...\n" + bytes(buf[-keep_tail:])
-                buf[:] = trimmed
+                _trim_bounded_utf8(buf, max_live_buf, marker_live)
 
-        def _drain_stream(stream: Any, target_buf: bytearray) -> None:
+        def _drain_stream(stream: Any, target_buf: bytearray, count_key: str) -> None:
             if stream is None:
                 return
             read_fn = getattr(stream, "read1", stream.read)
@@ -265,7 +294,7 @@ def _run_job_worker(
                     if not chunk:
                         break
                     with buf_lock:
-                        _append_bounded(target_buf, chunk)
+                        _append_bounded(target_buf, chunk, count_key)
                         buf_state["dirty"] = True
             except Exception:
                 pass
@@ -275,8 +304,8 @@ def _run_job_worker(
                 except Exception:
                     pass
 
-        t_out = threading.Thread(target=_drain_stream, args=(proc.stdout, out_buf), daemon=True)
-        t_err = threading.Thread(target=_drain_stream, args=(proc.stderr, err_buf), daemon=True)
+        t_out = threading.Thread(target=_drain_stream, args=(proc.stdout, out_buf, "out_chars"), daemon=True)
+        t_err = threading.Thread(target=_drain_stream, args=(proc.stderr, err_buf, "err_chars"), daemon=True)
         t_out.start()
         t_err.start()
 
@@ -311,6 +340,8 @@ def _run_job_worker(
                         snap_out = _safe_live_prefix(bytes(out_buf))
                         snap_err = _safe_live_prefix(bytes(err_buf))
                         overflow = buf_state["overflow"]
+                        live_out_chars = int(buf_state["out_chars"])
+                        live_err_chars = int(buf_state["err_chars"])
                         buf_state["dirty"] = False
                 if dirty and (snap_out or snap_err):
                     s_out, t1 = _format_proc_output(ctx, snap_out)
@@ -318,10 +349,12 @@ def _run_job_worker(
                     if tool == "rg" and s_out:
                         from .exec_policy import filter_rg_sensitive_output
                         s_out = filter_rg_sensitive_output(ctx, cwd_resolved, s_out)
+                    eff_out_total = max(len(s_out), live_out_chars if (t1 or overflow) else len(s_out))
+                    eff_err_total = max(len(s_err), live_err_chars if (t2 or overflow) else len(s_err))
                     _db_exec(
                         ctx,
-                        "UPDATE jobs SET stdout=?, stderr=?, truncated=? WHERE job_id=? AND status='running'",
-                        (s_out, s_err, int(t1 or t2 or overflow), job_id),
+                        "UPDATE jobs SET stdout=?, stderr=?, truncated=?, stdout_total_chars=?, stderr_total_chars=? WHERE job_id=? AND status='running'",
+                        (s_out, s_err, int(t1 or t2 or overflow), eff_out_total, eff_err_total, job_id),
                     )
                     last_flush = now_m
             time.sleep(0.15)
@@ -341,6 +374,8 @@ def _run_job_worker(
             final_out_b = bytes(out_buf)
             final_err_b = bytes(err_buf)
             overflow_any = buf_state["overflow"]
+            final_out_chars = int(buf_state["out_chars"])
+            final_err_chars = int(buf_state["err_chars"])
 
         out_s, tr1 = _format_proc_output(ctx, final_out_b)
         if tool == "rg" and out_s:
@@ -348,12 +383,14 @@ def _run_job_worker(
             out_s = filter_rg_sensitive_output(ctx, cwd_resolved, out_s)
         err_s, tr2 = _format_proc_output(ctx, final_err_b)
         trunc_flag = int(tr1 or tr2 or overflow_any)
+        fin_out_total = max(len(out_s), final_out_chars if (tr1 or overflow_any) else len(out_s))
+        fin_err_total = max(len(err_s), final_err_chars if (tr2 or overflow_any) else len(err_s))
         row_after = _db_exec(ctx, "SELECT status FROM jobs WHERE job_id=?", (job_id,), fetchone=True)
         if row_after and row_after["status"] == "cancelled":
             _db_exec(
                 ctx,
-                "UPDATE jobs SET stdout=?, stderr=?, truncated=?, exit_code=?, finished_at=? WHERE job_id=?",
-                (out_s, err_s, trunc_flag, proc.returncode, time.time(), job_id),
+                "UPDATE jobs SET stdout=?, stderr=?, truncated=?, stdout_total_chars=?, stderr_total_chars=?, exit_code=?, finished_at=? WHERE job_id=?",
+                (out_s, err_s, trunc_flag, fin_out_total, fin_err_total, proc.returncode, time.time(), job_id),
             )
             return
 
@@ -361,8 +398,8 @@ def _run_job_worker(
         err_msg = f"Timed out after {timeout_sec}s" if timed_out else ""
         _db_exec(
             ctx,
-            "UPDATE jobs SET status=?, exit_code=?, stdout=?, stderr=?, truncated=?, error=?, finished_at=? WHERE job_id=?",
-            (final_status, proc.returncode, out_s, err_s, trunc_flag, ctx.redact(err_msg), time.time(), job_id),
+            "UPDATE jobs SET status=?, exit_code=?, stdout=?, stderr=?, truncated=?, stdout_total_chars=?, stderr_total_chars=?, error=?, finished_at=? WHERE job_id=?",
+            (final_status, proc.returncode, out_s, err_s, trunc_flag, fin_out_total, fin_err_total, ctx.redact(err_msg), time.time(), job_id),
         )
     except Exception as exc:
         ctx.log.exception("Job %s error", job_id)

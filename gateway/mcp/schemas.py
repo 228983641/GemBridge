@@ -1065,10 +1065,10 @@ def build_effective_tool_defs(
             ann["destructiveHint"] = False
         elif spec.access == "write":
             ann["readOnlyHint"] = False
-            ann["destructiveHint"] = True
+            ann["destructiveHint"] = bool(ann.get("destructiveHint", True))
         else:
             ann["readOnlyHint"] = False
-            ann["destructiveHint"] = False
+            ann["destructiveHint"] = bool(ann.get("destructiveHint", False))
 
     if rt.mcp_hub is not None:
         list_fn = getattr(rt.mcp_hub, "list_exposed_tools", None)

@@ -242,7 +242,15 @@ def _check_tunnels() -> dict[str, Any]:
                     creationflags=CREATE_NO_WINDOW,
                 )
                 comb = f"{fn.stdout}\n{fn.stderr}".lower()
-                if fn.returncode == 0 and "not enabled" not in comb and "funnel is not" not in comb:
+                has_active_cfg = ("funnel on" in comb) or ("https://" in comb and "proxy" in comb)
+                if (
+                    fn.returncode == 0
+                    and has_active_cfg
+                    and "not enabled" not in comb
+                    and "funnel is not" not in comb
+                    and "no serve config" not in comb
+                    and "no funnel" not in comb
+                ):
                     funnel_ready = True
             except Exception:
                 pass

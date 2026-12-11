@@ -325,8 +325,14 @@ def _pid_alive(pid: int) -> bool:
         h = _KERNEL32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
         if not h:
             return False
-        _KERNEL32.CloseHandle(h)
-        return True
+        try:
+            exit_code = wintypes.DWORD(0)
+            ok = _KERNEL32.GetExitCodeProcess(h, ctypes.byref(exit_code))
+            if ok:
+                return int(exit_code.value) == 259  # STILL_ACTIVE
+            return False
+        finally:
+            _KERNEL32.CloseHandle(h)
     try:
         os.kill(pid, 0)
         return True

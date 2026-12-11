@@ -40,9 +40,19 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from starlette.routing import Route
 
+def _default_refresh_grace_s() -> float:
+    raw = os.environ.get("TASK_GATEWAY_OAUTH_REFRESH_GRACE_SEC", "").strip()
+    if raw:
+        try:
+            return max(0.0, min(300.0, float(raw)))
+        except ValueError:
+            pass
+    return 30.0
+
+
 OAUTH_ACCESS_TTL_S = 86400  # 24 hours
 OAUTH_REFRESH_TTL_S = 30 * 86400  # 30 days
-OAUTH_REFRESH_GRACE_S = 10.0  # 10s multi-tab refresh rotation grace window
+OAUTH_REFRESH_GRACE_S = _default_refresh_grace_s()  # multi-tab refresh rotation grace window
 OAUTH_ROTATED_REPLAY_RETENTION_S = 86400.0  # keep rotated rows 24h for family replay detection
 OAUTH_CODE_TTL_S = 300  # 5 minutes
 OAUTH_CSRF_TTL_S = 600  # 10 minutes
@@ -306,11 +316,12 @@ class OAuthStore:
         db_path: Path,
         api_token: str,
         *,
-        refresh_grace_sec: float = OAUTH_REFRESH_GRACE_S,
+        refresh_grace_sec: float | None = None,
     ) -> None:
         self.db_path = db_path
         self.api_token_fp = _sha256_hex(api_token)
-        self.refresh_grace_sec = max(0.0, float(refresh_grace_sec))
+        eff_grace = OAUTH_REFRESH_GRACE_S if refresh_grace_sec is None else refresh_grace_sec
+        self.refresh_grace_sec = max(0.0, float(eff_grace))
         self._lock = threading.Lock()
         self._dcr_hits: dict[str, collections.deque[float]] = {}
         # In-memory bounded grace cache: old_refresh_hash -> (expires_at, client_id, api_token_fp, family_id, token_resp)
@@ -324,22 +335,27 @@ class OAuthStore:
         self._mutation_seq = 0
         # Bounded positive access-token cache: access_hash -> (cache_until, hard_expires_at, api_token_fp, info)
         self._access_cache: collections.OrderedDict[str, tuple[float, float, str, dict[str, Any]]] = collections.OrderedDict()
-        self._on_revoke_callbacks: list[Callable[[], Any]] = []
+        self._on_revoke_callbacks: list[Callable[..., Any]] = []
         self._init_db()
 
-    def add_on_revoke_callback(self, cb: Callable[[], Any]) -> None:
+    def add_on_revoke_callback(self, cb: Callable[..., Any]) -> None:
         if not callable(cb):
             return
         with self._lock:
             if cb not in self._on_revoke_callbacks:
                 self._on_revoke_callbacks.append(cb)
 
-    def _fire_on_revoke(self) -> None:
+    def _fire_on_revoke(self, family_id: str | None = None) -> None:
         with self._lock:
             cbs = list(self._on_revoke_callbacks)
         for cb in cbs:
             try:
-                cb()
+                cb(family_id)
+            except TypeError:
+                try:
+                    cb()
+                except Exception:
+                    pass
             except Exception:
                 pass
 
@@ -1205,7 +1221,7 @@ class OAuthStore:
                 conn.close()
 
         if revoked_family:
-            self._fire_on_revoke()
+            self._fire_on_revoke(family_id or None)
         return None
 
     def resolve_access_token_fast(self, token: str) -> tuple[bool, dict[str, Any] | None]:
@@ -1503,7 +1519,7 @@ class OAuthStore:
             finally:
                 conn.close()
         if deleted_tokens > 0 or deleted_grants > 0:
-            self._fire_on_revoke()
+            self._fire_on_revoke(fid)
         return deleted_tokens
 
     def list_clients_summary(self) -> dict[str, Any]:
@@ -2323,9 +2339,7 @@ def build_oauth_routes(
             audit_event(ip, "POST", "/oauth/authorize", 302, {"client_id": client["client_id"], "decision": "denied"})
             return _redirect_with({"error": "access_denied", "state": state})
 
-        if is_ip_rate_limited(ip):
-            audit_event(ip, "POST", "/oauth/authorize", 429, {"reason": "auth_rate_limited"})
-            return _no_store_json({"error": "temporarily_unavailable", "error_description": "Too many failed token attempts"}, status_code=429)
+        rate_limited = is_ip_rate_limited(ip)
 
         try:
             clean_form_alias = validate_client_alias(raw_alias)
@@ -2371,13 +2385,29 @@ def build_oauth_routes(
         pairing_max_profile = "inherit"
         if submitted and eff_api_token and hmac.compare_digest(submitted, eff_api_token):
             auth_method = "gateway_token"
-        elif submitted:
+        elif submitted and not rate_limited:
             pairing_ok, pairing_alias, pairing_max_profile = await asyncio.to_thread(
                 oauth_store.consume_pairing_code_with_meta, submitted
             )
             if pairing_ok:
                 auth_method = "pairing_code"
+        elif submitted and rate_limited:
+            # Allow valid 8-char pairing code format during /mcp retry-storm 429 recovery
+            norm_sub = re.sub(r"[^2-9A-HJ-NP-Z]", "", submitted.upper())
+            if _PAIRING_CODE_RE.match(norm_sub):
+                pairing_ok, pairing_alias, pairing_max_profile = await asyncio.to_thread(
+                    oauth_store.consume_pairing_code_with_meta, submitted
+                )
+                if pairing_ok:
+                    auth_method = "pairing_code"
+
         if not auth_method:
+            if rate_limited:
+                audit_event(ip, "POST", "/oauth/authorize", 429, {"reason": "auth_rate_limited"})
+                return _no_store_json(
+                    {"error": "temporarily_unavailable", "error_description": "Too many failed token attempts"},
+                    status_code=429,
+                )
             record_auth_failure(ip)
             audit_event(ip, "POST", "/oauth/authorize", 401, {"client_id": client["client_id"], "reason": "bad_gateway_token"})
             new_csrf = await asyncio.to_thread(
@@ -2440,19 +2470,13 @@ def build_oauth_routes(
 
     async def handle_oauth_token(request: Request) -> JSONResponse:
         ip = client_ip(request)
-        if is_ip_rate_limited(ip):
-            return _no_store_json(
-                {"error": "invalid_request", "error_description": "Rate limited"},
-                status_code=429,
-                request=request,
-                allow_methods="POST, OPTIONS",
-            )
+        rate_limited = is_ip_rate_limited(ip)
         try:
             raw = await _read_bounded_bytes(request, MAX_FORM_BODY_BYTES)
             ct = (request.headers.get("content-type") or "").lower()
             if "application/json" in ct:
                 obj = json.loads(raw.decode("utf-8"))
-                params = {str(k): str(v) for k, v in obj.items()} if isinstance(obj, dict) else {}
+                params = {str(k): ("" if v is None else str(v)) for k, v in obj.items()} if isinstance(obj, dict) else {}
             else:
                 parsed = parse_qs(raw.decode("utf-8", errors="replace"), keep_blank_values=True)
                 params = {k: (v[0] if v else "") for k, v in parsed.items()}
@@ -2468,14 +2492,23 @@ def build_oauth_routes(
         cid = params.get("client_id", "") or _extract_basic_client_id(request)
 
         if grant_type == "authorization_code":
+            code_val = params.get("code", "")
+            # Allow genuine single-use authorization_code exchange even if prior /mcp retries tripped IP rate limit
             tok = await asyncio.to_thread(
                 oauth_store.exchange_code,
-                code=params.get("code", ""),
+                code=code_val,
                 client_id=cid,
                 redirect_uri=params.get("redirect_uri", ""),
                 code_verifier=params.get("code_verifier", ""),
-            )
+            ) if (not rate_limited or len(code_val) >= 16) else None
             if not tok:
+                if rate_limited:
+                    return _no_store_json(
+                        {"error": "invalid_request", "error_description": "Rate limited"},
+                        status_code=429,
+                        request=request,
+                        allow_methods="POST, OPTIONS",
+                    )
                 record_auth_failure(ip)
                 audit_event(ip, "POST", "/oauth/token", 400, {"grant_type": grant_type, "result": "invalid_grant"})
                 return _no_store_json(
@@ -2487,6 +2520,14 @@ def build_oauth_routes(
             audit_event(ip, "POST", "/oauth/token", 200, {"grant_type": grant_type, "client_id": cid})
             return _no_store_json(tok, status_code=200, request=request, allow_methods="POST, OPTIONS")
 
+        if rate_limited:
+            return _no_store_json(
+                {"error": "invalid_request", "error_description": "Rate limited"},
+                status_code=429,
+                request=request,
+                allow_methods="POST, OPTIONS",
+            )
+
         if grant_type == "refresh_token":
             tok = await asyncio.to_thread(
                 oauth_store.refresh,
@@ -2494,7 +2535,7 @@ def build_oauth_routes(
                 client_id=cid,
             )
             if not tok:
-                record_auth_failure(ip)
+                # Do NOT call record_auth_failure(ip) here so stale refresh retry storms never lock out /oauth/authorize
                 audit_event(ip, "POST", "/oauth/token", 400, {"grant_type": grant_type, "result": "invalid_grant"})
                 return _no_store_json(
                     {"error": "invalid_grant", "error_description": "Invalid or revoked refresh_token"},

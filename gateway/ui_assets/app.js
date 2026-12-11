@@ -57,7 +57,7 @@ let memDialogState = { mode: "create", id: "", seq: 0 };
 
 let lastSig = {
   ovModes: "", glance: "", oauth: "",
-  mounts: "", hub: "", hubPresets: "", procsList: "", jobs: "",
+  mounts: "", hub: "", hubPresets: "", toolsets: "", procsList: "", jobs: "",
   checkpoints: "", audit: "", obModes: "",
   memList: "", collabPosts: "", collabLeases: "", collabThreads: ""
 };
@@ -582,7 +582,6 @@ function hideToast() {
 
 function showToast(msg) {
   announce(msg);
-  if (document.querySelector("dialog[open]")) return;
   const el = document.getElementById("toast-pop");
   const txt = document.getElementById("toast-msg");
   if (!el || !txt) return;
@@ -1780,7 +1779,12 @@ function render(d) {
   renderAuditOnly();
 }
 
+let refreshInFlight = false;
+let pollSkipTicks = 0;
+
 async function refresh(manual) {
+  if (!manual && refreshInFlight) return;
+  refreshInFlight = true;
   try {
     const r = await fetch("/_local/api/overview", { cache: "no-store" });
     if (!r.ok) {
@@ -1793,6 +1797,7 @@ async function refresh(manual) {
       throw new Error("Invalid JSON response");
     }
     consecutiveFetchFailures = 0;
+    pollSkipTicks = 0;
     setConnectionState(false);
     render(data);
     if (manual) {
@@ -1805,12 +1810,15 @@ async function refresh(manual) {
     }
   } catch (e) {
     consecutiveFetchFailures += 1;
+    pollSkipTicks = Math.min(8, 2 ** Math.min(3, consecutiveFetchFailures));
     if (consecutiveFetchFailures >= 2 || manual) {
       setConnectionState(true);
     }
     if (manual) {
       showToast(tr().toastRefreshErr((e && e.message) ? e.message : "Network error"));
     }
+  } finally {
+    refreshInFlight = false;
   }
 }
 
@@ -3141,7 +3149,8 @@ document.addEventListener("click", async (ev) => {
       return;
     }
     if (act === "copy-cloud-prompt") {
-      await copyText(L.cloudQuotaPrompt, L.toastCloudPromptCopied);
+      await copyText(L.cloudQuotaPrompt);
+      showToast(L.toastCloudPromptCopied);
       return;
     }
     if (act === "open-vision-dialog") {
@@ -3759,5 +3768,9 @@ if (currentView === "memory") {
 setInterval(() => {
   if (document.hidden || document.querySelector("dialog[open]")) return;
   tickLeaseCountdowns();
+  if (pollSkipTicks > 0) {
+    pollSkipTicks -= 1;
+    return;
+  }
   refresh(false);
 }, 2000);

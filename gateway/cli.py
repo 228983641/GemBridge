@@ -273,7 +273,15 @@ def _is_tailscale_funnel_available() -> bool:
             creationflags=CREATE_NO_WINDOW,
         )
         combined = f"{proc.stdout}\n{proc.stderr}".lower()
-        if proc.returncode == 0 and "not enabled" not in combined and "funnel is not" not in combined:
+        has_active_cfg = ("funnel on" in combined) or ("https://" in combined and "proxy" in combined)
+        if (
+            proc.returncode == 0
+            and has_active_cfg
+            and "not enabled" not in combined
+            and "funnel is not" not in combined
+            and "no serve config" not in combined
+            and "no funnel" not in combined
+        ):
             return True
     except Exception:
         pass

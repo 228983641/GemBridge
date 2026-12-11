@@ -191,7 +191,7 @@ __CONSOLE_CSS__
               </div>
             </div>
             <div class="endpoint-btns pairing-controls">
-              <input type="text" class="input mono pairing-alias-input" id="pairing-alias-input" maxlength="48" placeholder="可选别名如 web-architect" aria-label="客户端别名">
+              <input type="text" class="input mono pairing-alias-input" id="pairing-alias-input" maxlength="32" placeholder="可选别名如 web-architect" aria-label="客户端别名">
               <select class="select mem-select" id="pairing-profile-select" aria-label="配对权限上限" style="width:auto;min-width:108px">
                 <option value="inherit" selected>跟随网关</option>
                 <option value="readonly">只读</option>
@@ -862,7 +862,7 @@ __CONSOLE_CSS__
   <div class="dlg-err" id="ga-err"></div>
   <div class="field">
     <label for="ga-alias-input" id="ga-alias-lbl">客户端别名</label>
-    <input type="text" class="input mono full" id="ga-alias-input" maxlength="48" placeholder="例如 web-architect / laptop-ide（留空清除别名）">
+    <input type="text" class="input mono full" id="ga-alias-input" maxlength="32" placeholder="例如 web-architect / laptop-ide（留空清除别名）">
   </div>
   <div class="dlg-actions">
     <button type="button" class="btn" id="ga-cancel" data-action="close-dialog" data-dialog="grant-alias-dialog" autofocus>取消</button>

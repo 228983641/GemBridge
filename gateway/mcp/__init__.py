@@ -107,7 +107,16 @@ class MCPServerRuntime:
             self._tools_list_cache.clear()
         return self.notify_hub.notify_tools_changed()
 
-    def on_oauth_revoke(self) -> None:
+    def on_oauth_revoke(self, family_id: str | None = None) -> None:
+        fid = str(family_id or "").strip()
+        if fid:
+            self.notify_hub.close_family(fid)
+            p_key = f"oauth:{fid}"
+            with self._session_clients_lock:
+                stale = [k for k in self._session_clients if k[0] == p_key]
+                for k in stale:
+                    self._session_clients.pop(k, None)
+            return
         self.notify_hub.close_all()
         with self._issued_sessions_lock:
             self._issued_sessions.clear()
@@ -143,14 +152,22 @@ class MCPServerRuntime:
         with self._issued_sessions_lock:
             return self._issued_sessions.pop(session_id, None) is not None
 
+    @staticmethod
+    def _session_client_principal_key(request: Request) -> str:
+        ident = getattr(getattr(request, "state", None), "caller_identity", None)
+        pid = str(getattr(ident, "principal_id", "") or "")
+        if pid.startswith("oauth:") and pid != "oauth:unknown":
+            return pid
+        return extract_token_fp(request)
+
     def attach_session_client_name(self, request: Request) -> None:
         raw_sid = (request.headers.get("mcp-session-id") or "").strip()
         if not raw_sid or not _SAFE_SESSION_ID_RE.match(raw_sid):
             return
-        tfp = extract_token_fp(request)
-        if not tfp:
+        pk = self._session_client_principal_key(request)
+        if not pk:
             return
-        key = (tfp, raw_sid)
+        key = (pk, raw_sid)
         with self._session_clients_lock:
             cname = self._session_clients.get(key)
             if cname:
@@ -167,10 +184,10 @@ class MCPServerRuntime:
         raw_cname = str(cinfo.get("name") or "").strip()
         if not raw_cname or not _SAFE_CLIENT_HDR_RE.match(raw_cname) or raw_cname.lower() in RESERVED_ALIASES:
             return
-        tfp = extract_token_fp(request)
-        if not tfp:
+        pk = self._session_client_principal_key(request)
+        if not pk:
             return
-        key = (tfp, session_id)
+        key = (pk, session_id)
         with self._session_clients_lock:
             self._session_clients[key] = raw_cname
             self._session_clients.move_to_end(key)
@@ -180,11 +197,11 @@ class MCPServerRuntime:
     def forget_session_client_name(self, request: Request, session_id: str) -> None:
         if not session_id:
             return
-        tfp = extract_token_fp(request)
-        if not tfp:
+        pk = self._session_client_principal_key(request)
+        if not pk:
             return
         with self._session_clients_lock:
-            self._session_clients.pop((tfp, session_id), None)
+            self._session_clients.pop((pk, session_id), None)
 
     def forget_session_by_id(self, session_id: str) -> None:
         if not session_id:

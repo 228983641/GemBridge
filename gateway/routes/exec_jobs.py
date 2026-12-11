@@ -653,12 +653,26 @@ async def handle_jobs_get(ctx: GatewayContext, request: Request) -> JSONResponse
 
     full_stdout = row.get("stdout") if isinstance(row.get("stdout"), str) else ""
     full_stderr = row.get("stderr") if isinstance(row.get("stderr"), str) else ""
-    out_total = len(full_stdout)
-    err_total = len(full_stderr)
+    stored_out_total = int(row.pop("stdout_total_chars", 0) or 0)
+    stored_err_total = int(row.pop("stderr_total_chars", 0) or 0)
+    out_total = max(len(full_stdout), stored_out_total)
+    err_total = max(len(full_stderr), stored_err_total)
     if stdout_offset is not None:
-        row["stdout"] = full_stdout[min(stdout_offset, out_total) :]
+        if out_total <= len(full_stdout):
+            row["stdout"] = full_stdout[min(stdout_offset, out_total) :]
+        elif stdout_offset >= out_total:
+            row["stdout"] = ""
+        else:
+            delta = min(len(full_stdout), out_total - stdout_offset)
+            row["stdout"] = full_stdout[-delta:] if delta > 0 else ""
     if stderr_offset is not None:
-        row["stderr"] = full_stderr[min(stderr_offset, err_total) :]
+        if err_total <= len(full_stderr):
+            row["stderr"] = full_stderr[min(stderr_offset, err_total) :]
+        elif stderr_offset >= err_total:
+            row["stderr"] = ""
+        else:
+            delta = min(len(full_stderr), err_total - stderr_offset)
+            row["stderr"] = full_stderr[-delta:] if delta > 0 else ""
 
     tail_raw = request.query_params.get("tail_chars", "").strip()
     if tail_raw:

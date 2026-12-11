@@ -353,7 +353,8 @@ def uninstall_windows_task(task_name: str = DEFAULT_TASK_NAME, *, dry_run: bool 
         "$ErrorActionPreference = 'Stop'; "
         "$t = Get-ScheduledTask -TaskName $env:LAGK_TASK_NAME -ErrorAction SilentlyContinue; "
         "if ($null -eq $t) { Write-Output 'NOT_FOUND' } "
-        "else { Unregister-ScheduledTask -TaskName $env:LAGK_TASK_NAME -Confirm:$false; Write-Output 'REMOVED' }"
+        "else { Stop-ScheduledTask -TaskName $env:LAGK_TASK_NAME -ErrorAction SilentlyContinue; "
+        "Unregister-ScheduledTask -TaskName $env:LAGK_TASK_NAME -Confirm:$false; Write-Output 'REMOVED' }"
     )
     try:
         proc = _run_ps(ps, {"LAGK_TASK_NAME": clean_name}, timeout=20)
@@ -656,7 +657,7 @@ def render_service(
     ephemeral, eph_msg = is_ephemeral_python()
     if plat in ("win32", "windows"):
         ps, env_vars = render_windows_task_script(resolved_home, task_name=clean_name)
-        env_lines = [f"$env:{k} = '{v}'" for k, v in env_vars.items()]
+        env_lines = [f"$env:{k} = '{v.replace(chr(39), chr(39) * 2)}'" for k, v in env_vars.items()]
         content = "# PowerShell Windows Scheduled Task definition (env-var safe)\n" + "\n".join(env_lines) + "\n" + ps + "\n"
         res: dict[str, Any] = {
             "ok": True,

@@ -120,6 +120,47 @@ def tool_err(payload: dict[str, Any]) -> dict[str, Any]:
     return {"content": [{"type": "text", "text": _compact_json(payload)}], "isError": True}
 
 
+_SCHEMA_SAVED_CHARS_CACHE: dict[tuple[Any, ...], int] = {}
+
+
+def _cached_schema_saved_chars(
+    eff_shell: bool,
+    eff_ro: bool,
+    eff_desktop: bool,
+    eff_mem: bool,
+    eff_dis: tuple[str, ...],
+) -> int:
+    key = (eff_shell, eff_ro, eff_desktop, eff_mem, eff_dis)
+    hit = _SCHEMA_SAVED_CHARS_CACHE.get(key)
+    if hit is not None:
+        return hit
+    active_defs = list_effective_native_tool_defs(
+        allow_shell=eff_shell,
+        read_only=eff_ro,
+        allow_desktop_handoff=eff_desktop,
+        builtin_memory=eff_mem,
+        disabled_toolsets=eff_dis,
+    )
+    full_defs = list_effective_native_tool_defs(
+        allow_shell=eff_shell,
+        read_only=eff_ro,
+        allow_desktop_handoff=eff_desktop,
+        builtin_memory=True,
+        disabled_toolsets=(),
+    )
+    active_native_chars, _ = estimate_schema_tokens(active_defs)
+    full_native_chars, _ = estimate_schema_tokens(full_defs)
+    saved = compute_schema_saved_chars(
+        full_native_count=len(full_defs),
+        full_native_chars=full_native_chars,
+        active_native_chars=active_native_chars,
+    )
+    if len(_SCHEMA_SAVED_CHARS_CACHE) >= 64:
+        _SCHEMA_SAVED_CHARS_CACHE.clear()
+    _SCHEMA_SAVED_CHARS_CACHE[key] = saved
+    return saved
+
+
 def emit_tool_metrics(
     rt: MCPServerRuntime,
     name: str,
@@ -161,27 +202,7 @@ def emit_tool_metrics(
         eff_desktop = bool(st.get("allow_desktop_handoff", False)) and not eff_ro
         eff_mem = bool(st.get("builtin_memory_enabled", True))
         eff_dis = normalize_disabled_toolsets(st.get("disabled_toolsets"))
-        active_defs = list_effective_native_tool_defs(
-            allow_shell=eff_shell,
-            read_only=eff_ro,
-            allow_desktop_handoff=eff_desktop,
-            builtin_memory=eff_mem,
-            disabled_toolsets=eff_dis,
-        )
-        full_defs = list_effective_native_tool_defs(
-            allow_shell=eff_shell,
-            read_only=eff_ro,
-            allow_desktop_handoff=eff_desktop,
-            builtin_memory=True,
-            disabled_toolsets=(),
-        )
-        active_native_chars, _ = estimate_schema_tokens(active_defs)
-        full_native_chars, _ = estimate_schema_tokens(full_defs)
-        schema_saved_chars = compute_schema_saved_chars(
-            full_native_count=len(full_defs),
-            full_native_chars=full_native_chars,
-            active_native_chars=active_native_chars,
-        )
+        schema_saved_chars = _cached_schema_saved_chars(eff_shell, eff_ro, eff_desktop, eff_mem, eff_dis)
         try:
             rt.on_tool_result(name, out_chars, output_saved_chars, schema_saved_chars)
         except TypeError:

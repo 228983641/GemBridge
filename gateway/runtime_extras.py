@@ -913,8 +913,21 @@ class PersistentProcessManager:
             return buf[: hdr_tail.start()], buf[hdr_tail.start() :]
         return buf, ""
 
+    @staticmethod
+    def _decode_mixed_chunk(data: bytes) -> str:
+        try:
+            return data.decode("utf-8")
+        except UnicodeDecodeError:
+            parts: list[str] = []
+            for line in data.splitlines(keepends=True):
+                try:
+                    parts.append(line.decode("utf-8"))
+                except UnicodeDecodeError:
+                    parts.append(line.decode("gb18030", errors="replace"))
+            return "".join(parts)
+
     def _reader_worker(self, mp: _ManagedProcess, stream: Any) -> None:
-        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        utf8_dec = codecs.getincrementaldecoder("utf-8")(errors="strict")
         read_fn = getattr(stream, "read1", None) or stream.read
         pending = ""
         try:
@@ -922,7 +935,12 @@ class PersistentProcessManager:
                 data = read_fn(4096)
                 if not data:
                     break
-                decoded = decoder.decode(data, final=False)
+                try:
+                    decoded = utf8_dec.decode(data, final=False)
+                except UnicodeDecodeError:
+                    buf_rem, _ = utf8_dec.getstate()
+                    utf8_dec.reset()
+                    decoded = self._decode_mixed_chunk(buf_rem + data)
                 if decoded:
                     combined = pending + decoded
                     emit, pending = self._split_clixml_pending(combined)
@@ -931,7 +949,9 @@ class PersistentProcessManager:
                         if cleaned:
                             with mp.lock:
                                 mp.stage_raw_output_locked(cleaned, self._redact_fn)
-            tail = pending + decoder.decode(b"", final=True)
+            buf_rem, _ = utf8_dec.getstate()
+            tail_decoded = self._decode_mixed_chunk(buf_rem) if buf_rem else ""
+            tail = pending + tail_decoded
             if tail:
                 cleaned = self._clean_fn(tail)
                 if cleaned:

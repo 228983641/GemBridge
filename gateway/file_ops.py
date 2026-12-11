@@ -1008,15 +1008,20 @@ def _decode_file_preserving_meta(raw: bytes) -> tuple[str, str, str, bool]:
         raise ValueError("Binary file cannot be patched")
     has_bom = raw.startswith(b"\xef\xbb\xbf")
     if has_bom:
-        decoded = raw[3:].decode("utf-8")
+        decoded = raw[3:].decode("utf-8", errors="strict")
         encoding = "utf-8"
     else:
         try:
-            decoded = raw.decode("utf-8")
+            decoded = raw.decode("utf-8", errors="strict")
             encoding = "utf-8"
         except UnicodeDecodeError:
-            decoded = raw.decode("gb18030", errors="replace")
-            encoding = "gb18030"
+            try:
+                decoded = raw.decode("gb18030", errors="strict")
+                encoding = "gb18030"
+            except UnicodeDecodeError as exc:
+                raise ValueError(
+                    "File contains bytes that are neither valid UTF-8 nor GB18030; refusing lossy patch"
+                ) from exc
     crlf_cnt = decoded.count("\r\n")
     lf_only_cnt = decoded.count("\n") - crlf_cnt
     native_eol = "\r\n" if (crlf_cnt > 0 and crlf_cnt >= lf_only_cnt) else "\n"
