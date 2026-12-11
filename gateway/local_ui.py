@@ -627,7 +627,7 @@ def build_local_ui_routes(
         try:
             res = await _invoke_cb(hub_refresh, name)
         except ValueError as exc:
-            audit_event("127.0.0.1", "POST", f"/_local/api/hub/{name}/refresh", 400, {"name": name, "error": str(exc)})
+            audit_event("127.0.0.1", "POST", f"/_local/api/hub/{name}/refresh", 400, {"name": name, "error": type(exc).__name__})
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400, headers=_NO_STORE)
         resp = _result_response(res, default_error_status=404)
         audit_event("127.0.0.1", "POST", f"/_local/api/hub/{name}/refresh", resp.status_code, {"name": name})
@@ -645,7 +645,7 @@ def build_local_ui_routes(
         try:
             res = await _invoke_cb(hub_delete, name)
         except ValueError as exc:
-            audit_event("127.0.0.1", "POST", f"/_local/api/hub/{name}/delete", 400, {"name": name, "error": str(exc)})
+            audit_event("127.0.0.1", "POST", f"/_local/api/hub/{name}/delete", 400, {"name": name, "error": type(exc).__name__})
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400, headers=_NO_STORE)
         resp = _result_response(res, default_error_status=404)
         audit_event("127.0.0.1", "POST", f"/_local/api/hub/{name}/delete", resp.status_code, {"name": name})
@@ -664,7 +664,7 @@ def build_local_ui_routes(
         try:
             res = await _invoke_cb(hub_batch, payload)
         except ValueError as exc:
-            audit_event("127.0.0.1", "POST", "/_local/api/hub/batch", 400, {"action": str(payload.get("action", ""))[:40], "error": str(exc)})
+            audit_event("127.0.0.1", "POST", "/_local/api/hub/batch", 400, {"action": str(payload.get("action", ""))[:40], "error": type(exc).__name__})
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400, headers=_NO_STORE)
         resp = _result_response(res, default_error_status=400)
         audit_event("127.0.0.1", "POST", "/_local/api/hub/batch", resp.status_code, {"action": str(payload.get("action", ""))[:40]})
@@ -682,7 +682,7 @@ def build_local_ui_routes(
         try:
             res = await _invoke_cb(hub_oauth_start, name)
         except ValueError as exc:
-            audit_event("127.0.0.1", "POST", f"/_local/api/hub/{name}/oauth/start", 400, {"name": name, "error": str(exc)})
+            audit_event("127.0.0.1", "POST", f"/_local/api/hub/{name}/oauth/start", 400, {"name": name, "error": type(exc).__name__})
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400, headers=_NO_STORE)
         resp = _result_response(res, default_error_status=400)
         audit_event("127.0.0.1", "POST", f"/_local/api/hub/{name}/oauth/start", resp.status_code, {"name": name})
@@ -700,7 +700,7 @@ def build_local_ui_routes(
         try:
             res = await _invoke_cb(hub_oauth_clear, name)
         except ValueError as exc:
-            audit_event("127.0.0.1", "POST", f"/_local/api/hub/{name}/oauth/clear", 400, {"name": name, "error": str(exc)})
+            audit_event("127.0.0.1", "POST", f"/_local/api/hub/{name}/oauth/clear", 400, {"name": name, "error": type(exc).__name__})
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400, headers=_NO_STORE)
         resp = _result_response(res, default_error_status=404)
         audit_event("127.0.0.1", "POST", f"/_local/api/hub/{name}/oauth/clear", resp.status_code, {"name": name})

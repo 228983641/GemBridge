@@ -10,6 +10,7 @@ let obSelectedMode = "power";
 let hdImportMode = "auto";
 let haTab = "form";
 let haTransport = "stdio";
+let haEditingName = "";
 let activeDiffCpId = "";
 let discoveredSources = [];
 let consecutiveFetchFailures = 0;
@@ -1496,7 +1497,7 @@ function renderHub(d) {
     const headerKeys = Array.isArray(s.header_keys) ? s.header_keys : [];
     const oauthConnected = !!s.oauth_connected;
     const errLower = String(s.last_error || "").toLowerCase();
-    const needsOAuth = isHttp && !oauthConnected && (errLower.includes("oauth") || errLower.includes("401") || errLower.includes("unauthorized") || errLower.includes("sign in"));
+    const needsOAuth = isHttp && !oauthConnected && (!!s.auth_required || errLower.includes("oauth") || errLower.includes("401") || errLower.includes("unauthorized") || errLower.includes("sign in"));
     const lastErr = String(s.last_error || "").trim();
     const stderrTail = String(s.stderr_tail || "").trim();
     const isErr = st === "error" || !!lastErr;
@@ -1519,10 +1520,12 @@ function renderHub(d) {
           (isRo ? '<span class="meta-tag" title="' + esc(L.hubRoTagTitle) + '">' + esc(L.hubRO) + '</span>' : '') +
         '</div>' +
         '<div class="hub-row-acts">' +
-          '<div class="seg" role="group">' +
+          '<div class="seg" role="group" aria-label="' + esc(s.name) + ' mode">' +
             '<button type="button" aria-pressed="' + String(mode === "direct") + '" data-action="hub-set-mode" data-name="' + esc(s.name) + '" data-mode="direct" title="' + esc(L.hubDirectTitle) + '">' + esc(L.hubDirect) + '</button>' +
             '<button type="button" aria-pressed="' + String(mode === "catalog") + '" data-action="hub-set-mode" data-name="' + esc(s.name) + '" data-mode="catalog" title="' + esc(L.hubCatalogTitle) + '">' + esc(L.hubCatalog) + '</button>' +
           '</div>' +
+          '<button type="button" class="btn btn-ghost btn-xs" data-action="hub-toggle-ro" data-name="' + esc(s.name) + '" data-next="' + String(!isRo) + '" title="' + esc(L.hubRoTagTitle) + '">' + esc(isRo ? "RW" : L.hubRO) + '</button>' +
+          '<button type="button" class="btn btn-ghost btn-xs" data-action="hub-edit" data-name="' + esc(s.name) + '">' + esc(L.hubEdit) + '</button>' +
           (isHttp ? '<button type="button" class="btn btn-ghost btn-xs" data-action="hub-oauth-start" data-name="' + esc(s.name) + '">' + esc(oauthConnected ? L.hubOAuthReauth : L.hubOAuthSignIn) + '</button>' : '') +
           (isHttp && oauthConnected ? '<button type="button" class="btn btn-ghost btn-xs" data-action="hub-oauth-clear" data-name="' + esc(s.name) + '">' + esc(L.hubOAuthClear) + '</button>' : '') +
           '<button type="button" class="btn btn-ghost btn-xs" data-action="hub-refresh" data-name="' + esc(s.name) + '">' + esc(L.hubRefresh) + '</button>' +
@@ -1977,13 +1980,17 @@ async function doHubImport() {
     bySource.get(g.path).push(s.name);
   });
   let totalImported = 0;
+  let totalSkipped = 0;
   try {
     for (const [source_path, names] of bySource.entries()) {
-      await apiPost("/_local/api/hub/import", { source_path, names, mode: hdImportMode });
-      totalImported += names.length;
+      const res = await apiPost("/_local/api/hub/import", { source_path, names, mode: hdImportMode });
+      const imp = Array.isArray(res?.imported_names) ? res.imported_names.length : names.length;
+      const skip = Array.isArray(res?.skipped) ? res.skipped.length : 0;
+      totalImported += imp;
+      totalSkipped += skip;
     }
     closeModal("hub-discover-dialog");
-    showToast(tr().toastHubImported(totalImported));
+    showToast(totalSkipped > 0 ? tr().toastHubImportedPartial(totalImported, totalSkipped) : tr().toastHubImported(totalImported));
     refresh(false);
     loadHubPresets(false);
     setTimeout(() => refresh(false), 3000);
@@ -2010,40 +2017,67 @@ async function doHubUpsert() {
   const read_only = !!document.getElementById("ha-ro").checked;
 
   let payload;
+  const isEditing = !!haEditingName;
   if (haTab === "form") {
-    const name = document.getElementById("ha-name").value.trim();
+    const name = (haEditingName || document.getElementById("ha-name").value).trim();
     if (haTransport === "http") {
       const url = document.getElementById("ha-url").value.trim();
       if (!name || !url) { setDlgErr("ha-err", L.haNeedNameUrl); return; }
       const headers = {};
-      document.getElementById("ha-headers").value.split(/\r?\n/).forEach(line => {
-        const raw = line.trim();
-        if (!raw) return;
+      const hdrLines = document.getElementById("ha-headers").value.split(/\r?\n/);
+      for (const lineRaw of hdrLines) {
+        const raw = lineRaw.trim();
+        if (!raw) continue;
         const colonIdx = raw.indexOf(":");
         const eqIdx = raw.indexOf("=");
         const idx = (colonIdx > 0 && (eqIdx < 0 || colonIdx < eqIdx)) ? colonIdx : eqIdx;
-        if (idx > 0) {
-          const k = raw.slice(0, idx).trim();
-          const v = raw.slice(idx + 1).trim();
-          if (k) headers[k] = v;
-        }
-      });
-      payload = { name, transport: "http", url, headers, mode, read_only, enabled: true };
+        if (idx <= 0) { setDlgErr("ha-err", L.haBadHeaderLine(raw.slice(0, 60))); return; }
+        const k = raw.slice(0, idx).trim();
+        const v = raw.slice(idx + 1).trim();
+        if (!k) { setDlgErr("ha-err", L.haBadHeaderLine(raw.slice(0, 60))); return; }
+        headers[k] = v;
+      }
+      const hasNewHdrs = Object.keys(headers).length > 0;
+      payload = {
+        name,
+        transport: "http",
+        url,
+        headers,
+        preserve_existing_headers: isEditing ? !hasNewHdrs : false,
+        mode,
+        read_only,
+        enabled: true,
+      };
     } else {
       const command = document.getElementById("ha-cmd").value.trim();
       if (!name || !command) { setDlgErr("ha-err", L.haNeedNameCmd); return; }
       const args = parseSimpleArgs(document.getElementById("ha-args").value);
       const cwd = document.getElementById("ha-cwd").value.trim();
       const env = {};
-      document.getElementById("ha-env").value.split(/\r?\n/).forEach(line => {
-        const idx = line.indexOf("=");
-        if (idx > 0) {
-          const k = line.slice(0, idx).trim();
-          const v = line.slice(idx + 1).trim();
-          if (k) env[k] = v;
-        }
-      });
-      payload = { name, transport: "stdio", command, args, cwd, env, mode, read_only, enabled: true };
+      const envLines = document.getElementById("ha-env").value.split(/\r?\n/);
+      for (const lineRaw of envLines) {
+        const raw = lineRaw.trim();
+        if (!raw) continue;
+        const idx = raw.indexOf("=");
+        if (idx <= 0) { setDlgErr("ha-err", L.haBadEnvLine(raw.slice(0, 60))); return; }
+        const k = raw.slice(0, idx).trim();
+        const v = raw.slice(idx + 1).trim();
+        if (!k) { setDlgErr("ha-err", L.haBadEnvLine(raw.slice(0, 60))); return; }
+        env[k] = v;
+      }
+      const hasNewEnv = Object.keys(env).length > 0;
+      payload = {
+        name,
+        transport: "stdio",
+        command,
+        args,
+        cwd,
+        env,
+        preserve_existing_env: isEditing ? !hasNewEnv : false,
+        mode,
+        read_only,
+        enabled: true,
+      };
     }
   } else {
     const rawJson = (document.getElementById("ha-json").value || "").trim();
@@ -2057,6 +2091,7 @@ async function doHubUpsert() {
     showToast(L.toastHubUpdated);
     refresh(false);
     loadHubPresets(false);
+    setTimeout(() => refresh(false), 1800);
   } catch (e) {
     setDlgErr("ha-err", e.message);
   }
@@ -3362,8 +3397,13 @@ document.addEventListener("click", async (ev) => {
 
     if (act === "open-hub-add") {
       setDlgErr("ha-err", "");
+      haEditingName = "";
       haTab = "form";
       haTransport = "stdio";
+      setText("ha-title", L.haTitle);
+      setText("ha-sub", L.haSub);
+      document.getElementById("ha-name").disabled = false;
+      document.getElementById("ha-tab-seg").hidden = false;
       document.querySelectorAll("[data-ha-tab]").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.haTab === "form")));
       document.getElementById("ha-panel-form").hidden = false;
       document.getElementById("ha-panel-json").hidden = true;
@@ -3380,6 +3420,38 @@ document.addEventListener("click", async (ev) => {
       document.getElementById("ha-json").value = "";
       document.getElementById("ha-mode").value = "catalog";
       document.getElementById("ha-ro").checked = false;
+      openModal("hub-add-dialog");
+      return;
+    }
+    if (act === "hub-edit") {
+      const name = actEl.dataset.name;
+      const srv = (latestData?.mcp_hub?.servers || []).find(x => x.name === name);
+      if (!srv) return;
+      setDlgErr("ha-err", "");
+      haEditingName = srv.name;
+      haTab = "form";
+      haTransport = (srv.transport || "stdio") === "http" ? "http" : "stdio";
+      setText("ha-title", L.haEditTitle(srv.name));
+      setText("ha-sub", L.haPreserveSecretHint);
+      const nameEl = document.getElementById("ha-name");
+      nameEl.value = srv.name;
+      nameEl.disabled = true;
+      document.getElementById("ha-tab-seg").hidden = true;
+      document.querySelectorAll("[data-ha-tab]").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.haTab === "form")));
+      document.getElementById("ha-panel-form").hidden = false;
+      document.getElementById("ha-panel-json").hidden = true;
+      document.querySelectorAll("[data-ha-transport]").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.haTransport === haTransport)));
+      document.getElementById("ha-panel-stdio").hidden = haTransport !== "stdio";
+      document.getElementById("ha-panel-http").hidden = haTransport !== "http";
+      document.getElementById("ha-cmd").value = srv.command || "";
+      document.getElementById("ha-args").value = Array.isArray(srv.args) ? srv.args.map(a => /[\s"']/.test(a) ? JSON.stringify(a) : a).join(" ") : "";
+      document.getElementById("ha-cwd").value = srv.cwd || "";
+      document.getElementById("ha-env").value = "";
+      document.getElementById("ha-url").value = srv.url || "";
+      document.getElementById("ha-headers").value = "";
+      document.getElementById("ha-json").value = "";
+      document.getElementById("ha-mode").value = srv.mode === "catalog" ? "catalog" : "direct";
+      document.getElementById("ha-ro").checked = !!srv.read_only;
       openModal("hub-add-dialog");
       return;
     }
@@ -3427,19 +3499,39 @@ document.addEventListener("click", async (ev) => {
     }
     if (act === "hub-oauth-start") {
       const name = actEl.dataset.name;
-      const res = await apiPost("/_local/api/hub/" + encodeURIComponent(name) + "/oauth/start", {});
-      if (res && res.authorize_url) {
-        window.open(res.authorize_url, "_blank", "noopener");
+      actEl.disabled = true;
+      const popup = window.open("", "_blank");
+      if (popup) popup.opener = null;
+      try {
+        const res = await apiPost("/_local/api/hub/" + encodeURIComponent(name) + "/oauth/start", {});
+        const authUrl = String(res?.authorize_url || "");
+        if (!/^https?:\/\//i.test(authUrl)) {
+          if (popup && !popup.closed) popup.close();
+          throw new Error("Invalid authorize_url returned from server");
+        }
+        if (popup && !popup.closed) {
+          popup.location.href = authUrl;
+          showToast(L.toastHubOAuthStarted(name));
+        } else {
+          showToast(L.toastHubOAuthBlocked(authUrl), true);
+        }
+        setTimeout(() => refresh(false), 3000);
+        setTimeout(() => refresh(false), 8000);
+      } catch (e) {
+        if (popup && !popup.closed) popup.close();
+        throw e;
+      } finally {
+        actEl.disabled = false;
       }
-      showToast(L.toastHubOAuthStarted(name));
-      setTimeout(() => refresh(false), 3000);
       return;
     }
     if (act === "hub-oauth-clear") {
       const name = actEl.dataset.name;
-      await apiPost("/_local/api/hub/" + encodeURIComponent(name) + "/oauth/clear", {});
-      showToast(L.toastHubOAuthCleared(name));
-      refresh(false);
+      openConfirm(L.hubOAuthClearConfirmTitle(name), L.hubOAuthClearConfirmDesc, L.hubOAuthClear, async () => {
+        await apiPost("/_local/api/hub/" + encodeURIComponent(name) + "/oauth/clear", {});
+        showToast(L.toastHubOAuthCleared(name));
+        refresh(false);
+      });
       return;
     }
     if (act === "hub-refresh") {

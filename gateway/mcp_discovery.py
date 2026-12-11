@@ -36,7 +36,7 @@ import tomllib
 from typing import Any, Iterable, Sequence
 
 from . import config as cfg
-from .mcp_http_client import VALID_TRANSPORTS, validate_http_headers, validate_http_url
+from .mcp_http_client import VALID_TRANSPORTS, redact_url_secrets, validate_http_headers, validate_http_url
 
 log = logging.getLogger("gembridge.mcp_discovery")
 
@@ -769,7 +769,7 @@ def _expand_config_vars(
 def _infer_server_transport(raw: dict[str, Any]) -> str:
     """Infer validated transport ('stdio' | 'http') from an explicit field or URL/command shape."""
     explicit = str(raw.get("transport") or raw.get("type") or "").strip().lower()
-    if explicit in ("http", "streamable-http", "streamablehttp", "remote"):
+    if explicit in ("http", "streamable-http", "streamable_http", "streamablehttp", "remote"):
         return "http"
     if explicit == "stdio":
         return "stdio"
@@ -837,14 +837,23 @@ def _extract_servers_from_doc(
 
             cmd = entry.get("command")
             has_cmd = isinstance(cmd, str) and bool(cmd.strip())
-            if raw_url and not has_cmd:
+            is_explicit_http = transport_type in ("http", "streamable-http", "streamable_http", "streamablehttp", "remote")
+            if raw_url and (is_explicit_http or not has_cmd):
                 url_exp = _expand_config_vars(
                     raw_url,
                     source_path=source_path,
                     workspace_root=workspace_root,
                     user_home=user_home,
                 )
-                raw_hdrs = entry.get("headers") if isinstance(entry.get("headers"), dict) else entry.get("httpHeaders")
+                raw_hdrs = (
+                    entry.get("headers")
+                    if isinstance(entry.get("headers"), dict)
+                    else (
+                        entry.get("httpHeaders")
+                        if isinstance(entry.get("httpHeaders"), dict)
+                        else entry.get("http_headers")
+                    )
+                )
                 hdrs_clean: dict[str, str] = {}
                 if isinstance(raw_hdrs, dict):
                     for hk, hv in raw_hdrs.items():
@@ -978,12 +987,13 @@ def discover_local_configs(
             transport = spec.get("transport", "stdio")
             env_keys = sorted(k for k in spec.get("env", {}).keys() if not is_forbidden_env_key(k))
             header_keys = sorted(spec.get("headers", {}).keys())
+            masked_url, _ = redact_url_secrets(spec.get("url", "")) if transport == "http" else ("", [])
             server_items.append(
                 {
                     "name": srv_name,
                     "suggested_name": suggested,
                     "transport": transport,
-                    "url": spec.get("url", ""),
+                    "url": masked_url,
                     "header_keys": header_keys,
                     "command": spec.get("command", ""),
                     "args": list(spec.get("args", [])),
@@ -1395,7 +1405,11 @@ def _normalize_server_entry(
         if not (isinstance(raw_url, str) and raw_url.strip()):
             raw_url = raw.get("serverUrl") or raw.get("httpUrl") or ""
         clean_url = validate_http_url(str(raw_url or ""))
-        raw_hdrs = raw.get("headers") if "headers" in raw else raw.get("httpHeaders")
+        raw_hdrs = (
+            raw.get("headers")
+            if "headers" in raw
+            else (raw.get("httpHeaders") if "httpHeaders" in raw else raw.get("http_headers"))
+        )
         clean_headers = validate_http_headers(raw_hdrs)
         return {
             "transport": "http",

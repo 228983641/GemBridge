@@ -454,8 +454,20 @@ async def _ui_hub_batch(ctx: GatewayContext, payload: dict[str, Any]) -> dict[st
 async def _ui_hub_upsert(ctx: GatewayContext, payload: dict[str, Any]) -> dict[str, Any]:
     upsert_async = getattr(ctx.mcp_hub, "upsert_from_json_async", None)
     if callable(upsert_async):
-        return await upsert_async(payload)
-    return ctx.mcp_hub.upsert_from_json(payload)
+        res = await upsert_async(payload)
+    else:
+        res = ctx.mcp_hub.upsert_from_json(payload)
+    srv_list = res.get("servers") if isinstance(res.get("servers"), list) else (
+        [res["server"]] if isinstance(res.get("server"), dict) else []
+    )
+    enabled_names = [str(s["name"]) for s in srv_list if isinstance(s, dict) and s.get("enabled") and s.get("name")]
+    probe_many = getattr(ctx.mcp_hub, "probe_servers", None)
+    if enabled_names and callable(probe_many):
+        try:
+            asyncio.create_task(probe_many(enabled_names, concurrency=4))
+        except RuntimeError:
+            pass
+    return res
 
 
 async def _ui_hub_toggle(ctx: GatewayContext, name: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -504,6 +516,8 @@ async def _ui_hub_oauth_start(ctx: GatewayContext, name: str) -> dict[str, Any]:
         return {"ok": False, "error": str(exc), "status_code": 404}
     except ValueError as exc:
         return {"ok": False, "error": str(exc), "status_code": 400}
+    except Exception as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:240]}", "status_code": 502}
 
 
 async def _ui_hub_oauth_clear(ctx: GatewayContext, name: str) -> dict[str, Any]:

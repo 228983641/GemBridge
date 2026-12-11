@@ -104,6 +104,8 @@ from .mcp_http_client import (  # noqa: F401
     VALID_TRANSPORTS,
     HttpRpcResult,
     RemoteOAuthStore,
+    _url_origin,
+    redact_url_secrets,
     send_http_delete_session,
     send_http_jsonrpc,
 )
@@ -244,6 +246,9 @@ class _ServerRuntime:
     name: str
     transport: str = "stdio"
     http_session_id: str = ""
+    http_url: str = ""
+    http_headers_snapshot: dict[str, str] = field(default_factory=dict)
+    auth_required: bool = False
     write_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     lifecycle_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     loop: asyncio.AbstractEventLoop | None = None
@@ -631,6 +636,18 @@ class McpHub:
                 if hk.strip().lower() in ("content-type", "accept", "user-agent"):
                     continue
                 secrets_set.add(hval)
+                # Strip auth scheme prefixes so bare echoed tokens are also redacted
+                for prefix in ("bearer ", "basic ", "token ", "apikey "):
+                    if hval.lower().startswith(prefix):
+                        bare = hval[len(prefix):].strip()
+                        if len(bare) >= MIN_SECRET_REDACT_LEN:
+                            secrets_set.add(bare)
+                        break
+            if entry.get("transport") == "http" and entry.get("url"):
+                _, q_secrets = redact_url_secrets(str(entry["url"]))
+                for qs_val in q_secrets:
+                    if len(qs_val) >= MIN_SECRET_REDACT_LEN:
+                        secrets_set.add(qs_val)
         for sec in self._oauth_store.collect_secrets(target_server):
             if len(sec) >= MIN_SECRET_REDACT_LEN:
                 secrets_set.add(sec)
@@ -693,12 +710,18 @@ class McpHub:
             }
             for t in cached_tools
         ]
+        masked_url, _ = redact_url_secrets(entry.get("url", "")) if entry.get("transport") == "http" else ("", [])
         return {
             "name": name,
             "transport": entry.get("transport", "stdio"),
-            "url": entry.get("url", ""),
+            "url": masked_url,
             "header_keys": sorted(entry.get("headers", {}).keys()),
-            "oauth_connected": self._oauth_store.has_token(name) if entry.get("transport") == "http" else False,
+            "oauth_connected": (
+                self._oauth_store.has_token(name, expected_url=entry.get("url", ""))
+                if entry.get("transport") == "http"
+                else False
+            ),
+            "auth_required": bool(rt and rt.auth_required),
             "command": entry["command"],
             "args": list(entry["args"]),
             "cwd": entry["cwd"],
@@ -810,6 +833,7 @@ class McpHub:
         skipped: list[dict[str, str]] = []
         changed_running: list[str] = []
 
+        clear_oauth_names: list[str] = []
         with self._config_lock:
             for src_name in requested:
                 spec = raw_servers.get(src_name)
@@ -844,16 +868,22 @@ class McpHub:
                     continue
                 if prev is not None and _config_fingerprint(prev) != _config_fingerprint(entry):
                     changed_running.append(hub_name)
+                if prev is not None and prev.get("transport") == "http":
+                    if entry.get("transport") != "http" or _url_origin(prev.get("url", "")) != _url_origin(entry.get("url", "")):
+                        clear_oauth_names.append(hub_name)
                 self._servers[hub_name] = entry
                 rt = self._runtimes.get(hub_name)
                 if rt is not None:
                     rt.restart_timestamps.clear()
                     rt.circuit_open_until = 0.0
                     rt.last_error = ""
+                    rt.auth_required = False
                 imported_names.append(hub_name)
 
             if imported_names:
                 self._save_config_locked()
+            for cn in clear_oauth_names:
+                self._oauth_store.clear_server(cn)
             masked_imported = [self._mask_server_entry(n, self._servers[n]) for n in imported_names]
 
         res = {
@@ -998,13 +1028,24 @@ class McpHub:
                 _config_fingerprint(prev) != _config_fingerprint(entry) or not entry["enabled"]
             ):
                 need_stop = True
+            should_clear_oauth = (
+                prev is not None
+                and prev.get("transport") == "http"
+                and (
+                    entry.get("transport") != "http"
+                    or _url_origin(prev.get("url", "")) != _url_origin(entry.get("url", ""))
+                )
+            )
             self._servers[hub_name] = entry
             rt = self._runtimes.get(hub_name)
             if rt is not None:
                 rt.restart_timestamps.clear()
                 rt.circuit_open_until = 0.0
                 rt.last_error = ""
+                rt.auth_required = False
             self._save_config_locked()
+            if should_clear_oauth:
+                self._oauth_store.clear_server(hub_name)
             masked = self._mask_server_entry(hub_name, entry)
         return hub_name, masked, need_stop
 
@@ -1127,7 +1168,15 @@ class McpHub:
         transport = _infer_server_transport(obj)
         raw_url = str(obj.get("url") or obj.get("serverUrl") or obj.get("httpUrl") or "").strip()
         url_val = _expand_config_vars(raw_url, workspace_root=ws_root, user_home=user_home) if raw_url else ""
-        raw_hdrs = obj.get("headers") if "headers" in obj else (obj.get("httpHeaders") if "httpHeaders" in obj else None)
+        raw_hdrs = (
+            obj.get("headers")
+            if "headers" in obj
+            else (
+                obj.get("httpHeaders")
+                if "httpHeaders" in obj
+                else (obj.get("http_headers") if "http_headers" in obj else None)
+            )
+        )
         if isinstance(raw_hdrs, dict):
             hdrs_val: Any = {
                 k: (_expand_config_vars(v, workspace_root=ws_root, user_home=user_home) if isinstance(v, str) else v)
@@ -1391,8 +1440,11 @@ class McpHub:
         """Stop any running child process/HTTP session, delete server from `mcp_hub.json`, and notify listeners."""
         self._capture_loop()
         hub_name = validate_server_name(name)
+        with self._config_lock:
+            if hub_name not in self._servers:
+                raise KeyError(f"Unknown MCP server: {hub_name}")
         await self.stop_server(hub_name)
-        self._oauth_store.clear_server(hub_name)
+        await asyncio.to_thread(self._oauth_store.clear_server, hub_name)
         with self._config_lock:
             if hub_name not in self._servers:
                 raise KeyError(f"Unknown MCP server: {hub_name}")
@@ -1420,6 +1472,8 @@ class McpHub:
             rt = self._runtimes.get(hub_name)
             if rt is not None:
                 rt.last_error = ""
+                rt.auth_required = False
+                rt.http_session_id = ""
                 rt.restart_timestamps.clear()
                 rt.circuit_open_until = 0.0
                 rt.initialized = False
@@ -1430,24 +1484,41 @@ class McpHub:
                 except RuntimeError:
                     pass
 
+        def _on_error(msg: str) -> None:
+            rt = self._runtimes.get(hub_name)
+            if rt is not None:
+                rt.last_error = self._redact_text(msg, self._collect_secret_values(hub_name))
+                rt.auth_required = True
+
         return await asyncio.to_thread(
             self._oauth_store.start_pkce_flow,
             hub_name,
             url,
             on_complete=_on_complete,
+            on_error=_on_error,
         )
 
     async def clear_http_oauth(self, name: str) -> dict[str, Any]:
         """Revoke stored local OAuth tokens for a remote HTTP MCP server and close active HTTP session."""
         self._capture_loop()
         hub_name = validate_server_name(name)
-        await self.stop_server(hub_name)
-        cleared = self._oauth_store.clear_server(hub_name)
         with self._config_lock:
             entry = self._servers.get(hub_name)
             if entry is None:
                 raise KeyError(f"Unknown MCP server: {hub_name}")
+            if entry.get("transport") != "http":
+                raise ValueError(f"MCP server '{hub_name}' uses stdio transport and does not support OAuth")
+        await self.stop_server(hub_name)
+        cleared = await asyncio.to_thread(self._oauth_store.clear_server, hub_name)
+        with self._config_lock:
+            entry = self._servers.get(hub_name)
+            if entry is None:
+                raise KeyError(f"Unknown MCP server: {hub_name}")
+            rt = self._runtimes.get(hub_name)
+            if rt is not None:
+                rt.last_error = ""
             masked = self._mask_server_entry(hub_name, entry)
+        self._emit_tools_changed()
         return {"ok": True, "cleared": cleared, "server": masked}
 
     def optimize_modes(
@@ -2146,10 +2217,14 @@ class McpHub:
         refresh_task = rt.tools_refresh_task
         was_http = rt.transport == "http"
         http_sid = rt.http_session_id
+        http_url = rt.http_url
+        http_hdrs_snap = dict(rt.http_headers_snapshot)
 
         rt.stopping = True
         rt.initialized = False
         rt.http_session_id = ""
+        rt.http_url = ""
+        rt.http_headers_snapshot = {}
         rt.tools_refresh_pending = False
         rt.process = None
         rt.pid = None
@@ -2166,18 +2241,22 @@ class McpHub:
                 rt.pending.pop(req_id, None)
 
             if was_http and http_sid:
-                with self._config_lock:
-                    entry = dict(self._servers.get(rt.name) or {})
-                url = str(entry.get("url") or "").strip()
-                if url:
-                    hdrs = self._build_http_headers(rt.name, entry)
-                    try:
-                        await asyncio.to_thread(
-                            send_http_delete_session,
-                            url,
-                            headers=hdrs,
-                            session_id=http_sid,
+                if not http_url:
+                    with self._config_lock:
+                        entry = dict(self._servers.get(rt.name) or {})
+                    http_url = str(entry.get("url") or "").strip()
+                    http_hdrs_snap = dict(entry.get("headers") or {})
+                if http_url:
+                    def _teardown_sync() -> None:
+                        hdrs = self._build_http_headers(
+                            rt.name,
+                            {"url": http_url, "headers": http_hdrs_snap},
+                            allow_refresh=False,
                         )
+                        send_http_delete_session(http_url, headers=hdrs, session_id=http_sid)
+
+                    try:
+                        await asyncio.to_thread(_teardown_sync)
                     except Exception:
                         pass
 
@@ -2327,6 +2406,7 @@ class McpHub:
         names = list(self._runtimes.keys())
         if names:
             await asyncio.gather(*(self.stop_server(n) for n in names), return_exceptions=True)
+        await asyncio.to_thread(self._oauth_store.close_all)
 
     async def _fetch_tools_list(
         self,
@@ -2571,11 +2651,21 @@ class McpHub:
             proc.stdin.write(line)
             await proc.stdin.drain()
 
-    def _build_http_headers(self, server_name: str, server_cfg: dict[str, Any]) -> dict[str, str]:
+    def _build_http_headers(
+        self,
+        server_name: str,
+        server_cfg: dict[str, Any],
+        *,
+        allow_refresh: bool = True,
+    ) -> dict[str, str]:
         headers = dict(server_cfg.get("headers") or {})
         has_auth = any(k.strip().lower() == "authorization" for k in headers)
         if not has_auth:
-            tok = self._oauth_store.get_valid_access_token(server_name)
+            tok = self._oauth_store.get_valid_access_token(
+                server_name,
+                expected_url=str(server_cfg.get("url") or ""),
+                allow_refresh=allow_refresh,
+            )
             if tok:
                 headers["Authorization"] = f"Bearer {tok}"
         return headers
@@ -2599,6 +2689,8 @@ class McpHub:
             cfg = dict(entry)
             cfg["headers"] = dict(entry.get("headers", {}))
 
+        gen = rt.generation
+        sent_sid = rt.http_session_id
         req_id = rt.next_id
         rt.next_id += 1
         msg: dict[str, Any] = {"jsonrpc": "2.0", "id": req_id, "method": method}
@@ -2606,18 +2698,20 @@ class McpHub:
             msg["params"] = params
 
         hdrs = await asyncio.to_thread(self._build_http_headers, rt.name, cfg)
+        used_auth = hdrs.get("Authorization") or hdrs.get("authorization") or ""
+        used_tok = used_auth[7:].strip() if used_auth.lower().startswith("bearer ") else ""
         res = await asyncio.to_thread(
             send_http_jsonrpc,
             cfg["url"],
             msg,
             headers=hdrs,
-            session_id=rt.http_session_id,
+            session_id=sent_sid,
             protocol_version=rt.protocol_version,
             timeout_sec=timeout_sec,
         )
 
         if res.status == 401 and not self._has_explicit_auth_header(cfg):
-            refreshed = await asyncio.to_thread(self._oauth_store.refresh_access_token, rt.name)
+            refreshed = await asyncio.to_thread(self._oauth_store.refresh_access_token, rt.name, failed_token=used_tok)
             if refreshed:
                 hdrs = dict(cfg.get("headers") or {})
                 hdrs["Authorization"] = f"Bearer {refreshed}"
@@ -2626,41 +2720,51 @@ class McpHub:
                     cfg["url"],
                     msg,
                     headers=hdrs,
-                    session_id=rt.http_session_id,
+                    session_id=sent_sid,
                     protocol_version=rt.protocol_version,
                     timeout_sec=timeout_sec,
                 )
 
-        if res.status == 404 and allow_session_retry and method != "initialize":
-            # Remote Streamable HTTP session expired; re-handshake cleanly once
-            rt.http_session_id = ""
-            rt.initialized = False
-            await self._http_handshake(rt, cfg, timeout_sec=min(timeout_sec, self.init_timeout_sec))
+        if res.status == 404 and allow_session_retry and method != "initialize" and sent_sid:
+            # Remote Streamable HTTP session expired; serialize re-handshake cleanly once under lifecycle_lock
+            async with rt.lifecycle_lock:
+                if rt.generation == gen and not rt.stopping and rt.http_session_id == sent_sid:
+                    rt.http_session_id = ""
+                    rt.initialized = False
+                    await self._http_handshake(rt, cfg, timeout_sec=min(timeout_sec, self.init_timeout_sec))
+            sent_sid = rt.http_session_id
             hdrs = await asyncio.to_thread(self._build_http_headers, rt.name, cfg)
             res = await asyncio.to_thread(
                 send_http_jsonrpc,
                 cfg["url"],
                 msg,
                 headers=hdrs,
-                session_id=rt.http_session_id,
+                session_id=sent_sid,
                 protocol_version=rt.protocol_version,
                 timeout_sec=timeout_sec,
             )
 
-        if res.session_id:
-            rt.http_session_id = res.session_id
-        if res.protocol_version:
-            rt.protocol_version = res.protocol_version
+        if rt.generation == gen and not rt.stopping:
+            if res.session_id:
+                rt.http_session_id = res.session_id
+            if res.protocol_version:
+                rt.protocol_version = res.protocol_version
 
         if res.status == 401:
+            rt.auth_required = True
             raise PermissionError(
                 f"MCP HTTP server '{rt.name}' requires authentication (HTTP 401): configure headers or sign in with OAuth"
             )
         if res.status >= 400:
             raise RuntimeError(f"MCP HTTP server '{rt.name}' returned HTTP {res.status}: {res.error_text}")
+        if not isinstance(res.payload, dict):
+            raise RuntimeError(
+                f"MCP HTTP server '{rt.name}' returned HTTP {res.status} without a JSON-RPC response payload"
+            )
 
+        rt.auth_required = False
         rt.last_used = time.monotonic()
-        return res.payload if isinstance(res.payload, dict) else {}
+        return res.payload
 
     async def _http_handshake(
         self,
@@ -2671,6 +2775,9 @@ class McpHub:
     ) -> None:
         rt.transport = "http"
         rt.http_session_id = ""
+        rt.protocol_version = ""
+        rt.http_url = str(cfg.get("url") or "")
+        rt.http_headers_snapshot = dict(cfg.get("headers") or {})
         rt.initialized = False
         init_resp = await self._send_http_rpc(
             rt,
@@ -2694,6 +2801,7 @@ class McpHub:
             await self._send_notification(rt, "notifications/initialized")
         except Exception:
             pass
+        rt.auth_required = False
         rt.initialized = True
         rt.last_used = time.monotonic()
 
@@ -2851,11 +2959,23 @@ class McpHub:
                 await self._terminate_process(rt)
 
             if cfg.get("transport", "stdio") == "http":
+                now_h = time.monotonic()
+                while rt.restart_timestamps and (now_h - rt.restart_timestamps[0]) > CRASH_WINDOW_SEC:
+                    rt.restart_timestamps.popleft()
+                if now_h < rt.circuit_open_until or len(rt.restart_timestamps) >= MAX_RESTARTS_PER_WINDOW:
+                    if rt.circuit_open_until <= now_h:
+                        rt.circuit_open_until = now_h + CRASH_WINDOW_SEC
+                    raise RuntimeError(
+                        f"MCP server '{name}' circuit breaker is open after {MAX_RESTARTS_PER_WINDOW} failures in 5 minutes; "
+                        "refresh or update the server configuration to reset."
+                    )
+
                 rt.generation += 1
                 gen = rt.generation
                 rt.transport = "http"
                 rt.stopping = False
                 rt.initialized = False
+                rt.auth_required = False
                 rt.config_fp = fp
                 rt.last_error = ""
                 rt.started_at = time.time()
@@ -2867,6 +2987,12 @@ class McpHub:
                         cfg,
                         timeout_sec=init_timeout or self.init_timeout_sec,
                     )
+                except PermissionError as exc:
+                    rt.auth_required = True
+                    rt.last_error = str(exc)
+                    rt.initialized = False
+                    rt.http_session_id = ""
+                    raise
                 except Exception as exc:
                     self._record_crash(rt, gen, f"HTTP handshake failed: {exc}")
                     rt.initialized = False
@@ -3013,7 +3139,7 @@ class McpHub:
                 rt.last_error = ""
                 masked = self._mask_server_entry(hub_name, self._servers[hub_name])
 
-            if spawned_now and not keep_alive:
+            if spawned_now and not keep_alive and cfg.get("transport", "stdio") != "http":
                 await self._stop_if_unused(hub_name, expected_gen=gen)
                 with self._config_lock:
                     if hub_name in self._servers:
@@ -3554,7 +3680,7 @@ class McpHub:
                 except TimeoutError as exc:
                     return self._make_error_result(504, str(exc), server=resolved_server, tool=raw_tool)
                 except PermissionError as exc:
-                    return self._make_error_result(403, str(exc), server=resolved_server, tool=raw_tool)
+                    return self._make_error_result(401, str(exc), server=resolved_server, tool=raw_tool)
                 except KeyError as exc:
                     return self._make_error_result(404, str(exc), server=resolved_server, tool=raw_tool)
                 except Exception as exc:
@@ -3562,6 +3688,7 @@ class McpHub:
                         attempt == 0
                         and not spawned_now
                         and self._is_stale_child_error(exc)
+                        and (cfg_copy.get("transport", "stdio") == "stdio" or _is_bridged_tool_readonly(cfg_copy, tool_def))
                     )
                     if not can_retry:
                         return self._make_error_result(502, str(exc), server=resolved_server, tool=raw_tool)
@@ -3600,7 +3727,8 @@ class McpHub:
                     code=err_code,
                 )
 
-            return self._sanitize_tool_result(resp.get("result"), extra_secrets=extra_secrets)
+            latest_secrets = self._collect_secret_values(resolved_server)
+            return self._sanitize_tool_result(resp.get("result"), extra_secrets=latest_secrets)
 
         # Determine whether auto-async promotion applies:
         # - Explicit `wait_sec` (0..45) always enables background promotion.

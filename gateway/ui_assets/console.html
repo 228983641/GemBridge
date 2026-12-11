@@ -744,8 +744,8 @@ __CONSOLE_CSS__
 
 <!-- Dialog 5: Hub Discover & Import -->
 <dialog id="hub-discover-dialog" class="dlg-wide" closedby="any" aria-labelledby="hd-title">
-  <h2 id="hd-title">扫描本机已安装的 stdio MCP</h2>
-  <p class="dlg-sub" id="hd-sub">仅展示服务端名称、命令与环境变量键名，敏感密钥值不会返回到浏览器。</p>
+  <h2 id="hd-title">扫描本机已配置的 MCP 服务</h2>
+  <p class="dlg-sub" id="hd-sub">仅展示服务端名称、命令/URL 与环境变量/请求头键名，敏感密钥值不会返回到浏览器。</p>
   <div class="dlg-err" id="hd-err"></div>
   <div class="disc-list" id="hd-list"></div>
   <div class="dlg-actions" style="justify-content:space-between">
@@ -763,8 +763,8 @@ __CONSOLE_CSS__
 
 <!-- Dialog 6: Hub Manual Add / JSON Paste -->
 <dialog id="hub-add-dialog" class="dlg-wide" closedby="any" aria-labelledby="ha-title">
-  <h2 id="ha-title">手动添加本地 MCP 服务</h2>
-  <p class="dlg-sub" id="ha-sub">填写单个 stdio 服务配置，或直接粘贴 mcpServers / 单服务 JSON (支持 JSONC 注释与尾逗号)。</p>
+  <h2 id="ha-title">添加 / 编辑 MCP 服务</h2>
+  <p class="dlg-sub" id="ha-sub">填写本机 stdio 或远程 Streamable HTTP 服务配置，或直接粘贴 mcpServers / 单服务 JSON (支持 JSONC 注释与尾逗号)。</p>
   <div class="dlg-err" id="ha-err"></div>
   <div style="margin-bottom:12px">
     <div class="seg" role="group" id="ha-tab-seg" aria-label="添加方式">
@@ -781,7 +781,7 @@ __CONSOLE_CSS__
       </div>
       <div class="field">
         <label id="ha-trans-lbl">传输协议</label>
-        <div class="seg" role="group" style="display:flex;width:100%">
+        <div class="seg" role="group" aria-labelledby="ha-trans-lbl" style="display:flex;width:100%">
           <button type="button" id="ha-trans-stdio" aria-pressed="true" data-ha-transport="stdio" style="flex:1">本机 Stdio</button>
           <button type="button" id="ha-trans-http" aria-pressed="false" data-ha-transport="http" style="flex:1">远程 HTTP</button>
         </div>
@@ -807,7 +807,7 @@ __CONSOLE_CSS__
       </div>
       <div class="field">
         <label for="ha-env" id="ha-env-lbl">环境变量 (可选，每行 KEY=VALUE)</label>
-        <textarea class="textarea full" id="ha-env" style="min-height:74px" placeholder="API_KEY=your_value"></textarea>
+        <textarea class="textarea full" id="ha-env" autocomplete="off" spellcheck="false" style="min-height:74px" placeholder="API_KEY=your_value"></textarea>
       </div>
     </div>
     <div id="ha-panel-http" hidden>
@@ -817,7 +817,7 @@ __CONSOLE_CSS__
       </div>
       <div class="field">
         <label for="ha-headers" id="ha-headers-lbl">自定义请求头 (可选，每行 Header: Value 或 KEY=VALUE)</label>
-        <textarea class="textarea full" id="ha-headers" style="min-height:74px" placeholder="Authorization: Bearer your_token"></textarea>
+        <textarea class="textarea full" id="ha-headers" autocomplete="off" spellcheck="false" style="min-height:74px" placeholder="Authorization: Bearer your_token"></textarea>
       </div>
       <div class="hint" id="ha-http-oauth-hint" style="font-size:0.78rem;color:var(--muted);margin-top:4px">若远程服务需 OAuth 登录（如 Monid），保存后直接在卡片上点击「OAuth 授权」即可。</div>
     </div>

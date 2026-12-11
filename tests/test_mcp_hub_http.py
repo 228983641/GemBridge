@@ -11,9 +11,10 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 import urllib.error
 
-from gateway import local_ui, mcp_discovery, mcp_http_client, mcp_hub
+from gateway import local_ui, mcp_discovery, mcp_http_client, mcp_hub, ui_bridge
 
 
 class _MockMcpState:
@@ -453,6 +454,207 @@ class TestMcpHttpClientAndHub(unittest.TestCase):
             )
             self.assertTrue(is_batch_2)
             self.assertIn("monid", bare_map["mcpServers"])
+
+    def test_oauth_origin_binding_ssrf_and_deadlock_free_cancel(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="gb_http_sec_") as td:
+            hub = mcp_hub.McpHub(home_dir=Path(td))
+            tok_a = "oa_orgA_" + secrets.token_hex(6)
+            hub.upsert_server(
+                "srv_org",
+                transport="http",
+                url="https://server-a.example.com/mcp",
+                mode="direct",
+                enabled=True,
+            )
+            hub._oauth_store.set_token_record(
+                "srv_org",
+                {
+                    "url": "https://server-a.example.com/mcp",
+                    "access_token": tok_a,
+                    "refresh_token": "r_" + secrets.token_hex(4),
+                    "expires_at": time.time() + 3600,
+                },
+            )
+            # Same origin ok
+            self.assertTrue(hub._oauth_store.has_token("srv_org", expected_url="https://server-a.example.com/other"))
+            self.assertEqual(hub._oauth_store.get_valid_access_token("srv_org", expected_url="https://server-a.example.com/v2"), tok_a)
+            # Cross-origin rejected
+            self.assertFalse(hub._oauth_store.has_token("srv_org", expected_url="https://server-b.example.com/mcp"))
+            self.assertIsNone(hub._oauth_store.get_valid_access_token("srv_org", expected_url="https://server-b.example.com/mcp"))
+
+            # Changing server URL clears stored OAuth credentials automatically
+            hub.upsert_server(
+                "srv_org",
+                transport="http",
+                url="https://server-b.example.com/mcp",
+                mode="direct",
+                enabled=True,
+            )
+            self.assertFalse(hub._oauth_store.has_token("srv_org"))
+
+            # SSRF guard: remote HTTPS MCP server cannot point OAuth endpoints at loopback or metadata IPs
+            with self.assertRaises(ValueError):
+                mcp_http_client._validate_oauth_endpoint_url("http://127.0.0.1:8787/oauth/token", allow_loopback=False)
+            with self.assertRaises(ValueError):
+                mcp_http_client._validate_oauth_endpoint_url("https://169.254.169.254/latest/meta-data", allow_loopback=False)
+
+            # Deadlock-free cancellation: start PKCE twice & clear while pending must return immediately
+            fake_meta = {
+                "issuer": "http://127.0.0.1:9999",
+                "resource": "http://127.0.0.1:9999/mcp",
+                "authorization_endpoint": "http://127.0.0.1:9999/authorize?prompt=consent",
+                "token_endpoint": "http://127.0.0.1:9999/token",
+                "registration_endpoint": "http://127.0.0.1:9999/register",
+                "scopes": ["openid"],
+                "allow_loopback": True,
+            }
+            with (
+                mock.patch.object(mcp_http_client, "discover_oauth_metadata", return_value=fake_meta),
+                mock.patch.object(mcp_http_client, "_http_post_json", return_value={"client_id": "cid-1"}),
+            ):
+                t0 = time.monotonic()
+                res1 = hub._oauth_store.start_pkce_flow("pkce_test", "http://127.0.0.1:9999/mcp", timeout_sec=60.0)
+                self.assertIn("prompt=consent&", res1["authorize_url"])
+                res2 = hub._oauth_store.start_pkce_flow("pkce_test", "http://127.0.0.1:9999/mcp", timeout_sec=60.0)
+                self.assertTrue(res2["ok"])
+                cleared = hub._oauth_store.clear_server("pkce_test")
+                self.assertFalse(cleared)  # no token stored yet, callback server cancelled cleanly
+                hub._oauth_store.close_all()
+                self.assertLess(time.monotonic() - t0, 3.0)
+
+    def test_streaming_sse_early_return_and_notification_only_error(self) -> None:
+        class SseHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length") or "0")
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                req_id = body.get("id")
+                mode = (body.get("params") or {}).get("mode")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                if mode == "notify_only":
+                    note = json.dumps({"jsonrpc": "2.0", "method": "notifications/progress", "params": {"progress": 1}})
+                    self.wfile.write(f"data: {note}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+                    return
+                res_obj = json.dumps({"jsonrpc": "2.0", "id": req_id, "result": {"ok": True}})
+                self.wfile.write(f"data: {res_obj}\n\n".encode("utf-8"))
+                self.wfile.flush()
+                # Deliberately keep socket open for 4s after sending result!
+                time.sleep(4.0)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), SseHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        port = srv.server_address[1]
+        try:
+            t0 = time.monotonic()
+            res = mcp_http_client.send_http_jsonrpc(
+                f"http://127.0.0.1:{port}/mcp",
+                {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"mode": "keepopen"}},
+                timeout_sec=10.0,
+            )
+            elapsed = time.monotonic() - t0
+            self.assertEqual(res.payload, {"jsonrpc": "2.0", "id": 7, "result": {"ok": True}})
+            self.assertLess(elapsed, 2.0)
+
+            with self.assertRaises(RuntimeError):
+                mcp_http_client.send_http_jsonrpc(
+                    f"http://127.0.0.1:{port}/mcp",
+                    {"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"mode": "notify_only"}},
+                    timeout_sec=5.0,
+                )
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_concurrent_401_single_flight_refresh_query_redaction_and_codex_headers(self) -> None:
+        tok_old = "oa_sf_old_" + secrets.token_hex(6)
+        tok_new = "oa_sf_new_" + secrets.token_hex(6)
+        bearer_bare = "bearer_bare_" + secrets.token_hex(6)
+        q_sec = "qsec_" + secrets.token_hex(6)
+        state = _MockMcpState(required_bearer=tok_new)
+        srv, port = _start_mock_server(state, refreshed_token=tok_new)
+        try:
+            with tempfile.TemporaryDirectory(prefix="gb_http_sf_") as td:
+                hub = mcp_hub.McpHub(home_dir=Path(td))
+                hub.upsert_server(
+                    "sf_srv",
+                    transport="http",
+                    url=f"http://127.0.0.1:{port}/mcp?api_key={q_sec}",
+                    headers={"X-Custom": f"Bearer {bearer_bare}"},
+                    mode="direct",
+                    read_only=True,
+                    enabled=True,
+                )
+                # Summary URL masks query secret
+                masked_srv = hub.get_ui_summary()["servers"][0]
+                self.assertNotIn(q_sec, masked_srv["url"])
+                self.assertIn("REDACTED_SECRET", masked_srv["url"])
+
+                hub._oauth_store.set_token_record(
+                    "sf_srv",
+                    {
+                        "url": f"http://127.0.0.1:{port}/mcp?api_key={q_sec}",
+                        "resource": f"http://127.0.0.1:{port}/mcp",
+                        "issuer": f"http://127.0.0.1:{port}",
+                        "token_endpoint": f"http://127.0.0.1:{port}/oauth/token",
+                        "client_id": "cid-sf",
+                        "access_token": tok_old,
+                        "refresh_token": "r_" + secrets.token_hex(6),
+                        "expires_at": time.time() + 3600,
+                    },
+                )
+
+                # Seed tools directly without probing so first calls run cold/401
+                async def _run() -> None:
+                    try:
+                        # Two concurrent 401 refresh calls must execute only ONE /oauth/token refresh!
+                        r1, r2 = await asyncio.gather(
+                            hub.call_tool("echo", {"msg": f"a_{bearer_bare}"}, server_name="sf_srv"),
+                            hub.call_tool("echo", {"msg": f"b_{q_sec}"}, server_name="sf_srv"),
+                        )
+                        self.assertFalse(r1.get("isError", False))
+                        self.assertFalse(r2.get("isError", False))
+                        self.assertEqual(state.refresh_hits, 1)
+                        self.assertNotIn(bearer_bare, r1["content"][0]["text"])
+                        self.assertNotIn(q_sec, r2["content"][0]["text"])
+
+                        # Codex http_headers & streamable_http parsing
+                        res_cx = hub.upsert_from_json(
+                            {
+                                "mcp_servers": {
+                                    "codex_http": {
+                                        "type": "streamable_http",
+                                        "url": "https://mcp.example.com/v1",
+                                        "http_headers": {"Authorization": f"Bearer {bearer_bare}"},
+                                    }
+                                }
+                            }
+                        )
+                        self.assertEqual(res_cx["servers"][0]["transport"], "http")
+                        self.assertEqual(res_cx["servers"][0]["header_keys"], ["Authorization"])
+                    finally:
+                        await hub.close_all()
+
+                asyncio.run(_run())
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_ui_oauth_start_returns_502_on_discovery_error(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="gb_ui_oauth_") as td:
+            hub = mcp_hub.McpHub(home_dir=Path(td))
+            hub.upsert_server("bad_oauth", transport="http", url="https://bad.example.invalid/mcp")
+            ctx = mock.MagicMock(mcp_hub=hub)
+            with mock.patch.object(hub, "start_http_oauth", side_effect=RuntimeError("no discovery")):
+                res = asyncio.run(ui_bridge._ui_hub_oauth_start(ctx, "bad_oauth"))
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["status_code"], 502)
 
 
 if __name__ == "__main__":
