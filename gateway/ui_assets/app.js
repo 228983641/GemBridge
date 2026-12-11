@@ -9,6 +9,7 @@ let fpState = { current: "", parent: "", is_drives: false, dirs: [] };
 let obSelectedMode = "power";
 let hdImportMode = "auto";
 let haTab = "form";
+let haTransport = "stdio";
 let activeDiffCpId = "";
 let discoveredSources = [];
 let consecutiveFetchFailures = 0;
@@ -447,11 +448,17 @@ function applyStaticLabels() {
   setText("ha-tab-form", L.haTabForm);
   setText("ha-tab-json", L.haTabJson);
   setText("ha-name-lbl", L.haNameLbl);
+  setText("ha-trans-lbl", L.haTransLbl);
+  setText("ha-trans-stdio", L.haTransStdio);
+  setText("ha-trans-http", L.haTransHttp);
   setText("ha-cmd-lbl", L.haCmdLbl);
   setText("ha-args-lbl", L.haArgsLbl);
   setText("ha-cwd-lbl", L.haCwdLbl);
   setText("ha-cwd-browse", L.browseShort);
   setText("ha-env-lbl", L.haEnvLbl);
+  setText("ha-url-lbl", L.haUrlLbl);
+  setText("ha-headers-lbl", L.haHeadersLbl);
+  setText("ha-http-oauth-hint", L.haHttpOAuthHint);
   setText("ha-json-lbl", L.haJsonLbl);
   setText("ha-mode-lbl", L.haModeLbl);
   setText("ha-opt-direct", L.haOptDirect);
@@ -1483,8 +1490,13 @@ function renderHub(d) {
     const st = !enabled ? "stopped" : (s.last_error || s.status === "error" || s.status === "circuit_open" ? "error" : (s.status === "running" ? "running" : "idle"));
     const stText = st === "running" ? L.hubStRunning : (st === "error" ? L.hubStError : (st === "stopped" ? L.hubStStopped : L.hubStIdle));
     const stCls = st === "running" ? "ok" : (st === "error" ? "danger" : "idle");
-    const cmdLine = [s.command || "", ...(Array.isArray(s.args) ? s.args : [])].filter(Boolean).join(" ");
+    const isHttp = (s.transport || "stdio") === "http";
+    const cmdLine = isHttp ? (s.url || "") : [s.command || "", ...(Array.isArray(s.args) ? s.args : [])].filter(Boolean).join(" ");
     const envKeys = Array.isArray(s.env_keys) ? s.env_keys : [];
+    const headerKeys = Array.isArray(s.header_keys) ? s.header_keys : [];
+    const oauthConnected = !!s.oauth_connected;
+    const errLower = String(s.last_error || "").toLowerCase();
+    const needsOAuth = isHttp && !oauthConnected && (errLower.includes("oauth") || errLower.includes("401") || errLower.includes("unauthorized") || errLower.includes("sign in"));
     const lastErr = String(s.last_error || "").trim();
     const stderrTail = String(s.stderr_tail || "").trim();
     const isErr = st === "error" || !!lastErr;
@@ -1496,7 +1508,11 @@ function renderHub(d) {
         '<div class="hub-row-id">' +
           '<span class="dot ' + stCls + '" aria-hidden="true"></span>' +
           '<span class="hub-srv-name">' + esc(s.name) + '</span>' +
+          (isHttp ? '<span class="meta-tag">HTTP</span>' : '') +
           '<span class="meta-tag' + (st === "error" ? ' err' : (st === "running" ? ' ok' : '')) + '">' + esc(stText) + '</span>' +
+          (isHttp && oauthConnected
+            ? '<span class="meta-tag ok">' + esc(L.hubOAuthConnected) + '</span>'
+            : (needsOAuth ? '<span class="meta-tag warn">' + esc(L.hubOAuthNeeded) + '</span>' : '')) +
           ((enabled && mode === "direct" && tCount > 5)
             ? '<span class="meta-tag warn" title="' + esc(L.hubCatalogRecTitle) + '">' + esc(tCount) + ' ' + esc(L.toolsUnit) + ' · ' + esc(L.hubCatalogRec) + '</span>'
             : '<span class="meta-tag">' + esc(tCount) + ' ' + esc(L.toolsUnit) + '</span>') +
@@ -1507,6 +1523,8 @@ function renderHub(d) {
             '<button type="button" aria-pressed="' + String(mode === "direct") + '" data-action="hub-set-mode" data-name="' + esc(s.name) + '" data-mode="direct" title="' + esc(L.hubDirectTitle) + '">' + esc(L.hubDirect) + '</button>' +
             '<button type="button" aria-pressed="' + String(mode === "catalog") + '" data-action="hub-set-mode" data-name="' + esc(s.name) + '" data-mode="catalog" title="' + esc(L.hubCatalogTitle) + '">' + esc(L.hubCatalog) + '</button>' +
           '</div>' +
+          (isHttp ? '<button type="button" class="btn btn-ghost btn-xs" data-action="hub-oauth-start" data-name="' + esc(s.name) + '">' + esc(oauthConnected ? L.hubOAuthReauth : L.hubOAuthSignIn) + '</button>' : '') +
+          (isHttp && oauthConnected ? '<button type="button" class="btn btn-ghost btn-xs" data-action="hub-oauth-clear" data-name="' + esc(s.name) + '">' + esc(L.hubOAuthClear) + '</button>' : '') +
           '<button type="button" class="btn btn-ghost btn-xs" data-action="hub-refresh" data-name="' + esc(s.name) + '">' + esc(L.hubRefresh) + '</button>' +
           '<button type="button" class="btn btn-ghost btn-xs" data-action="hub-delete" data-name="' + esc(s.name) + '">' + esc(L.hubDelete) + '</button>' +
           '<button type="button" class="switch sm" role="switch" aria-checked="' + String(enabled) + '" aria-label="' + esc(s.name) + '" data-action="hub-toggle-enable" data-name="' + esc(s.name) + '" data-next="' + String(!enabled) + '"></button>' +
@@ -1515,6 +1533,7 @@ function renderHub(d) {
       '<div class="hub-row-sub">' +
         '<span class="hub-cmd" title="' + esc(cmdLine) + '">' + esc(cmdLine || "-") + '</span>' +
         (envKeys.length ? '<span class="hub-env-inline">ENV: ' + esc(envKeys.join(", ")) + '</span>' : '') +
+        (headerKeys.length ? '<span class="hub-env-inline">HDR: ' + esc(headerKeys.join(", ")) + '</span>' : '') +
         (tools.length ? '<details class="raw-details"><summary>' + esc(L.hubToolsDrawer(tools.length)) + '</summary><div class="chip-row" style="margin-top:6px">' + tools.slice(0, 40).map(t => '<span class="chip">' + esc(typeof t === "string" ? t : (t.name || "")) + '</span>').join("") + '</div></details>' : '') +
         (!isErr && stderrTail ? '<details class="raw-details"><summary>' + esc(L.hubLogDrawer) + '</summary><pre>' + esc(stderrTail) + '</pre></details>' : '') +
       '</div>' +
@@ -1917,15 +1936,19 @@ async function openHubDiscover() {
         '<div class="disc-source"><span>' + esc(g.source || "Local Client") + '</span><span class="mono" style="font-weight:400;color:var(--muted);font-size:0.74rem">' + esc(g.path || "") + '</span></div>' +
         g.servers.map((s, si) => {
           const added = !!s.already_added;
-          const cmdStr = [s.command || "", ...(Array.isArray(s.args) ? s.args : [])].filter(Boolean).join(" ");
+          const isHttpDisc = (s.transport || "stdio") === "http";
+          const cmdStr = isHttpDisc ? (s.url || "") : [s.command || "", ...(Array.isArray(s.args) ? s.args : [])].filter(Boolean).join(" ");
           const keys = Array.isArray(s.env_keys) ? s.env_keys : [];
+          const hKeys = Array.isArray(s.header_keys) ? s.header_keys : [];
           return '<label class="disc-row">' +
             '<input type="checkbox" data-disc-pick="' + gi + ':' + si + '"' + (added ? ' disabled' : ' checked') + ' style="margin-top:3px">' +
             '<div class="disc-info">' +
               '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap"><strong>' + esc(s.name) + '</strong>' +
+              (isHttpDisc ? '<span class="pill">HTTP</span>' : '') +
               (added ? '<span class="pill ok">' + esc(L.hdAlready) + '</span>' : '') + '</div>' +
               '<div class="mono" style="font-size:0.75rem;color:var(--muted);word-break:break-all">' + esc(cmdStr) + '</div>' +
               (keys.length ? '<div class="chip-row">' + keys.map(k => '<span class="chip">ENV: ' + esc(k) + '</span>').join("") + '</div>' : '') +
+              (hKeys.length ? '<div class="chip-row">' + hKeys.map(k => '<span class="chip">HDR: ' + esc(k) + '</span>').join("") + '</div>' : '') +
             '</div>' +
           '</label>';
         }).join("") +
@@ -1989,20 +2012,39 @@ async function doHubUpsert() {
   let payload;
   if (haTab === "form") {
     const name = document.getElementById("ha-name").value.trim();
-    const command = document.getElementById("ha-cmd").value.trim();
-    if (!name || !command) { setDlgErr("ha-err", L.haNeedNameCmd); return; }
-    const args = parseSimpleArgs(document.getElementById("ha-args").value);
-    const cwd = document.getElementById("ha-cwd").value.trim();
-    const env = {};
-    document.getElementById("ha-env").value.split(/\r?\n/).forEach(line => {
-      const idx = line.indexOf("=");
-      if (idx > 0) {
-        const k = line.slice(0, idx).trim();
-        const v = line.slice(idx + 1).trim();
-        if (k) env[k] = v;
-      }
-    });
-    payload = { name, command, args, cwd, env, mode, read_only, enabled: true };
+    if (haTransport === "http") {
+      const url = document.getElementById("ha-url").value.trim();
+      if (!name || !url) { setDlgErr("ha-err", L.haNeedNameUrl); return; }
+      const headers = {};
+      document.getElementById("ha-headers").value.split(/\r?\n/).forEach(line => {
+        const raw = line.trim();
+        if (!raw) return;
+        const colonIdx = raw.indexOf(":");
+        const eqIdx = raw.indexOf("=");
+        const idx = (colonIdx > 0 && (eqIdx < 0 || colonIdx < eqIdx)) ? colonIdx : eqIdx;
+        if (idx > 0) {
+          const k = raw.slice(0, idx).trim();
+          const v = raw.slice(idx + 1).trim();
+          if (k) headers[k] = v;
+        }
+      });
+      payload = { name, transport: "http", url, headers, mode, read_only, enabled: true };
+    } else {
+      const command = document.getElementById("ha-cmd").value.trim();
+      if (!name || !command) { setDlgErr("ha-err", L.haNeedNameCmd); return; }
+      const args = parseSimpleArgs(document.getElementById("ha-args").value);
+      const cwd = document.getElementById("ha-cwd").value.trim();
+      const env = {};
+      document.getElementById("ha-env").value.split(/\r?\n/).forEach(line => {
+        const idx = line.indexOf("=");
+        if (idx > 0) {
+          const k = line.slice(0, idx).trim();
+          const v = line.slice(idx + 1).trim();
+          if (k) env[k] = v;
+        }
+      });
+      payload = { name, transport: "stdio", command, args, cwd, env, mode, read_only, enabled: true };
+    }
   } else {
     const rawJson = (document.getElementById("ha-json").value || "").trim();
     if (!rawJson) { setDlgErr("ha-err", L.haBadJson); return; }
@@ -2963,6 +3005,16 @@ document.addEventListener("click", async (ev) => {
     return;
   }
 
+  const haTransBtn = ev.target.closest("[data-ha-transport]");
+  if (haTransBtn) {
+    haTransport = haTransBtn.dataset.haTransport === "http" ? "http" : "stdio";
+    document.querySelectorAll("[data-ha-transport]").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.haTransport === haTransport)));
+    document.getElementById("ha-panel-stdio").hidden = haTransport !== "stdio";
+    document.getElementById("ha-panel-http").hidden = haTransport !== "http";
+    setDlgErr("ha-err", "");
+    return;
+  }
+
   const connTabBtn = ev.target.closest("[data-conn-tab]");
   if (connTabBtn) {
     connectTab = connTabBtn.dataset.connTab;
@@ -3310,11 +3362,21 @@ document.addEventListener("click", async (ev) => {
 
     if (act === "open-hub-add") {
       setDlgErr("ha-err", "");
+      haTab = "form";
+      haTransport = "stdio";
+      document.querySelectorAll("[data-ha-tab]").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.haTab === "form")));
+      document.getElementById("ha-panel-form").hidden = false;
+      document.getElementById("ha-panel-json").hidden = true;
+      document.querySelectorAll("[data-ha-transport]").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.haTransport === "stdio")));
+      document.getElementById("ha-panel-stdio").hidden = false;
+      document.getElementById("ha-panel-http").hidden = true;
       document.getElementById("ha-name").value = "";
       document.getElementById("ha-cmd").value = "";
       document.getElementById("ha-args").value = "";
       document.getElementById("ha-cwd").value = "";
       document.getElementById("ha-env").value = "";
+      document.getElementById("ha-url").value = "";
+      document.getElementById("ha-headers").value = "";
       document.getElementById("ha-json").value = "";
       document.getElementById("ha-mode").value = "catalog";
       document.getElementById("ha-ro").checked = false;
@@ -3361,6 +3423,23 @@ document.addEventListener("click", async (ev) => {
       } finally {
         actEl.disabled = false;
       }
+      return;
+    }
+    if (act === "hub-oauth-start") {
+      const name = actEl.dataset.name;
+      const res = await apiPost("/_local/api/hub/" + encodeURIComponent(name) + "/oauth/start", {});
+      if (res && res.authorize_url) {
+        window.open(res.authorize_url, "_blank", "noopener");
+      }
+      showToast(L.toastHubOAuthStarted(name));
+      setTimeout(() => refresh(false), 3000);
+      return;
+    }
+    if (act === "hub-oauth-clear") {
+      const name = actEl.dataset.name;
+      await apiPost("/_local/api/hub/" + encodeURIComponent(name) + "/oauth/clear", {});
+      showToast(L.toastHubOAuthCleared(name));
+      refresh(false);
       return;
     }
     if (act === "hub-refresh") {

@@ -73,7 +73,9 @@ from .mcp_discovery import (  # noqa: F401
     _estimate_base64_decoded_bytes,
     _expand_batch_vars,
     _expand_config_vars,
+    _extract_servers_from_doc,
     _extract_stdio_servers_from_doc,
+    _infer_server_transport,
     _is_bridged_tool_readonly,
     _is_symlink_or_junction,
     _load_discovery_doc,
@@ -97,6 +99,13 @@ from .mcp_discovery import (  # noqa: F401
     resolve_launch_argv,
     sanitize_server_name,
     validate_server_name,
+)
+from .mcp_http_client import (  # noqa: F401
+    VALID_TRANSPORTS,
+    HttpRpcResult,
+    RemoteOAuthStore,
+    send_http_delete_session,
+    send_http_jsonrpc,
 )
 
 log = logging.getLogger("gembridge.mcp_hub")
@@ -233,6 +242,8 @@ def _default_kill_tree(pid: int) -> None:
 @dataclass
 class _ServerRuntime:
     name: str
+    transport: str = "stdio"
+    http_session_id: str = ""
     write_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     lifecycle_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     loop: asyncio.AbstractEventLoop | None = None
@@ -287,6 +298,8 @@ class _ServerRuntime:
             return "".join(self.stderr_lines)
 
     def is_running(self) -> bool:
+        if self.transport == "http":
+            return self.initialized
         return self.process is not None and self.process.returncode is None
 
 
@@ -402,6 +415,7 @@ class McpHub:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._reaper_task: asyncio.Task[None] | None = None
         self._closed = False
+        self._oauth_store = RemoteOAuthStore(self.home_dir)
 
         self._load_config()
 
@@ -611,6 +625,15 @@ class McpHub:
                     if (len(val) >= 3 and val[0].isalpha() and val[1] == ":" and val[2] in ("\\", "/")) or val.startswith(("/usr/", "/opt/", "/bin/", "/etc/", "/var/")):
                         continue
                 secrets_set.add(val)
+            for hk, hval in entry.get("headers", {}).items():
+                if not isinstance(hval, str) or len(hval) < MIN_SECRET_REDACT_LEN:
+                    continue
+                if hk.strip().lower() in ("content-type", "accept", "user-agent"):
+                    continue
+                secrets_set.add(hval)
+        for sec in self._oauth_store.collect_secrets(target_server):
+            if len(sec) >= MIN_SECRET_REDACT_LEN:
+                secrets_set.add(sec)
         return tuple(sorted(secrets_set, key=len, reverse=True))
 
     def _redact_text(self, text: str, extra_secrets: Sequence[str] = ()) -> str:
@@ -672,6 +695,10 @@ class McpHub:
         ]
         return {
             "name": name,
+            "transport": entry.get("transport", "stdio"),
+            "url": entry.get("url", ""),
+            "header_keys": sorted(entry.get("headers", {}).keys()),
+            "oauth_connected": self._oauth_store.has_token(name) if entry.get("transport") == "http" else False,
             "command": entry["command"],
             "args": list(entry["args"]),
             "cwd": entry["cwd"],
@@ -682,7 +709,7 @@ class McpHub:
             "keep_alive": bool(entry["keep_alive"]),
             "status": status,
             "running": running,
-            "pid": rt.pid if (rt and running) else None,
+            "pid": rt.pid if (rt and running and rt.transport != "http") else None,
             "tool_count": len(cached_tools),
             "tools": tools_summary,
             "last_error": rt.last_error if rt else "",
@@ -765,7 +792,7 @@ class McpHub:
         doc = _load_discovery_doc(matched_path)
         if not doc:
             raise ValueError(f"Failed to parse config file: {matched_path.name}")
-        raw_servers = _extract_stdio_servers_from_doc(
+        raw_servers = _extract_servers_from_doc(
             doc,
             workspace_root=ws_root,
             source_path=matched_path,
@@ -797,10 +824,13 @@ class McpHub:
                     prev = self._servers.get(hub_name)
                     entry = _normalize_server_entry(
                         {
-                            "command": spec["command"],
-                            "args": spec["args"],
-                            "env": spec["env"],
-                            "cwd": spec["cwd"],
+                            "transport": spec.get("transport", "stdio"),
+                            "url": spec.get("url", ""),
+                            "headers": spec.get("headers", {}),
+                            "command": spec.get("command", ""),
+                            "args": spec.get("args", []),
+                            "env": spec.get("env", {}),
+                            "cwd": spec.get("cwd", ""),
                             "enabled": default_enabled,
                             "mode": mode,
                             "read_only": default_read_only,
@@ -901,7 +931,10 @@ class McpHub:
         self,
         name: str,
         *,
-        command: str,
+        transport: str | None = None,
+        url: str = "",
+        headers: dict[str, str] | None = None,
+        command: str = "",
         args: Sequence[str] = (),
         env: dict[str, str] | None = None,
         cwd: str = "",
@@ -911,11 +944,16 @@ class McpHub:
         keep_alive: bool = False,
         preserve_existing_env: bool = True,
         remove_env_keys: Iterable[str] = (),
+        preserve_existing_headers: bool = True,
+        remove_header_keys: Iterable[str] = (),
     ) -> tuple[str, dict[str, Any], bool]:
         hub_name = validate_server_name(name)
         need_stop = False
         with self._config_lock:
             prev = self._servers.get(hub_name)
+            eff_transport = transport if transport is not None else (
+                "http" if (url and not command) else (prev.get("transport", "stdio") if (prev and not command and not url) else _infer_server_transport({"command": command, "url": url}))
+            )
             if env is None:
                 merged_env = dict(prev["env"]) if (prev and preserve_existing_env) else {}
             else:
@@ -927,8 +965,23 @@ class McpHub:
             for rk in remove_env_keys:
                 merged_env.pop(str(rk), None)
 
+            if headers is None:
+                merged_headers = dict(prev.get("headers", {})) if (prev and preserve_existing_headers) else {}
+            else:
+                if not isinstance(headers, dict):
+                    raise ValueError("'headers' must be a dict of string key/values")
+                merged_headers = dict(prev.get("headers", {})) if (prev and preserve_existing_headers) else {}
+                for hk, hv in headers.items():
+                    merged_headers[str(hk)] = "" if hv is None else str(hv)
+            rm_hdr_lower = {str(rk).strip().lower() for rk in remove_header_keys}
+            if rm_hdr_lower:
+                merged_headers = {hk: hv for hk, hv in merged_headers.items() if hk.strip().lower() not in rm_hdr_lower}
+
             entry = _normalize_server_entry(
                 {
+                    "transport": eff_transport,
+                    "url": url,
+                    "headers": merged_headers,
                     "command": command,
                     "args": list(args),
                     "env": merged_env,
@@ -959,7 +1012,10 @@ class McpHub:
         self,
         name: str,
         *,
-        command: str,
+        transport: str | None = None,
+        url: str = "",
+        headers: dict[str, str] | None = None,
+        command: str = "",
         args: Sequence[str] = (),
         env: dict[str, str] | None = None,
         cwd: str = "",
@@ -969,10 +1025,15 @@ class McpHub:
         keep_alive: bool = False,
         preserve_existing_env: bool = True,
         remove_env_keys: Iterable[str] = (),
+        preserve_existing_headers: bool = True,
+        remove_header_keys: Iterable[str] = (),
     ) -> dict[str, Any]:
-        """Create or update a configured stdio MCP server atomically. Returns masked server info."""
+        """Create or update a configured stdio or Streamable HTTP MCP server atomically. Returns masked server info."""
         hub_name, masked, need_stop = self._upsert_server_core(
             name,
+            transport=transport,
+            url=url,
+            headers=headers,
             command=command,
             args=args,
             env=env,
@@ -983,6 +1044,8 @@ class McpHub:
             keep_alive=keep_alive,
             preserve_existing_env=preserve_existing_env,
             remove_env_keys=remove_env_keys,
+            preserve_existing_headers=preserve_existing_headers,
+            remove_header_keys=remove_header_keys,
         )
         if need_stop:
             self._schedule_stop_runtime(hub_name)
@@ -993,7 +1056,10 @@ class McpHub:
         self,
         name: str,
         *,
-        command: str,
+        transport: str | None = None,
+        url: str = "",
+        headers: dict[str, str] | None = None,
+        command: str = "",
         args: Sequence[str] = (),
         env: dict[str, str] | None = None,
         cwd: str = "",
@@ -1003,11 +1069,16 @@ class McpHub:
         keep_alive: bool = False,
         preserve_existing_env: bool = True,
         remove_env_keys: Iterable[str] = (),
+        preserve_existing_headers: bool = True,
+        remove_header_keys: Iterable[str] = (),
     ) -> dict[str, Any]:
         """Async create/update awaiting clean stop when a running server's config or enabled state changes."""
         self._capture_loop()
         hub_name, masked, need_stop = self._upsert_server_core(
             name,
+            transport=transport,
+            url=url,
+            headers=headers,
             command=command,
             args=args,
             env=env,
@@ -1018,6 +1089,8 @@ class McpHub:
             keep_alive=keep_alive,
             preserve_existing_env=preserve_existing_env,
             remove_env_keys=remove_env_keys,
+            preserve_existing_headers=preserve_existing_headers,
+            remove_header_keys=remove_header_keys,
         )
         if need_stop:
             await self.stop_server(hub_name)
@@ -1045,12 +1118,23 @@ class McpHub:
     def _expand_single_server_payload(
         self,
         obj: dict[str, Any],
-    ) -> tuple[str, str, Any, Any, str]:
+    ) -> dict[str, Any]:
         ws_root = self._resolve_workspace_root()
         user_home = self._user_home
         raw_name = str(obj.get("name") or "").strip()
         if not raw_name:
             raise ValueError("Server 'name' is required")
+        transport = _infer_server_transport(obj)
+        raw_url = str(obj.get("url") or obj.get("serverUrl") or obj.get("httpUrl") or "").strip()
+        url_val = _expand_config_vars(raw_url, workspace_root=ws_root, user_home=user_home) if raw_url else ""
+        raw_hdrs = obj.get("headers") if "headers" in obj else (obj.get("httpHeaders") if "httpHeaders" in obj else None)
+        if isinstance(raw_hdrs, dict):
+            hdrs_val: Any = {
+                k: (_expand_config_vars(v, workspace_root=ws_root, user_home=user_home) if isinstance(v, str) else v)
+                for k, v in raw_hdrs.items()
+            }
+        else:
+            hdrs_val = raw_hdrs
         cmd_val = _expand_config_vars(
             str(obj.get("command") or ""),
             workspace_root=ws_root,
@@ -1084,7 +1168,16 @@ class McpHub:
             workspace_root=ws_root,
             user_home=user_home,
         )
-        return raw_name, cmd_val, args_val, env_val, cwd_val
+        return {
+            "name": raw_name,
+            "transport": transport,
+            "url": url_val,
+            "headers": hdrs_val,
+            "command": cmd_val,
+            "args": args_val,
+            "env": env_val,
+            "cwd": cwd_val,
+        }
 
     def upsert_from_json(
         self,
@@ -1094,49 +1187,57 @@ class McpHub:
         default_enabled: bool = True,
         default_read_only: bool = False,
     ) -> dict[str, Any]:
-        """Upsert one or more servers from pasted `mcpServers`/`servers` JSON or a single server object."""
+        """Upsert one or more stdio/HTTP servers from `mcpServers`/`servers` JSON or a single server object."""
         obj = self._parse_upsert_json_payload(payload)
         ws_root = self._resolve_workspace_root()
 
-        if isinstance(obj.get("mcpServers"), dict) or isinstance(obj.get("servers"), dict):
-            extracted = _extract_stdio_servers_from_doc(
+        if isinstance(obj.get("mcpServers"), dict) or isinstance(obj.get("servers"), dict) or isinstance(obj.get("mcp_servers"), dict):
+            extracted = _extract_servers_from_doc(
                 obj,
                 workspace_root=ws_root,
                 user_home=self._user_home,
             )
             if not extracted:
-                raise ValueError("No valid stdio MCP servers found in JSON (remote URL entries are not supported)")
+                raise ValueError("No valid stdio or HTTP MCP servers found in JSON")
             saved: list[dict[str, Any]] = []
             for raw_name, spec in extracted.items():
                 hub_name = validate_server_name(raw_name)
                 res = self.upsert_server(
                     hub_name,
-                    command=spec["command"],
-                    args=spec["args"],
-                    env=spec["env"],
-                    cwd=spec["cwd"],
+                    transport=spec.get("transport", "stdio"),
+                    url=spec.get("url", ""),
+                    headers=spec.get("headers", {}),
+                    command=spec.get("command", ""),
+                    args=spec.get("args", []),
+                    env=spec.get("env", {}),
+                    cwd=spec.get("cwd", ""),
                     enabled=default_enabled,
                     mode=default_mode,
                     read_only=default_read_only,
                     preserve_existing_env=False,
+                    preserve_existing_headers=False,
                 )
                 saved.append(res["server"])
             return {"ok": True, "servers": saved}
 
-        # Single server object
-        raw_name, cmd_val, args_val, env_val, cwd_val = self._expand_single_server_payload(obj)
+        single = self._expand_single_server_payload(obj)
         return self.upsert_server(
-            raw_name,
-            command=cmd_val,
-            args=args_val,
-            env=env_val,
-            cwd=cwd_val,
+            single["name"],
+            transport=single["transport"],
+            url=single["url"],
+            headers=single["headers"],
+            command=single["command"],
+            args=single["args"],
+            env=single["env"],
+            cwd=single["cwd"],
             enabled=bool(obj.get("enabled", default_enabled)),
             mode=str(obj.get("mode") or default_mode),
             read_only=bool(obj.get("read_only", default_read_only)),
             keep_alive=bool(obj.get("keep_alive", False)),
             preserve_existing_env=bool(obj.get("preserve_existing_env", True)),
             remove_env_keys=obj.get("remove_env_keys", ()),
+            preserve_existing_headers=bool(obj.get("preserve_existing_headers", True)),
+            remove_header_keys=obj.get("remove_header_keys", ()),
         )
 
     async def upsert_from_json_async(
@@ -1152,44 +1253,53 @@ class McpHub:
         obj = self._parse_upsert_json_payload(payload)
         ws_root = self._resolve_workspace_root()
 
-        if isinstance(obj.get("mcpServers"), dict) or isinstance(obj.get("servers"), dict):
-            extracted = _extract_stdio_servers_from_doc(
+        if isinstance(obj.get("mcpServers"), dict) or isinstance(obj.get("servers"), dict) or isinstance(obj.get("mcp_servers"), dict):
+            extracted = _extract_servers_from_doc(
                 obj,
                 workspace_root=ws_root,
                 user_home=self._user_home,
             )
             if not extracted:
-                raise ValueError("No valid stdio MCP servers found in JSON (remote URL entries are not supported)")
+                raise ValueError("No valid stdio or HTTP MCP servers found in JSON")
             saved: list[dict[str, Any]] = []
             for raw_name, spec in extracted.items():
                 hub_name = validate_server_name(raw_name)
                 res = await self.upsert_server_async(
                     hub_name,
-                    command=spec["command"],
-                    args=spec["args"],
-                    env=spec["env"],
-                    cwd=spec["cwd"],
+                    transport=spec.get("transport", "stdio"),
+                    url=spec.get("url", ""),
+                    headers=spec.get("headers", {}),
+                    command=spec.get("command", ""),
+                    args=spec.get("args", []),
+                    env=spec.get("env", {}),
+                    cwd=spec.get("cwd", ""),
                     enabled=default_enabled,
                     mode=default_mode,
                     read_only=default_read_only,
                     preserve_existing_env=False,
+                    preserve_existing_headers=False,
                 )
                 saved.append(res["server"])
             return {"ok": True, "servers": saved}
 
-        raw_name, cmd_val, args_val, env_val, cwd_val = self._expand_single_server_payload(obj)
+        single = self._expand_single_server_payload(obj)
         return await self.upsert_server_async(
-            raw_name,
-            command=cmd_val,
-            args=args_val,
-            env=env_val,
-            cwd=cwd_val,
+            single["name"],
+            transport=single["transport"],
+            url=single["url"],
+            headers=single["headers"],
+            command=single["command"],
+            args=single["args"],
+            env=single["env"],
+            cwd=single["cwd"],
             enabled=bool(obj.get("enabled", default_enabled)),
             mode=str(obj.get("mode") or default_mode),
             read_only=bool(obj.get("read_only", default_read_only)),
             keep_alive=bool(obj.get("keep_alive", False)),
             preserve_existing_env=bool(obj.get("preserve_existing_env", True)),
             remove_env_keys=obj.get("remove_env_keys", ()),
+            preserve_existing_headers=bool(obj.get("preserve_existing_headers", True)),
+            remove_header_keys=obj.get("remove_header_keys", ()),
         )
 
     def _toggle_server_core(
@@ -1278,10 +1388,11 @@ class McpHub:
         return {"ok": True, "server": masked}
 
     async def delete_server(self, name: str) -> dict[str, Any]:
-        """Stop any running child process, delete server from `mcp_hub.json`, and notify listeners."""
+        """Stop any running child process/HTTP session, delete server from `mcp_hub.json`, and notify listeners."""
         self._capture_loop()
         hub_name = validate_server_name(name)
         await self.stop_server(hub_name)
+        self._oauth_store.clear_server(hub_name)
         with self._config_lock:
             if hub_name not in self._servers:
                 raise KeyError(f"Unknown MCP server: {hub_name}")
@@ -1290,6 +1401,54 @@ class McpHub:
             self._save_config_locked()
         self._emit_tools_changed()
         return {"ok": True, "deleted": hub_name}
+
+    async def start_http_oauth(self, name: str) -> dict[str, Any]:
+        """Start browser OAuth 2.1 PKCE authorization for a configured remote HTTP MCP server."""
+        loop = self._capture_loop()
+        hub_name = validate_server_name(name)
+        with self._config_lock:
+            entry = self._servers.get(hub_name)
+            if entry is None:
+                raise KeyError(f"Unknown MCP server: {hub_name}")
+            if entry.get("transport") != "http":
+                raise ValueError(f"MCP server '{hub_name}' uses stdio transport and does not support OAuth")
+            url = str(entry.get("url") or "").strip()
+        if not url:
+            raise ValueError(f"MCP server '{hub_name}' has no URL configured")
+
+        def _on_complete() -> None:
+            rt = self._runtimes.get(hub_name)
+            if rt is not None:
+                rt.last_error = ""
+                rt.restart_timestamps.clear()
+                rt.circuit_open_until = 0.0
+                rt.initialized = False
+            self._emit_tools_changed()
+            if loop is not None and not loop.is_closed() and loop.is_running():
+                try:
+                    loop.call_soon_threadsafe(asyncio.ensure_future, self.probe_server(hub_name))
+                except RuntimeError:
+                    pass
+
+        return await asyncio.to_thread(
+            self._oauth_store.start_pkce_flow,
+            hub_name,
+            url,
+            on_complete=_on_complete,
+        )
+
+    async def clear_http_oauth(self, name: str) -> dict[str, Any]:
+        """Revoke stored local OAuth tokens for a remote HTTP MCP server and close active HTTP session."""
+        self._capture_loop()
+        hub_name = validate_server_name(name)
+        await self.stop_server(hub_name)
+        cleared = self._oauth_store.clear_server(hub_name)
+        with self._config_lock:
+            entry = self._servers.get(hub_name)
+            if entry is None:
+                raise KeyError(f"Unknown MCP server: {hub_name}")
+            masked = self._mask_server_entry(hub_name, entry)
+        return {"ok": True, "cleared": cleared, "server": masked}
 
     def optimize_modes(
         self,
@@ -1979,15 +2138,18 @@ class McpHub:
                 pass
 
     async def _terminate_process(self, rt: _ServerRuntime) -> None:
-        """Close stdin (1.5s grace), then kill_tree_fn(pid) and reap tasks cleanly."""
+        """Close stdin (1.5s grace) or teardown HTTP session cleanly."""
         proc = rt.process
         pid = rt.pid
         stdout_task = rt.stdout_task
         stderr_task = rt.stderr_task
         refresh_task = rt.tools_refresh_task
+        was_http = rt.transport == "http"
+        http_sid = rt.http_session_id
 
         rt.stopping = True
         rt.initialized = False
+        rt.http_session_id = ""
         rt.tools_refresh_pending = False
         rt.process = None
         rt.pid = None
@@ -2002,6 +2164,22 @@ class McpHub:
                 if not fut.done():
                     fut.set_exception(RuntimeError(f"MCP server '{rt.name}' stopped"))
                 rt.pending.pop(req_id, None)
+
+            if was_http and http_sid:
+                with self._config_lock:
+                    entry = dict(self._servers.get(rt.name) or {})
+                url = str(entry.get("url") or "").strip()
+                if url:
+                    hdrs = self._build_http_headers(rt.name, entry)
+                    try:
+                        await asyncio.to_thread(
+                            send_http_delete_session,
+                            url,
+                            headers=hdrs,
+                            session_id=http_sid,
+                        )
+                    except Exception:
+                        pass
 
             if proc is not None:
                 if proc.stdin is not None and proc.returncode is None and not proc.stdin.is_closing():
@@ -2393,6 +2571,132 @@ class McpHub:
             proc.stdin.write(line)
             await proc.stdin.drain()
 
+    def _build_http_headers(self, server_name: str, server_cfg: dict[str, Any]) -> dict[str, str]:
+        headers = dict(server_cfg.get("headers") or {})
+        has_auth = any(k.strip().lower() == "authorization" for k in headers)
+        if not has_auth:
+            tok = self._oauth_store.get_valid_access_token(server_name)
+            if tok:
+                headers["Authorization"] = f"Bearer {tok}"
+        return headers
+
+    def _has_explicit_auth_header(self, server_cfg: dict[str, Any]) -> bool:
+        return any(k.strip().lower() == "authorization" for k in (server_cfg.get("headers") or {}))
+
+    async def _send_http_rpc(
+        self,
+        rt: _ServerRuntime,
+        method: str,
+        params: dict[str, Any] | None = None,
+        *,
+        timeout_sec: float,
+        allow_session_retry: bool = True,
+    ) -> dict[str, Any]:
+        with self._config_lock:
+            entry = self._servers.get(rt.name)
+            if entry is None:
+                raise KeyError(f"Unknown MCP server: {rt.name}")
+            cfg = dict(entry)
+            cfg["headers"] = dict(entry.get("headers", {}))
+
+        req_id = rt.next_id
+        rt.next_id += 1
+        msg: dict[str, Any] = {"jsonrpc": "2.0", "id": req_id, "method": method}
+        if params is not None:
+            msg["params"] = params
+
+        hdrs = await asyncio.to_thread(self._build_http_headers, rt.name, cfg)
+        res = await asyncio.to_thread(
+            send_http_jsonrpc,
+            cfg["url"],
+            msg,
+            headers=hdrs,
+            session_id=rt.http_session_id,
+            protocol_version=rt.protocol_version,
+            timeout_sec=timeout_sec,
+        )
+
+        if res.status == 401 and not self._has_explicit_auth_header(cfg):
+            refreshed = await asyncio.to_thread(self._oauth_store.refresh_access_token, rt.name)
+            if refreshed:
+                hdrs = dict(cfg.get("headers") or {})
+                hdrs["Authorization"] = f"Bearer {refreshed}"
+                res = await asyncio.to_thread(
+                    send_http_jsonrpc,
+                    cfg["url"],
+                    msg,
+                    headers=hdrs,
+                    session_id=rt.http_session_id,
+                    protocol_version=rt.protocol_version,
+                    timeout_sec=timeout_sec,
+                )
+
+        if res.status == 404 and allow_session_retry and method != "initialize":
+            # Remote Streamable HTTP session expired; re-handshake cleanly once
+            rt.http_session_id = ""
+            rt.initialized = False
+            await self._http_handshake(rt, cfg, timeout_sec=min(timeout_sec, self.init_timeout_sec))
+            hdrs = await asyncio.to_thread(self._build_http_headers, rt.name, cfg)
+            res = await asyncio.to_thread(
+                send_http_jsonrpc,
+                cfg["url"],
+                msg,
+                headers=hdrs,
+                session_id=rt.http_session_id,
+                protocol_version=rt.protocol_version,
+                timeout_sec=timeout_sec,
+            )
+
+        if res.session_id:
+            rt.http_session_id = res.session_id
+        if res.protocol_version:
+            rt.protocol_version = res.protocol_version
+
+        if res.status == 401:
+            raise PermissionError(
+                f"MCP HTTP server '{rt.name}' requires authentication (HTTP 401): configure headers or sign in with OAuth"
+            )
+        if res.status >= 400:
+            raise RuntimeError(f"MCP HTTP server '{rt.name}' returned HTTP {res.status}: {res.error_text}")
+
+        rt.last_used = time.monotonic()
+        return res.payload if isinstance(res.payload, dict) else {}
+
+    async def _http_handshake(
+        self,
+        rt: _ServerRuntime,
+        cfg: dict[str, Any],
+        *,
+        timeout_sec: float,
+    ) -> None:
+        rt.transport = "http"
+        rt.http_session_id = ""
+        rt.initialized = False
+        init_resp = await self._send_http_rpc(
+            rt,
+            "initialize",
+            {
+                "protocolVersion": HUB_MCP_PROTOCOL_VERSION,
+                "capabilities": {},
+                "clientInfo": {"name": HUB_CLIENT_NAME, "version": HUB_CLIENT_VERSION},
+            },
+            timeout_sec=timeout_sec,
+            allow_session_retry=False,
+        )
+        if "error" in init_resp:
+            err_obj = init_resp["error"]
+            err_msg = err_obj.get("message", str(err_obj)) if isinstance(err_obj, dict) else str(err_obj)
+            raise RuntimeError(f"MCP initialize error: {err_msg}")
+        res = init_resp.get("result") if isinstance(init_resp.get("result"), dict) else {}
+        rt.server_info = res.get("serverInfo") if isinstance(res.get("serverInfo"), dict) else {}
+        rt.protocol_version = str(res.get("protocolVersion") or rt.protocol_version or HUB_MCP_PROTOCOL_VERSION)
+        try:
+            await self._send_notification(rt, "notifications/initialized")
+        except Exception:
+            pass
+        rt.initialized = True
+        rt.last_used = time.monotonic()
+
     async def _send_rpc(
         self,
         rt: _ServerRuntime,
@@ -2401,6 +2705,9 @@ class McpHub:
         *,
         timeout_sec: float,
     ) -> dict[str, Any]:
+        if rt.transport == "http":
+            return await self._send_http_rpc(rt, method, params, timeout_sec=timeout_sec)
+
         proc = rt.process
         if proc is None or proc.returncode is not None:
             raise RuntimeError(f"MCP server '{rt.name}' is not running")
@@ -2467,6 +2774,28 @@ class McpHub:
         method: str,
         params: dict[str, Any] | None = None,
     ) -> None:
+        if rt.transport == "http":
+            with self._config_lock:
+                entry = self._servers.get(rt.name)
+                if entry is None:
+                    return
+                cfg = dict(entry)
+                cfg["headers"] = dict(entry.get("headers", {}))
+            msg_h: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
+            if params is not None:
+                msg_h["params"] = params
+            hdrs = await asyncio.to_thread(self._build_http_headers, rt.name, cfg)
+            await asyncio.to_thread(
+                send_http_jsonrpc,
+                cfg["url"],
+                msg_h,
+                headers=hdrs,
+                session_id=rt.http_session_id,
+                protocol_version=rt.protocol_version,
+                timeout_sec=min(10.0, self.init_timeout_sec),
+            )
+            return
+
         proc = rt.process
         if proc is None or proc.returncode is not None:
             return
@@ -2501,6 +2830,7 @@ class McpHub:
             cfg = dict(entry)
             cfg["args"] = list(entry["args"])
             cfg["env"] = dict(entry["env"])
+            cfg["headers"] = dict(entry.get("headers", {}))
             cfg["cached_tools"] = list(entry.get("cached_tools", []))
             fp = _config_fingerprint(cfg)
 
@@ -2519,6 +2849,34 @@ class McpHub:
 
             if rt.is_running() or rt.stdout_task is not None or rt.stderr_task is not None:
                 await self._terminate_process(rt)
+
+            if cfg.get("transport", "stdio") == "http":
+                rt.generation += 1
+                gen = rt.generation
+                rt.transport = "http"
+                rt.stopping = False
+                rt.initialized = False
+                rt.config_fp = fp
+                rt.last_error = ""
+                rt.started_at = time.time()
+                rt.last_used = time.monotonic()
+                self._ensure_reaper_running()
+                try:
+                    await self._http_handshake(
+                        rt,
+                        cfg,
+                        timeout_sec=init_timeout or self.init_timeout_sec,
+                    )
+                except Exception as exc:
+                    self._record_crash(rt, gen, f"HTTP handshake failed: {exc}")
+                    rt.initialized = False
+                    rt.http_session_id = ""
+                    raise
+                if acquire_call:
+                    rt.active_calls += 1
+                return rt, cfg, True
+
+            rt.transport = "stdio"
 
             now = time.monotonic()
             while rt.restart_timestamps and (now - rt.restart_timestamps[0]) > CRASH_WINDOW_SEC:

@@ -780,24 +780,46 @@ __CONSOLE_CSS__
         <input type="text" class="input mono full" id="ha-name" placeholder="例如 filesystem">
       </div>
       <div class="field">
-        <label for="ha-cmd" id="ha-cmd-lbl">启动命令</label>
-        <input type="text" class="input mono full" id="ha-cmd" placeholder="例如 npx 或 python">
+        <label id="ha-trans-lbl">传输协议</label>
+        <div class="seg" role="group" style="display:flex;width:100%">
+          <button type="button" id="ha-trans-stdio" aria-pressed="true" data-ha-transport="stdio" style="flex:1">本机 Stdio</button>
+          <button type="button" id="ha-trans-http" aria-pressed="false" data-ha-transport="http" style="flex:1">远程 HTTP</button>
+        </div>
       </div>
     </div>
-    <div class="field">
-      <label for="ha-args" id="ha-args-lbl">启动参数 (每行一个或空格分隔)</label>
-      <input type="text" class="input mono full" id="ha-args" placeholder="-y @modelcontextprotocol/server-memory">
-    </div>
-    <div class="field">
-      <label for="ha-cwd" id="ha-cwd-lbl">工作目录 (可选)</label>
-      <div style="display:flex;gap:8px">
-        <input type="text" class="input mono full" id="ha-cwd" placeholder="留空则使用主工作区">
-        <button type="button" class="btn btn-sm" id="ha-cwd-browse" data-action="open-folder" data-target="hub-cwd">浏览...</button>
+    <div id="ha-panel-stdio">
+      <div class="field-row">
+        <div class="field">
+          <label for="ha-cmd" id="ha-cmd-lbl">启动命令</label>
+          <input type="text" class="input mono full" id="ha-cmd" placeholder="例如 npx 或 python">
+        </div>
+        <div class="field">
+          <label for="ha-args" id="ha-args-lbl">启动参数 (每行一个或空格分隔)</label>
+          <input type="text" class="input mono full" id="ha-args" placeholder="-y @modelcontextprotocol/server-memory">
+        </div>
+      </div>
+      <div class="field">
+        <label for="ha-cwd" id="ha-cwd-lbl">工作目录 (可选)</label>
+        <div style="display:flex;gap:8px">
+          <input type="text" class="input mono full" id="ha-cwd" placeholder="留空则使用主工作区">
+          <button type="button" class="btn btn-sm" id="ha-cwd-browse" data-action="open-folder" data-target="hub-cwd">浏览...</button>
+        </div>
+      </div>
+      <div class="field">
+        <label for="ha-env" id="ha-env-lbl">环境变量 (可选，每行 KEY=VALUE)</label>
+        <textarea class="textarea full" id="ha-env" style="min-height:74px" placeholder="API_KEY=your_value"></textarea>
       </div>
     </div>
-    <div class="field">
-      <label for="ha-env" id="ha-env-lbl">环境变量 (可选，每行 KEY=VALUE)</label>
-      <textarea class="textarea full" id="ha-env" style="min-height:74px" placeholder="API_KEY=your_value"></textarea>
+    <div id="ha-panel-http" hidden>
+      <div class="field">
+        <label for="ha-url" id="ha-url-lbl">远程 MCP URL (https:// 或本机地址)</label>
+        <input type="url" class="input mono full" id="ha-url" placeholder="https://mcp.monid.ai/v1">
+      </div>
+      <div class="field">
+        <label for="ha-headers" id="ha-headers-lbl">自定义请求头 (可选，每行 Header: Value 或 KEY=VALUE)</label>
+        <textarea class="textarea full" id="ha-headers" style="min-height:74px" placeholder="Authorization: Bearer your_token"></textarea>
+      </div>
+      <div class="hint" id="ha-http-oauth-hint" style="font-size:0.78rem;color:var(--muted);margin-top:4px">若远程服务需 OAuth 登录（如 Monid），保存后直接在卡片上点击「OAuth 授权」即可。</div>
     </div>
   </div>
 

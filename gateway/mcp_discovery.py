@@ -36,6 +36,7 @@ import tomllib
 from typing import Any, Iterable, Sequence
 
 from . import config as cfg
+from .mcp_http_client import VALID_TRANSPORTS, validate_http_headers, validate_http_url
 
 log = logging.getLogger("gembridge.mcp_discovery")
 
@@ -765,14 +766,33 @@ def _expand_config_vars(
     return out
 
 
-def _extract_stdio_servers_from_doc(
+def _infer_server_transport(raw: dict[str, Any]) -> str:
+    """Infer validated transport ('stdio' | 'http') from an explicit field or URL/command shape."""
+    explicit = str(raw.get("transport") or raw.get("type") or "").strip().lower()
+    if explicit in ("http", "streamable-http", "streamablehttp", "remote"):
+        return "http"
+    if explicit == "stdio":
+        return "stdio"
+    if explicit:
+        raise ValueError(f"Unsupported transport {explicit!r}: must be 'stdio' or 'http'")
+    has_url = any(
+        isinstance(raw.get(k), str) and bool(str(raw.get(k)).strip())
+        for k in ("url", "serverUrl", "httpUrl")
+    )
+    has_cmd = isinstance(raw.get("command"), str) and bool(str(raw.get("command")).strip())
+    if has_url and not has_cmd:
+        return "http"
+    return "stdio"
+
+
+def _extract_servers_from_doc(
     doc: dict[str, Any],
     *,
     workspace_root: Path | None = None,
     source_path: Path | None = None,
     user_home: Path | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Extract raw stdio MCP server definitions (`mcpServers`, `servers`, or Codex `mcp_servers`), skipping remote URL entries."""
+    """Extract raw stdio and Streamable HTTP MCP server definitions (`mcpServers`, `servers`, `mcp_servers`)."""
     out: dict[str, dict[str, Any]] = {}
     sections: list[dict[str, Any]] = []
     for container_key in ("mcpServers", "servers", "mcp_servers"):
@@ -804,20 +824,54 @@ def _extract_stdio_servers_from_doc(
         for raw_name, entry in section.items():
             if not isinstance(raw_name, str) or not raw_name.strip() or not isinstance(entry, dict):
                 continue
-            # Skip remote SSE / HTTP / Streamable-HTTP entries
-            if any(
-                isinstance(entry.get(k), str) and str(entry.get(k)).strip()
-                for k in ("url", "httpUrl", "serverUrl", "sseUrl")
-            ):
-                continue
             transport_type = str(entry.get("type") or entry.get("transport") or "").strip().lower()
-            if transport_type in ("http", "sse", "streamable-http", "streamablehttp", "remote"):
+            if transport_type == "sse":
                 continue
+
+            raw_url = ""
+            for k in ("url", "serverUrl", "httpUrl"):
+                v = entry.get(k)
+                if isinstance(v, str) and v.strip():
+                    raw_url = v.strip()
+                    break
+
             cmd = entry.get("command")
-            if not isinstance(cmd, str) or not cmd.strip():
+            has_cmd = isinstance(cmd, str) and bool(cmd.strip())
+            if raw_url and not has_cmd:
+                url_exp = _expand_config_vars(
+                    raw_url,
+                    source_path=source_path,
+                    workspace_root=workspace_root,
+                    user_home=user_home,
+                )
+                raw_hdrs = entry.get("headers") if isinstance(entry.get("headers"), dict) else entry.get("httpHeaders")
+                hdrs_clean: dict[str, str] = {}
+                if isinstance(raw_hdrs, dict):
+                    for hk, hv in raw_hdrs.items():
+                        if isinstance(hk, str) and hk.strip() and hv is not None:
+                            hdrs_clean[hk.strip()] = _expand_config_vars(
+                                str(hv),
+                                source_path=source_path,
+                                workspace_root=workspace_root,
+                                user_home=user_home,
+                            )
+                out[raw_name.strip()] = {
+                    "transport": "http",
+                    "url": url_exp,
+                    "headers": hdrs_clean,
+                    "command": "",
+                    "args": [],
+                    "env": {},
+                    "cwd": "",
+                }
+                continue
+
+            if transport_type in ("http", "streamable-http", "streamablehttp", "remote"):
+                continue
+            if not has_cmd:
                 continue
             cmd_exp = _expand_config_vars(
-                cmd.strip(),
+                str(cmd).strip(),
                 source_path=source_path,
                 workspace_root=workspace_root,
                 user_home=user_home,
@@ -856,12 +910,32 @@ def _extract_stdio_servers_from_doc(
             if not cwd_raw and is_plugin_cfg and source_path is not None:
                 cwd_raw = str(source_path.parent.resolve())
             out[raw_name.strip()] = {
+                "transport": "stdio",
+                "url": "",
+                "headers": {},
                 "command": cmd_exp,
                 "args": args,
                 "env": env_clean,
                 "cwd": cwd_raw,
             }
     return out
+
+
+def _extract_stdio_servers_from_doc(
+    doc: dict[str, Any],
+    *,
+    workspace_root: Path | None = None,
+    source_path: Path | None = None,
+    user_home: Path | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Extract raw stdio MCP server definitions (`mcpServers`, `servers`, or Codex `mcp_servers`), skipping remote URL entries."""
+    all_srvs = _extract_servers_from_doc(
+        doc,
+        workspace_root=workspace_root,
+        source_path=source_path,
+        user_home=user_home,
+    )
+    return {k: v for k, v in all_srvs.items() if v.get("transport") == "stdio"}
 
 
 def discover_local_configs(
@@ -872,10 +946,10 @@ def discover_local_configs(
     exclude_paths: Iterable[Path] = (),
 ) -> list[dict[str, Any]]:
     """
-    Scan standard local MCP client configs for stdio servers.
+    Scan standard local MCP client configs for stdio and Streamable HTTP servers.
 
-    SECURITY: Returns metadata ONLY (`source`, `path`, `servers: [{name, command, args,
-    env_keys, already_added, ...}]`). NEVER returns raw `env` values!
+    SECURITY: Returns metadata ONLY (`source`, `path`, `servers: [{name, transport,
+    command/url, env_keys/header_keys, already_added, ...}]`). NEVER returns raw secret values!
     """
     existing_set = {str(n).strip() for n in existing_names if str(n).strip()}
     results: list[dict[str, Any]] = []
@@ -887,7 +961,7 @@ def discover_local_configs(
         doc = _load_discovery_doc(cfg_path)
         if not doc:
             continue
-        raw_servers = _extract_stdio_servers_from_doc(
+        raw_servers = _extract_servers_from_doc(
             doc,
             workspace_root=workspace_root,
             source_path=cfg_path,
@@ -901,14 +975,19 @@ def discover_local_configs(
                 suggested = validate_server_name(srv_name)
             except ValueError:
                 suggested = sanitize_server_name(srv_name)
-            env_keys = sorted(k for k in spec["env"].keys() if not is_forbidden_env_key(k))
+            transport = spec.get("transport", "stdio")
+            env_keys = sorted(k for k in spec.get("env", {}).keys() if not is_forbidden_env_key(k))
+            header_keys = sorted(spec.get("headers", {}).keys())
             server_items.append(
                 {
                     "name": srv_name,
                     "suggested_name": suggested,
-                    "command": spec["command"],
-                    "args": list(spec["args"]),
-                    "cwd": spec["cwd"],
+                    "transport": transport,
+                    "url": spec.get("url", ""),
+                    "header_keys": header_keys,
+                    "command": spec.get("command", ""),
+                    "args": list(spec.get("args", [])),
+                    "cwd": spec.get("cwd", ""),
                     "env_keys": env_keys,
                     "already_added": (srv_name in existing_set or suggested in existing_set),
                 }
@@ -1267,6 +1346,9 @@ def _is_bridged_tool_readonly(server_cfg: dict[str, Any], tool_def: dict[str, An
 
 def _config_fingerprint(entry: dict[str, Any]) -> str:
     payload = {
+        "transport": entry.get("transport", "stdio"),
+        "url": entry.get("url", ""),
+        "headers": entry.get("headers", {}),
         "command": entry.get("command", ""),
         "args": entry.get("args", []),
         "env": entry.get("env", {}),
@@ -1300,6 +1382,36 @@ def _normalize_server_entry(
     *,
     reject_forbidden_env: bool = False,
 ) -> dict[str, Any]:
+    transport = _infer_server_transport(raw)
+    if transport not in VALID_TRANSPORTS:
+        raise ValueError(f"Unsupported transport {transport!r}")
+
+    mode = str(raw.get("mode") or "direct").strip().lower()
+    if mode not in VALID_MODES:
+        raise ValueError(f"Invalid mode {mode!r}: must be 'direct' or 'catalog'")
+
+    if transport == "http":
+        raw_url = raw.get("url")
+        if not (isinstance(raw_url, str) and raw_url.strip()):
+            raw_url = raw.get("serverUrl") or raw.get("httpUrl") or ""
+        clean_url = validate_http_url(str(raw_url or ""))
+        raw_hdrs = raw.get("headers") if "headers" in raw else raw.get("httpHeaders")
+        clean_headers = validate_http_headers(raw_hdrs)
+        return {
+            "transport": "http",
+            "url": clean_url,
+            "headers": clean_headers,
+            "command": "",
+            "args": [],
+            "env": {},
+            "cwd": "",
+            "enabled": bool(raw.get("enabled", True)),
+            "mode": mode,
+            "read_only": bool(raw.get("read_only", False)),
+            "keep_alive": bool(raw.get("keep_alive", False)),
+            "cached_tools": _normalize_cached_tools(raw.get("cached_tools", [])),
+        }
+
     command = str(raw.get("command") or "").strip()
     if not command or len(command) > 1024 or any(ch in command for ch in ("\x00", "\r", "\n")):
         raise ValueError("Server 'command' must be a non-empty single-line string (<=1024 chars)")
@@ -1342,11 +1454,10 @@ def _normalize_server_entry(
     if len(cwd) > 1024 or any(ch in cwd for ch in ("\x00", "\r", "\n")):
         raise ValueError("Server 'cwd' must be a single-line path string (<=1024 chars)")
 
-    mode = str(raw.get("mode") or "direct").strip().lower()
-    if mode not in VALID_MODES:
-        raise ValueError(f"Invalid mode {mode!r}: must be 'direct' or 'catalog'")
-
     return {
+        "transport": "stdio",
+        "url": "",
+        "headers": {},
         "command": command,
         "args": args,
         "env": env,

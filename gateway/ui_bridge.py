@@ -497,6 +497,24 @@ async def _ui_hub_delete(ctx: GatewayContext, name: str) -> dict[str, Any]:
         return {"ok": False, "error": str(exc), "status_code": 404}
 
 
+async def _ui_hub_oauth_start(ctx: GatewayContext, name: str) -> dict[str, Any]:
+    try:
+        return await ctx.mcp_hub.start_http_oauth(name)
+    except KeyError as exc:
+        return {"ok": False, "error": str(exc), "status_code": 404}
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc), "status_code": 400}
+
+
+async def _ui_hub_oauth_clear(ctx: GatewayContext, name: str) -> dict[str, Any]:
+    try:
+        return await ctx.mcp_hub.clear_http_oauth(name)
+    except KeyError as exc:
+        return {"ok": False, "error": str(exc), "status_code": 404}
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc), "status_code": 400}
+
+
 def _build_local_ui_overview(ctx: GatewayContext) -> dict[str, Any]:
     snap = ctx.runtime.snapshot()
     eff_ro = bool(snap["read_only"])
@@ -850,6 +868,8 @@ def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
         hub_refresh=lambda name: _ui_hub_refresh(ctx, name),
         hub_delete=lambda name: _ui_hub_delete(ctx, name),
         hub_batch=lambda payload: _ui_hub_batch(ctx, payload),
+        hub_oauth_start=lambda name: _ui_hub_oauth_start(ctx, name),
+        hub_oauth_clear=lambda name: _ui_hub_oauth_clear(ctx, name),
     )
     ctx.local_ui_csrf = _extract_local_ui_csrf(local_ui_routes)
 
